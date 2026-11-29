@@ -2628,7 +2628,7 @@ route('GET', /^\/api\/kassigner$/, async (req, res) => {
     sendJson(res, 200, {
         state,
         repo: kassigner.REPO,
-        boards: kassigner.BOARDS,
+        boards: kassigner.availableBoards(state),
         factory: kassigner.FACTORY,
     });
 });

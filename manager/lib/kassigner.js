@@ -56,7 +56,7 @@ export const BOARDS = {
     // a device whose whole job is reading QR codes.
     waveshare: {
         label: 'Waveshare ESP32-S3-Touch-LCD-2',
-        blurb: 'A 2 inch touch screen. Pick this one for the standard camera module.',
+        blurb: 'A 2 inch touch screen, with an OV5640 camera module on its connector.',
         asset: 'waveshare',
         hashKey: 'Waveshare',
         buy: { url: 'https://www.waveshare.com/esp32-s3-touch-lcd-2.htm', label: 'Waveshare store' },
@@ -68,7 +68,20 @@ export const BOARDS = {
         hashKey: 'Waveshare-AF',
         buy: { url: 'https://www.waveshare.com/esp32-s3-touch-lcd-2.htm', label: 'Waveshare store' },
     },
+    // From v1.1.0. A different chip, which the firmware only runs on at revision 1.3, and which
+    // upstream writes without esptool's stub loader.
+    p4: {
+        label: 'Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5',
+        blurb: 'A 3.5 inch touch screen with its camera built in. Chip revision 1.3 only: on a board with a v3.x chip the firmware stops at boot.',
+        asset: 'p4',
+        chip: 'esp32p4',
+        noStub: true,
+        buy: { url: 'https://www.waveshare.com/esp32-p4-wifi6-touch-lcd-3.5.htm', label: 'Waveshare store' },
+    },
 };
+
+/** The board an asset name belongs to. */
+const boardOf = (asset) => Object.values(BOARDS).find((b) => b.asset === asset);
 
 /** Which image, and where it is written. Straight from the project's README. */
 export const IMAGES = {
@@ -92,10 +105,17 @@ const writeState = (s) => {
 
 export const loadState = readState;
 
+/** The boards the downloaded release has firmware for; every board before anything is downloaded. */
+export function availableBoards(state = readState()) {
+    const have = Object.keys(state.images ?? {});
+    if (!have.length) return BOARDS;
+    return Object.fromEntries(Object.entries(BOARDS).filter(([, b]) => have.includes(`${b.asset}:full`)));
+}
+
 // ------------------------------------------------------------- upstream ----
 
 /**
- * Pulls the published SHA-256 table out of a release's notes.
+ * Pulls the published SHA-256 table out of a release's notes, up to v1.0.7.
  *
  * The notes group the twelve hashes under Signed/Unsigned and then App-only/
  * Full-flash, with one board per line. Nothing machine readable is published
@@ -121,6 +141,26 @@ export function parseHashes(body) {
     return out;
 }
 
+/**
+ * From v1.1.0 the notes carry one hash, of the release's SHA256SUMS file, on a line of its own
+ * (`KasSigner v1.1.1 SHA256SUMS <hash>`), and that file lists every other one. The same line is
+ * signed by the project's release address in KasSg<digits>.txt; that signature is not checked
+ * here, which leaves this exactly as strong as the notes-table check before it.
+ */
+export function parseSumsHash(body) {
+    return /^KasSigner v\S+ SHA256SUMS ([0-9a-f]{64})\s*$/m.exec(String(body || ''))?.[1] ?? null;
+}
+
+/** `<sha256>  <file>` lines, as sha256sum writes them. */
+export function parseSums(text) {
+    const out = {};
+    for (const line of String(text).split('\n')) {
+        const m = /^([0-9a-f]{64}) [ *](\S+)$/.exec(line.trim());
+        if (m) out[m[2]] = m[1];
+    }
+    return out;
+}
+
 let releaseCache = { at: 0, value: null };
 const RELEASE_CACHE_MS = 10 * 60_000;
 
@@ -138,6 +178,7 @@ export async function listReleases({ force = false } = {}) {
             prerelease: Boolean(r.prerelease),
             publishedAt: r.published_at,
             hashes: parseHashes(r.body),
+            sumsHash: parseSumsHash(r.body),
             assets: Object.fromEntries(r.assets.map((a) => [a.name, a.browser_download_url])),
         }));
 
@@ -154,8 +195,12 @@ export async function findRelease(tag) {
 
 // ------------------------------------------------------------- firmware ----
 
-const assetName = (board, image) => `kassigner-${board}${IMAGES[image].suffix}.bin`;
-const localPath = (tag, board, image) => path.join(FIRMWARE_DIR, tag, assetName(board, image));
+// v1.1.0 on puts the version in the name: kassigner-1.1.1-m5stack-full.bin.
+const assetName = (release, board, image) =>
+    release.sumsHash
+        ? `kassigner-${release.tag.replace(/^v/, '')}-${board}${IMAGES[image].suffix}.bin`
+        : `kassigner-${board}${IMAGES[image].suffix}.bin`;
+const localPath = (release, board, image) => path.join(FIRMWARE_DIR, release.tag, assetName(release, board, image));
 
 const sha256 = (file) =>
     new Promise((resolve, reject) => {
@@ -167,28 +212,67 @@ const sha256 = (file) =>
     });
 
 /**
+ * Every published hash of a release, by file name, and the images that are to be fetched.
+ *
+ * Up to v1.0.7 both come from the notes, and both images of every board are fetched. From
+ * v1.1.0 SHA256SUMS is downloaded and used only if its own hash is the one in the notes, and only
+ * the full images are fetched: upstream updates a unit by writing the full image again, and its
+ * app-only images are for a unit locked with its owner's key, which has to sign them first.
+ */
+async function releaseFiles(release, onLine = () => {}) {
+    const boards = Object.values(BOARDS).filter((b) => release.assets[assetName(release, b.asset, 'full')]);
+    if (!release.sumsHash) {
+        const hashes = {};
+        for (const b of boards) {
+            for (const image of Object.keys(IMAGES)) {
+                const expected = release.hashes[`signed:${image}:${b.hashKey}`];
+                if (expected) hashes[assetName(release, b.asset, image)] = expected;
+            }
+        }
+        return { hashes, boards, images: Object.keys(IMAGES), source: 'the release notes' };
+    }
+
+    const url = release.assets.SHA256SUMS;
+    if (!url) throw new Error(`${release.tag} names a SHA256SUMS hash in its notes but has no SHA256SUMS file.`);
+    onLine('Downloading SHA256SUMS...');
+    const res = await fetch(url, { headers: { 'User-Agent': ghHeaders['User-Agent'] }, signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) throw new Error(`SHA256SUMS download failed with ${res.status}.`);
+    const text = Buffer.from(await res.arrayBuffer());
+    const actual = crypto.createHash('sha256').update(text).digest('hex');
+    if (actual !== release.sumsHash) {
+        throw new Error(
+            `SHA256SUMS does not match the hash in the release notes. Expected ${release.sumsHash.slice(0, 16)}…, ` +
+                `got ${actual.slice(0, 16)}…. Nothing was downloaded or written to any device.`,
+        );
+    }
+    onLine('SHA256SUMS verified against the release notes.');
+    return { hashes: parseSums(text.toString('utf8')), boards, images: ['full'], source: 'SHA256SUMS' };
+}
+
+/**
  * Fetches one image and checks it against the published hash.
  *
  * A file that does not match is deleted rather than kept: leaving it on disk
  * invites a later run from finding it, assuming it is fine because it is there,
  * and writing it to a device that holds keys.
  */
-export async function fetchImage(release, boardAsset, image, hashKey, onLine = () => {}) {
-    const expected = release.hashes[`signed:${image}:${hashKey}`];
+export async function fetchImage(release, files, boardAsset, image, onLine = () => {}) {
+    const name = assetName(release, boardAsset, image);
+    const expected = files.hashes[name];
     if (!expected) {
-        throw new Error(`${release.tag} does not publish a hash for the signed ${image} image, so it will not be used.`);
+        throw new Error(`${release.tag} does not publish a hash for ${name}, so it will not be used.`);
     }
 
-    const file = localPath(release.tag, boardAsset, image);
+    const file = localPath(release, boardAsset, image);
     if (fs.existsSync(file) && (await sha256(file)) === expected) {
         onLine(`${path.basename(file)} already here and verified.`);
         return { file, sha256: expected, cached: true };
     }
 
-    const url = release.assets[assetName(boardAsset, image)];
-    if (!url) throw new Error(`${release.tag} has no ${assetName(boardAsset, image)}.`);
+    const url = release.assets[name];
+    if (!url) throw new Error(`${release.tag} has no ${name}.`);
 
-    onLine(`Downloading ${assetName(boardAsset, image)}...`);
+    onLine(`Downloading ${name}...`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const res = await fetch(url, { headers: { 'User-Agent': ghHeaders['User-Agent'] }, signal: AbortSignal.timeout(300_000) });
     if (!res.ok) throw new Error(`Download failed with ${res.status}.`);
@@ -198,11 +282,11 @@ export async function fetchImage(release, boardAsset, image, hashKey, onLine = (
     if (actual !== expected) {
         fs.unlinkSync(file);
         throw new Error(
-            `${assetName(boardAsset, image)} does not match the hash in the release notes. Expected ${expected.slice(0, 16)}…, ` +
+            `${name} does not match the hash in ${files.source}. Expected ${expected.slice(0, 16)}…, ` +
                 `got ${actual.slice(0, 16)}…. The file has been deleted and nothing was written to any device.`,
         );
     }
-    onLine(`${path.basename(file)} verified against the release notes.`);
+    onLine(`${path.basename(file)} verified against ${files.source}.`);
     return { file, sha256: actual, cached: false };
 }
 
@@ -211,20 +295,22 @@ export async function prepare(tag, onLine = () => {}) {
     const release = await findRelease(tag);
     onLine(`KasSigner ${release.tag}, published ${new Date(release.publishedAt).toLocaleDateString()}.`);
 
-    const targets = [];
-    for (const board of Object.values(BOARDS)) {
-        targets.push({ asset: board.asset, hashKey: board.hashKey });
-    }
+    const files = await releaseFiles(release, onLine);
+    if (!files.boards.length) throw new Error(`${release.tag} has no firmware for any board this panel knows.`);
 
     const images = {};
-    for (const t of targets) {
-        for (const image of Object.keys(IMAGES)) {
-            const r = await fetchImage(release, t.asset, image, t.hashKey, onLine);
-            images[`${t.asset}:${image}`] = { sha256: r.sha256, file: r.file };
+    // What a unit shows as "Hash:" on its boot screen: the app image's, even after writing the full one.
+    const bootHashes = {};
+    for (const b of files.boards) {
+        for (const image of files.images) {
+            const r = await fetchImage(release, files, b.asset, image, onLine);
+            images[`${b.asset}:${image}`] = { sha256: r.sha256, file: r.file };
         }
+        const app = release.sumsHash && files.hashes[assetName(release, b.asset, 'app')];
+        if (app) bootHashes[b.asset] = app;
     }
 
-    const state = { ...readState(), enabled: true, release: release.tag, verifiedAt: new Date().toISOString(), images };
+    const state = { ...readState(), enabled: true, release: release.tag, verifiedAt: new Date().toISOString(), images, bootHashes };
     writeState(state);
     onLine(`All ${Object.keys(images).length} images verified. A device can be set up now.`);
     return state;
@@ -253,17 +339,18 @@ export async function verify(tag = null, onLine = () => {}) {
     await listReleases({ force: true });
     const release = await findRelease(wanted);
     onLine(`${release.tag}, published ${new Date(release.publishedAt).toLocaleDateString()}.`);
+    const files = await releaseFiles(release, onLine);
     onLine('');
 
     const results = [];
-    for (const board of Object.values(BOARDS)) {
-        for (const image of Object.keys(IMAGES)) {
-            const name = assetName(board.asset, image);
-            const file = localPath(release.tag, board.asset, image);
-            const expected = release.hashes[`signed:${image}:${board.hashKey}`] ?? null;
+    for (const board of files.boards) {
+        for (const image of files.images) {
+            const name = assetName(release, board.asset, image);
+            const file = localPath(release, board.asset, image);
+            const expected = files.hashes[name] ?? null;
 
             if (!expected) {
-                onLine(`- ${name}: the release notes publish no hash for it. It would not be flashed.`);
+                onLine(`- ${name}: ${files.source} publishes no hash for it. It would not be flashed.`);
                 results.push({ name, status: 'no-hash' });
                 continue;
             }
@@ -283,15 +370,16 @@ export async function verify(tag = null, onLine = () => {}) {
     }
 
     const checked = results.filter((r) => r.status === 'ok' || r.status === 'mismatch');
+    const sumsLine = release.sumsHash ? 'SHA256SUMS, checked against the hash in the release notes' : 'the release notes';
     const bad = results.filter((r) => r.status === 'mismatch');
 
     onLine('');
     if (bad.length) {
-        onLine(`${bad.length} of ${checked.length} files do NOT match what ${release.tag} publishes.`);
+        onLine(`${bad.length} of ${checked.length} files do NOT match what ${release.tag} publishes in ${sumsLine}.`);
         onLine('Do not flash a device from this machine until that is explained. Switching KasSigner');
         onLine('off and on again downloads them afresh.');
     } else if (checked.length) {
-        onLine(`All ${checked.length} files match the hashes published for ${release.tag}.`);
+        onLine(`All ${checked.length} files match the hashes published for ${release.tag} in ${sumsLine}.`);
     } else {
         onLine('Nothing to check: no firmware has been downloaded yet.');
     }
@@ -305,6 +393,13 @@ export async function verify(tag = null, onLine = () => {}) {
         onLine(`${REPO}@${release.tag} and compare against these -- that is what checks the code,`);
         onLine('where everything above only checks the download:');
         for (const [key, value] of unsigned) onLine(`  ${key.replace('unsigned:', '')}  ${value}`);
+    }
+    if (release.sumsHash) {
+        onLine('');
+        onLine(`The line in the notes that carries SHA256SUMS's hash is signed by the project's release address, in`);
+        onLine(`KasSg${release.tag.replace(/\D/g, '')}.txt. Checking that signature (on a KasSigner unit or kassigner.org) is what ties`);
+        onLine('the list to the project rather than to this GitHub page. Every file of the release can also be');
+        onLine(`rebuilt from ${REPO}@${release.tag} and compared byte for byte, which is what checks the code.`);
     }
 
     onLine('');
@@ -477,7 +572,8 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
     await ensureEsptool(onLine);
 
     const { offset, label } = IMAGES[image];
-    onLine(`Writing the ${label} for ${board} to ${port} at ${offset}.`);
+    const target = boardOf(board);
+    onLine(`Writing the ${label} for ${target?.label ?? board} to ${port} at ${offset}.`);
     onLine(`SHA-256 ${actual}`);
 
     await docker(
@@ -495,7 +591,8 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
             '-m',
             'esptool',
             '--chip',
-            'esp32s3',
+            target?.chip ?? 'esp32s3',
+            ...(target?.noStub ? ['--no-stub'] : []),
             '--port',
             port,
             '--baud',
@@ -509,6 +606,13 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
 
     onLine('Done. The board reboots into the firmware on its own.');
     onLine('A released build closes its USB port a second or two after booting. That is the firmware working, not a failed write.');
+    const boot = state.bootHashes?.[board];
+    if (boot) {
+        onLine('');
+        onLine(`At every boot the unit shows the hash of its own firmware for three seconds. It should read`);
+        onLine(`  Hash: ${boot.slice(0, 8)}...${boot.slice(-8)}`);
+        onLine('If it does not, do not use the unit.');
+    }
     return { ok: true, port, board, image, sha256: actual };
 }
 
