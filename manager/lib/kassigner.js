@@ -38,16 +38,15 @@ export const FIRMWARE_DIR = path.join(CONF_DIR, 'kassigner-firmware');
 // Order matters: this is the order the cards appear in.
 export const BOARDS = {
     m5stack: {
-        // Named for what the shop sells, since that is what somebody matches
-        // against the board in front of them. The firmware target and the
-        // release assets still call it CoreS3 Lite.
-        label: 'M5Stack CoreS3 SE',
-        blurb: 'Built as CoreS3 Lite in the firmware. Its reset button doubles as the BOOT button when reflashing.',
+        // The full CoreS3, the one with the camera. The CoreS3 SE looks the same
+        // but has no camera, so it cannot scan and is no use as a signer.
+        label: 'M5Stack CoreS3',
+        blurb: 'The camera is built in. Not the CoreS3 SE, which has no camera. Its reset button doubles as the BOOT button when reflashing.',
         asset: 'm5stack',
         hashKey: 'M5Stack',
         downloadMode: 'with it plugged in, hold the reset button for two to three seconds, until the small green light comes on, then let go',
         buy: {
-            url: 'https://shop.m5stack.com/products/m5stack-cores3-se-iot-controller-w-o-battery-bottom',
+            url: 'https://shop.m5stack.com/products/m5stack-cores3-esp32s3-iotdevelopment-kit',
             label: 'M5Stack store',
         },
     },
@@ -683,13 +682,13 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
  */
 export const FACTORY = {
     m5stack: {
-        label: 'M5Stack CoreS3 SE',
-        name: 'CoreS3SE UserDemo v0.6',
+        label: 'M5Stack CoreS3',
+        name: 'CoreS3 UserDemo v0.12',
         publisher: 'M5Stack, through M5Burner',
-        publishedAt: '2024-05-24',
-        url: 'https://m5burner-cdn.m5stack.com/firmware/fed93812db65b5347b706d1f237021b9.bin',
-        file: 'm5stack-cores3se-userdemo-v0.6.bin',
-        sha256: 'c6990a38bd3c42ab85ad77d377ebf47118b43a126c7623022e102f9f4d60063a',
+        publishedAt: '2026-06-04',
+        url: 'https://m5burner-cdn.m5stack.com/firmware/814dba58deaf2918cc19b8088e3f602f.bin',
+        file: 'm5stack-cores3-userdemo-v0.12.bin',
+        sha256: 'b85af8bd116897ee71e00b5111b8b5643754f18990fcf322bd15638f98a6c5ea',
     },
 };
 
