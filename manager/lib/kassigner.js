@@ -45,6 +45,7 @@ export const BOARDS = {
         blurb: 'Built as CoreS3 Lite in the firmware. Its reset button doubles as the BOOT button when reflashing.',
         asset: 'm5stack',
         hashKey: 'M5Stack',
+        downloadMode: 'with it plugged in, hold the reset button for two to three seconds, until the small green light comes on, then let go',
         buy: {
             url: 'https://shop.m5stack.com/products/m5stack-cores3-se-iot-controller-w-o-battery-bottom',
             label: 'M5Stack store',
@@ -59,6 +60,7 @@ export const BOARDS = {
         blurb: 'A 2 inch touch screen, with an OV5640 camera module on its connector.',
         asset: 'waveshare',
         hashKey: 'Waveshare',
+        downloadMode: 'unplug it, hold its BOOT button, plug it back in and let go',
         buy: { url: 'https://www.waveshare.com/esp32-s3-touch-lcd-2.htm', label: 'Waveshare store' },
     },
     'waveshare-af': {
@@ -66,6 +68,7 @@ export const BOARDS = {
         blurb: 'The same board with the autofocus module. It is mounted the other way up, so it gets its own firmware.',
         asset: 'waveshare-af',
         hashKey: 'Waveshare-AF',
+        downloadMode: 'unplug it, hold its BOOT button, plug it back in and let go',
         buy: { url: 'https://www.waveshare.com/esp32-s3-touch-lcd-2.htm', label: 'Waveshare store' },
     },
     // From v1.1.0. A different chip, which the firmware only runs on at revision 1.3, and which
@@ -76,6 +79,7 @@ export const BOARDS = {
         asset: 'p4',
         chip: 'esp32p4',
         noStub: true,
+        downloadMode: 'switch it off (unplugging alone does not, it has a battery), hold its BOOT button, plug it in and let go',
         buy: { url: 'https://www.waveshare.com/esp32-p4-wifi6-touch-lcd-3.5.htm', label: 'Waveshare store' },
     },
 };
@@ -569,40 +573,86 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
         throw new Error('The firmware on disk no longer matches the hash it was verified against. Nothing was written.');
     }
 
-    await ensureEsptool(onLine);
-
     const { offset, label } = IMAGES[image];
     const target = boardOf(board);
+    const notReady = (what) =>
+        new Error(
+            `${what} Put it in download mode: ${target?.downloadMode ?? 'hold its BOOT button while plugging it in'}. ` +
+                'Then Scan and Write firmware again. Nothing was written.',
+        );
+
+    // Which board this is, by name: a reset can bring it back as another port.
+    const id = (await detectDevices()).find((d) => d.port === port)?.id ?? null;
+    if (!id && !(await findBoard(null, port))) throw notReady(`${port} is not there any more.`);
+
+    await ensureEsptool(onLine);
+
+    const esptool = (at, args) => [
+        'run',
+        '--rm',
+        '--device',
+        `${at}:${at}`,
+        '-v',
+        `${hostPath('conf/kassigner-firmware')}:/fw:ro`,
+        ESPTOOL_IMAGE,
+        // `python -m esptool`, which is how the project's own README
+        // invokes it. The package installs `esptool.py`, not `esptool`.
+        'python',
+        '-m',
+        'esptool',
+        '--chip',
+        target?.chip ?? 'esp32s3',
+        ...(target?.noStub ? ['--no-stub'] : []),
+        '--port',
+        at,
+        ...args,
+    ];
+
+    // Reaching the chip first, with nothing written, the way restoreFactory does. A board running
+    // KasSigner has closed its USB port, and resetting it from here can fail outright ("Protocol
+    // error") or bring it back on another port; a board already in download mode answers as it is.
+    onLine('Connecting to the board. This changes nothing on it.');
+    let reached = false;
+    for (const strategy of CONNECT_STRATEGIES) {
+        const at = await findBoard(id, port);
+        if (!at) {
+            onLine('The board is not on USB right now. Waiting a moment for it to come back...');
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            port = (await findBoard(id, port)) || port;
+            continue;
+        }
+        if (at !== port) onLine(`The board is on ${at} now.`);
+        port = at;
+        onLine(strategy.note);
+        try {
+            await docker(
+                esptool(port, ['--before', strategy.before, '--after', 'no_reset', '--connect-attempts', strategy.attempts, 'read_mac']),
+                { onLine: withoutTraceback(onLine), timeoutMs: 2 * 60_000 },
+            );
+            reached = true;
+            break;
+        } catch (err) {
+            onLine(`  did not answer (${lastLine(err.message)})`);
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+    }
+    if (!reached) throw notReady('The board did not answer: it is not in download mode, and a running KasSigner keeps its USB port closed.');
+
+    onLine('');
     onLine(`Writing the ${label} for ${target?.label ?? board} to ${port} at ${offset}.`);
     onLine(`SHA-256 ${actual}`);
-
-    await docker(
-        [
-            'run',
-            '--rm',
-            '--device',
-            `${port}:${port}`,
-            '-v',
-            `${hostPath('conf/kassigner-firmware')}:/fw:ro`,
-            ESPTOOL_IMAGE,
-            // `python -m esptool`, which is how the project's own README
-            // invokes it. The package installs `esptool.py`, not `esptool`.
-            'python',
-            '-m',
-            'esptool',
-            '--chip',
-            target?.chip ?? 'esp32s3',
-            ...(target?.noStub ? ['--no-stub'] : []),
-            '--port',
-            port,
-            '--baud',
-            '460800',
-            'write_flash',
-            offset,
-            `/fw/${path.relative(FIRMWARE_DIR, entry.file)}`,
-        ],
-        { onLine, timeoutMs: 20 * 60_000 },
-    );
+    try {
+        // no_reset: the check above left it in download mode, and a reset here could drop the port.
+        await docker(
+            esptool(port, ['--before', 'no_reset', '--baud', '460800', 'write_flash', offset, `/fw/${path.relative(FIRMWARE_DIR, entry.file)}`]),
+            { onLine: withoutTraceback(onLine), timeoutMs: 20 * 60_000 },
+        );
+    } catch (err) {
+        throw new Error(
+            `The write stopped: ${lastLine(err.message)}. The board may be half written, which is harmless: put it in ` +
+                `download mode (${target?.downloadMode ?? 'hold its BOOT button while plugging it in'}), Scan, and write again.`,
+        );
+    }
 
     onLine('Done. The board reboots into the firmware on its own.');
     onLine('A released build closes its USB port a second or two after booting. That is the firmware working, not a failed write.');
@@ -705,6 +755,22 @@ async function findBoard(id, port) {
     return (id && devices.find((d) => d.id === id)?.port) || devices.find((d) => d.port === port)?.port || null;
 }
 
+/**
+ * esptool's own output, minus a Python traceback when it gives up: the last line of one says all
+ * there is to say, and it is reported with the error.
+ */
+function withoutTraceback(onLine) {
+    let inTrace = false;
+    return (line) => {
+        if (inTrace) return;
+        // esptool prints it straight after "Connecting...", on the same line.
+        const at = line.indexOf('Traceback (most recent call last)');
+        if (at === -1) return onLine(line);
+        inTrace = true;
+        if (at > 0) onLine(line.slice(0, at));
+    };
+}
+
 /** The line of esptool's output that says what went wrong, not the link it prints after it. */
 const lastLine = (text) => {
     const lines = String(text || '')
@@ -756,19 +822,6 @@ export async function restoreFactory({ port, board, onLine = () => {} }) {
         at,
         ...args,
     ];
-    // esptool's own output, minus a Python traceback when it gives up: the
-    // last line of one says all there is to say, and it is reported below.
-    const quiet = () => {
-        let inTrace = false;
-        return (line) => {
-            if (inTrace) return;
-            // esptool prints it straight after "Connecting...", on the same line.
-            const at = line.indexOf('Traceback (most recent call last)');
-            if (at === -1) return onLine(line);
-            inTrace = true;
-            if (at > 0) onLine(line.slice(0, at));
-        };
-    };
 
     onLine('');
     onLine('Reading the security settings on the board. This changes nothing.');
@@ -789,7 +842,7 @@ export async function restoreFactory({ port, board, onLine = () => {} }) {
             // released KasSigner would boot and close its USB port again.
             ({ stdout } = await docker(
                 esptool(port, ['--before', strategy.before, '--after', 'no_reset', '--connect-attempts', strategy.attempts, 'get_security_info']),
-                { onLine: quiet(), timeoutMs: 2 * 60_000 },
+                { onLine: withoutTraceback(onLine), timeoutMs: 2 * 60_000 },
             ));
             break;
         } catch (err) {
@@ -822,7 +875,7 @@ export async function restoreFactory({ port, board, onLine = () => {} }) {
     onLine(`SHA-256 ${image.sha256}`);
 
     let securityRefused = false;
-    const print = quiet();
+    const print = withoutTraceback(onLine);
     try {
         // no_reset: the security check left it in download mode, and a reset
         // here could drop the port again.
