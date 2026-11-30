@@ -623,8 +623,10 @@ fetch_stack() {
         > "$STACK_DIR/$STACK_MARKER"
 
     # The indexer's run-*.sh as they were, to tell below whether this refresh changed them.
+    # A fresh install has none, and under pipefail the failed cat would end the script here
+    # without a word, so it is allowed to find nothing.
     local kachat_before
-    kachat_before="$(cat "$STACK_DIR"/kachat/run-*.sh 2>/dev/null | cksum)"
+    kachat_before="$({ cat "$STACK_DIR"/kachat/run-*.sh 2>/dev/null || true; } | cksum)"
 
     # Only these are replaced wholesale on a re-install. conf/ holds generated
     # state (node.json, proxies.json) and proxy/ the vhosts made from it --
