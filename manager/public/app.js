@@ -1035,7 +1035,10 @@ function selectSubtab(section, name) {
     else if (name.startsWith('kachat-')) {
         // Opened afresh, "Recently indexed" and the public chat history start on page 1; the
         // poll after this keeps the page being read.
-        if (name === 'kachat-kaposts') kapostsPage = { page: 1, total: 0 };
+        if (name === 'kachat-kaposts') {
+            kapostsPage = { page: 1, total: 0 };
+            schedPage = { page: 1, total: 0 };
+        }
         if (name === 'kachat-broadcasts') bcastPage = { page: 1, total: 0 };
         refreshKachatPanel();
     }
@@ -5448,6 +5451,87 @@ async function loadKachatKaposts({ fromStart = false } = {}) {
     }
 }
 
+// Scheduled posts: signed transactions K left with the indexer to broadcast at `not_before`.
+// Read only. Only the author can cancel one, by signing the cancel in K.
+const SCHED_PAGE = 25;
+let schedPage = { page: 1, total: 0 };
+const SCHED_STATUS = {
+    scheduled: ['Waiting', 'warn'],
+    submitted: ['Sent', 'ok'],
+    failed: ['Failed', 'bad'],
+    cancelled: ['Cancelled', 'off'],
+};
+
+const kUntil = (ms) => {
+    const s = Math.floor(ms / 1000);
+    if (s < 60) return 'due now';
+    if (s < 3600) return `in ${Math.floor(s / 60)}m`;
+    if (s < 86_400) return `in ${Math.floor(s / 3600)}h`;
+    return `in ${Math.floor(s / 86_400)}d`;
+};
+
+function renderSchedRows(rows) {
+    const tbody = $('kachat-sched-rows');
+    const now = Date.now();
+    tbody.innerHTML = rows.length
+        ? rows
+              .map((r) => {
+                  const [label, cls] = SCHED_STATUS[r.status] || [r.status, 'off'];
+                  // Waiting: when it will go out. Finished: when it went (or was due).
+                  const at = r.status === 'scheduled' ? r.not_before : r.submitted_at || r.not_before;
+                  const when = r.status === 'scheduled' ? kUntil(r.not_before - now) : kAge(now - at);
+                  const text = String(r.post_content ?? '');
+                  const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
+                  return `<tr>
+                    <td class="muted sched-due" title="${escapeHtml(kTime(at))}">${escapeHtml(when)}</td>
+                    <td><span class="tag ${cls}">${escapeHtml(label)}</span></td>
+                    ${addrCell(pubkeyAddress(r.sender_pubkey) || null)}
+                    <td class="sched-post" title="${escapeHtml(r.tx_id)}">${escapeHtml(preview) || '<span class="muted">–</span>'}${
+                        r.error ? `<div class="muted">${escapeHtml(r.error)}</div>` : ''
+                    }</td>
+                  </tr>`;
+              })
+              .join('')
+        : '<tr><td colspan="4" class="muted">No scheduled posts.</td></tr>';
+}
+
+function renderSchedCounts(counts = {}) {
+    const all = Object.values(counts).reduce((a, n) => a + (Number(n) || 0), 0);
+    for (const opt of $('kachat-sched-status').options) {
+        const name = opt.value === 'all' ? 'All' : SCHED_STATUS[opt.value][0];
+        const n = opt.value === 'all' ? all : counts[opt.value] || 0;
+        opt.textContent = `${name} (${fmtNum(n)})`;
+    }
+}
+
+async function loadSchedPage(page) {
+    const status = $('kachat-sched-status').value;
+    const offset = (page - 1) * SCHED_PAGE;
+    const res = await kachat(`scheduled-posts?status=${status}&limit=${SCHED_PAGE}&offset=${offset}`);
+    renderSchedRows(res.items || []);
+    renderSchedCounts(res.counts);
+    schedPage = { page, total: res.total || 0 };
+    $('kachat-sched-pager').innerHTML = numberedPager({ ...schedPage, per: SCHED_PAGE, attr: 'data-sched-page', noun: 'post' });
+}
+
+async function loadKachatScheduled({ fromStart = false } = {}) {
+    if (fromStart) schedPage = { page: 1, total: 0 };
+    try {
+        await loadSchedPage(schedPage.page);
+        const pages = Math.max(1, Math.ceil(schedPage.total / SCHED_PAGE));
+        if (schedPage.page > pages) await loadSchedPage(pages);
+    } catch (e) {
+        $('kachat-sched-rows').innerHTML = `<tr><td colspan="4" class="muted">${
+            e instanceof IndexerDown
+                ? 'The indexer is not running.'
+                : e.status === 404
+                  ? 'This indexer version cannot list scheduled posts yet. Update the indexer under Updates once a version that can is out.'
+                  : 'Could not load.'
+        }</td></tr>`;
+        $('kachat-sched-pager').innerHTML = '';
+    }
+}
+
 /**
  * The tracked-channel list.
  *
@@ -5985,6 +6069,7 @@ function renderKachatOffline() {
     const message = 'The indexer is not running. Switch it on under Overview.';
     for (const [id, span] of [
         ['kachat-recent', 5],
+        ['kachat-sched-rows', 4],
         ['kachat-bcast-rows', 5],
         ['kachat-block-rows', 5],
         ['kachat-to-rows', 5],
@@ -6036,6 +6121,7 @@ function refreshKachatPanel() {
             break;
         case 'kachat-kaposts':
             loadKachatKaposts();
+            loadKachatScheduled();
             break;
         case 'kachat-broadcasts':
             loadKachatBroadcasts();
@@ -6591,6 +6677,14 @@ $('kachat-bcast-refresh').addEventListener('click', () => {
 });
 
 $('kachat-recent-refresh').addEventListener('click', () => loadKachatKaposts({ fromStart: true }));
+$('kachat-sched-refresh').addEventListener('click', () => loadKachatScheduled({ fromStart: true }));
+$('kachat-sched-status').addEventListener('change', () => loadKachatScheduled({ fromStart: true }));
+$('kachat-sched-pager').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sched-page]');
+    if (!btn || btn.disabled) return;
+    const page = Number(btn.dataset.schedPage);
+    if (page && page !== schedPage.page) loadSchedPage(page).catch((err) => toast(err.message, 'bad'));
+});
 $('kachat-recent-pager').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-recent-page]');
     if (!btn || btn.disabled) return;

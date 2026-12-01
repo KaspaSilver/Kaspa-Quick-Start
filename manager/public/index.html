@@ -1229,6 +1229,31 @@
           </div>
           <div class="row" id="kachat-recent-pager"></div>
         </article>
+
+        <article class="card span2">
+          <div class="node-head">
+            <h3>Scheduled posts</h3>
+            <select id="kachat-sched-status" style="margin-left:auto;width:auto" aria-label="Status">
+              <option value="all">All</option>
+              <option value="scheduled">Waiting</option>
+              <option value="submitted">Sent</option>
+              <option value="failed">Failed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <button type="button" id="kachat-sched-refresh" class="ghost">Refresh</button>
+          </div>
+          <p class="muted">
+            Posts people have signed in K and left with this indexer to send at a later time. Waiting ones
+            come first, soonest at the top. Sent, failed and cancelled ones stay listed for 7 days.
+          </p>
+          <div class="scroll-x">
+            <table class="blocks">
+              <thead><tr><th>Due</th><th>Status</th><th>Author</th><th>Post</th></tr></thead>
+              <tbody id="kachat-sched-rows"><tr><td colspan="4" class="muted">Nothing yet.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="row" id="kachat-sched-pager"></div>
+        </article>
       </div>
 
       <div id="sub-kachat-broadcasts" class="subtab">
