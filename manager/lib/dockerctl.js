@@ -62,8 +62,8 @@ export const STACK_CONTAINERS = [
     { key: 'bridge', label: 'stratum bridge', name: BRIDGE_CONTAINER },
     { key: 'kachat', label: 'K-Digital-Freedom-Indexer', name: KACHAT_CONTAINER },
     { key: 'kachat-db', label: 'kachat postgres', name: 'kaspa-node-kachat-db' },
-    { key: 'kachat-names', label: '.kachat Domains', name: 'kaspa-node-kachat-names' },
-    { key: 'kachat-names-db', label: '.kachat Domains postgres', name: 'kaspa-node-kachat-names-db' },
+    { key: 'kachat-names', label: 'Usernames', name: 'kaspa-node-kachat-names' },
+    { key: 'kachat-names-db', label: 'Usernames postgres', name: 'kaspa-node-kachat-names-db' },
     { key: 'libretranslate', label: 'libretranslate', name: 'kaspa-node-libretranslate' },
     { key: 'kachat-desktop', label: 'kachat desktop', name: 'kaspa-node-kachat-desktop' },
     { key: 'kachat-bot', label: 'kachat bot', name: 'kaspa-node-kachat-bot' },
@@ -79,8 +79,8 @@ export const STACK_CONTAINERS = [
     { key: 'cpuminer-testnet', label: 'cpu miner (testnet)', name: 'kaspa-node-cpuminer-testnet' },
     { key: 'kachat-testnet', label: 'K-Digital-Freedom-Indexer (testnet)', name: 'kaspa-node-kachat-testnet' },
     { key: 'kachat-db-testnet', label: 'kachat postgres (testnet)', name: 'kaspa-node-kachat-db-testnet' },
-    { key: 'kachat-names-testnet', label: '.kachat Domains (testnet)', name: 'kaspa-node-kachat-names-testnet' },
-    { key: 'kachat-names-db-testnet', label: '.kachat Domains postgres (testnet)', name: 'kaspa-node-kachat-names-db-testnet' },
+    { key: 'kachat-names-testnet', label: 'Usernames (testnet)', name: 'kaspa-node-kachat-names-testnet' },
+    { key: 'kachat-names-db-testnet', label: 'Usernames postgres (testnet)', name: 'kaspa-node-kachat-names-db-testnet' },
 ];
 
 /**

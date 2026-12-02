@@ -25,7 +25,7 @@ export const ref = () => (readEnvFile().KACHAT_DOMAINS_REF || 'main').trim();
 export const imageTag = () => `kaspa-one-click/kachat-domains:${imageTagFor(ref())}`;
 
 /**
- * .kachat Domains on one network is two things: the shared tool image above (verifies and
+ * Usernames on one network is two things: the shared tool image above (verifies and
  * publishes the manifest), and that network's own names server -- a Postgres plus the
  * K-Digital-Freedom-Indexer `kachat-names` image (names follower, profiles follower, names-only API;
  * docs/KACHAT_NAMES_STANDALONE.md there). It needs the node and nothing else: no KaChat
@@ -53,7 +53,7 @@ export const NETWORKS = {
         host: 'kachat-names',
         label: 'mainnet',
         compose: {
-            label: '.kachat Domains server',
+            label: 'Usernames server',
             profile: 'kachat-names',
             services: ['kachat-names-db', 'kachat-names'],
             containers: ['kaspa-node-kachat-names', 'kaspa-node-kachat-names-db'],
@@ -80,7 +80,7 @@ export const NETWORKS = {
         host: 'kachat-names-testnet',
         label: 'testnet',
         compose: {
-            label: '.kachat Domains server (testnet-10)',
+            label: 'Usernames server (testnet-10)',
             profile: 'testnet-kachat-names',
             services: ['kachat-names-db-testnet', 'kachat-names-testnet'],
             containers: ['kaspa-node-kachat-names-testnet', 'kaspa-node-kachat-names-db-testnet'],
@@ -94,7 +94,7 @@ export const NETWORKS = {
 };
 export const netOf = (v) => (v === 'testnet' ? 'testnet' : 'mainnet');
 
-/** Whether the proxy should send this network's names paths to its .kachat Domains server. */
+/** Whether the proxy should send this network's names paths to its Usernames server. */
 export const routed = (net) => readEnvFile()[NETWORKS[net].marker] === '1';
 
 /** The network's server is set to follow the manifest this tool published for it. */

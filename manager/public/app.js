@@ -745,8 +745,8 @@ const SVC_LOGS = {
         testnet: [['kachat-testnet', 'indexer'], ['kachat-profiles-testnet', 'profiles'], ['kachat-db-testnet', 'postgres']],
     },
     names: {
-        mainnet: [['kachat-names', '.kachat Domains'], ['kachat-names-db', 'postgres']],
-        testnet: [['kachat-names-testnet', '.kachat Domains'], ['kachat-names-db-testnet', 'postgres']],
+        mainnet: [['kachat-names', 'Usernames'], ['kachat-names-db', 'postgres']],
+        testnet: [['kachat-names-testnet', 'Usernames'], ['kachat-names-db-testnet', 'postgres']],
     },
     desktop: { mainnet: [['kachat-desktop', 'kachat desktop']] },
     bot: { mainnet: [['kachat-bot', 'kachat bot']] },
@@ -970,7 +970,7 @@ function refreshKaspadForView() {
     if (activeSubtab('kachat') === 'kachat-kaplay') loadKaplay();
     if (activeSubtab('kachat') === 'kachat-profiles') loadProfiles().catch(() => {});
     if (activeSubtab('kachat') === 'kachat-updates') loadTestnetIndexerUpdate().catch(() => {});
-    // .kachat Domains installs and follows a registry per network.
+    // Usernames installs and follows a registry per network.
     if (document.querySelector('.nav-item.active')?.dataset.tab === 'names') loadNames().catch(() => {});
     if (activeSubtab('names') === 'names-rules') loadNamesRules().catch(() => {});
     loadMining().catch(() => {});
@@ -1742,7 +1742,7 @@ const SERVICE_NAMES = {
     bot: 'the KaChat Bot',
     translate: 'the translation engine',
     proxy: 'Tunnel & domains',
-    'kachat-domains': '.kachat Domains',
+    'kachat-domains': 'Usernames',
 };
 
 for (const input of document.querySelectorAll('[data-service]')) {
@@ -7750,7 +7750,7 @@ const UNINSTALL_COPY = {
     'node-testnet': 'the synced testnet-10 chain. The mainnet node is not touched',
     'mining-testnet': "the testnet bridge's share and block records. Mainnet mining is not touched",
     'cpuminer-testnet': 'only the miner container. Your testnet rewards stay on the chain at your address. Mainnet mining is not touched',
-    'kachat-testnet': 'the testnet indexed history and its Postgres database. The mainnet indexer and .kachat Domains are not touched',
+    'kachat-testnet': 'the testnet indexed history and its Postgres database. The mainnet indexer and Usernames are not touched',
     'kachat-domains':
         'the mainnet .kachat registry it indexed (its Postgres database) and the verified manifest it published. The registry tooling stays if testnet still uses it. .kachat names stop answering on mainnet until it is installed again. Testnet is not touched',
     'kachat-domains-testnet':
@@ -7964,7 +7964,7 @@ function renderUninstallCards() {
         // testnet indexer has its own image (KQS-008) and removes it like any service.
         const testnetUnit = TESTNET_UNIT_VALUES.has(key) && key !== 'kachat-testnet' && key !== 'kachat-domains-testnet';
         const removes = key.startsWith('kachat-domains')
-            ? `Removes the ${networkView} .kachat Domains server (its containers and image) and, by default, its database. The registry tooling is shared by both networks and goes only when neither has it installed.`
+            ? `Removes the ${networkView} Usernames server (its containers and image) and, by default, its database. The registry tooling is shared by both networks and goes only when neither has it installed.`
             : testnetUnit
               ? 'Removes the testnet containers and, by default, their data. The images are shared with mainnet, so they are kept (Global settings → Clear cache frees them when nothing uses them).'
               : 'Removes the containers, the images built for it, and by default its data.';
@@ -9033,7 +9033,7 @@ $('backup-restore')?.addEventListener('click', async () => {
 // K-Digital-Freedom-Indexer. Loaded on arrival, saved through /api/push.
 // --- .kachat names registry (testnet) ---
 
-// --- .kachat Domains (installable registry tooling; Overview / Updates / Uninstall) ---
+// --- Usernames (installable registry tooling; Overview / Updates / Uninstall) ---
 
 let kdState = null;
 
@@ -9072,7 +9072,7 @@ async function loadKachatDomains(indexerStatus = null) {
         ? ` Name pushes go out through the ${where} K-Digital-Freedom-Indexer's push service.`
         : ' No K-Digital-Freedom-Indexer here, so it sends no name pushes (nothing else is missing).';
     if (!d.nodeInstalled) {
-        note.textContent = `Install the ${where} Kaspad first (Kaspad, in this ${view} view). That node is all .kachat Domains needs: it runs its own names server and database, with no K-Digital-Freedom-Indexer.`;
+        note.textContent = `Install the ${where} Kaspad first (Kaspad, in this ${view} view). That node is all Usernames needs: it runs its own names server and database, with no K-Digital-Freedom-Indexer.`;
     } else if (sm && live && live.toLowerCase() !== String(sm.registryCovenantId).toLowerCase()) {
         note.textContent = `Warning: the server follows registry ${live.slice(0, 12)}…, not the verified ${String(sm.registryCovenantId).slice(0, 12)}…. Run Updates → Update to hand it over.`;
     } else if (!d.installed) {
@@ -9096,7 +9096,7 @@ async function loadKachatDomains(indexerStatus = null) {
     $('kd-check').disabled = !d.installed;
     if (!d.installed) {
         $('kd-update').disabled = true;
-        $('kd-update-status').textContent = 'Install .kachat Domains first (Overview).';
+        $('kd-update-status').textContent = 'Install Usernames first (Overview).';
     }
 
 }
@@ -9127,7 +9127,7 @@ $('kd-check')?.addEventListener('click', async () => {
             why.push('There is no record of which commit this names server was built from, so it cannot be compared. One update records it.');
         }
         status.textContent = r.updateAvailable
-            ? why.join(' ') || 'A newer version of .kachat Domains is available.'
+            ? why.join(' ') || 'A newer version of Usernames is available.'
             : 'Up to date. New K-Digital-Freedom-Indexer commits that leave the names server untouched are not counted.';
     } catch (e) {
         status.className = 'update-status error';
@@ -9139,13 +9139,13 @@ $('kd-update')?.addEventListener('click', async () => {
     // Asked like every other Update; Update all's one question answers this one for it.
     if (
         !await askConfirm(
-            'Update .kachat Domains?\n\nIt rebuilds the registry tooling and the names server, and brings each installed network\'s server back on the new build. The names are unavailable while that server restarts.',
+            'Update Usernames?\n\nIt rebuilds the registry tooling and the names server, and brings each installed network\'s server back on the new build. The names are unavailable while that server restarts.',
         )
     ) {
         return;
     }
     const result = await queueAction({
-        title: 'Updating .kachat Domains',
+        title: 'Updating Usernames',
         request: (headers) => api('/api/kachat-domains/update', { method: 'POST', headers }),
         onEnd: (job) => {
             if (job.status === 'succeeded') $('kd-update-status').textContent = 'Updated. Check again any time.';
@@ -9159,7 +9159,7 @@ $('kd-update')?.addEventListener('click', async () => {
 // ------------------------------------------------------ offer refund keeper ---
 
 /**
- * .kachat Domains, Refunds: the offer refund keeper's switch and each network's last run. The
+ * Usernames, Refunds: the offer refund keeper's switch and each network's last run. The
  * keeper itself runs in the manager every few hours (lib/refund-keeper.js); this only shows it.
  */
 const keeperWhen = (ms) => (ms ? new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never');
@@ -11352,7 +11352,7 @@ async function loadNamesRules() {
         <p class="muted">
           These are the rules the .kachat contract enforces on chain. Nobody can change them, not even
           the deployer: a change means a new contract version and a new registry. The numbers below
-          come from the manifest .kachat Domains verified against the contract source.
+          come from the manifest Usernames verified against the contract source.
         </p>
         <dl class="kv vertical">
           <div><dt>Network</dt><dd>${esc(r.network || '–')}</dd></div>

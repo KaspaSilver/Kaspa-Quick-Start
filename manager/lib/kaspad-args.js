@@ -24,7 +24,7 @@ const level = (cfg, key) => {
  * needs the other. gRPC and wRPC-Borsh come on when a port is published (you
  * cannot map a host port to a listener that is not there) OR when a sibling
  * container speaks to it over the docker network: the stratum bridge and a
- * gRPC name under Tunnel & domains dial gRPC, the K-Digital-Freedom-Indexer, bot and .kachat Domains server dial wRPC-Borsh. Passing those needs in as
+ * gRPC name under Tunnel & domains dial gRPC, the K-Digital-Freedom-Indexer, bot and Usernames server dial wRPC-Borsh. Passing those needs in as
  * `siblings` keeps this the single source of truth for what is bound.
  */
 export function listeners(cfg, siblings = {}) {

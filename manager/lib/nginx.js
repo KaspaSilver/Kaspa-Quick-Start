@@ -15,7 +15,7 @@ const OWN_PUBLISH = {
     'kachat-names-testnet': KACHAT_NAMES_TESTNET_PUBLISH,
 };
 const publishOf = (kind) => OWN_PUBLISH[kind] ?? APPS[kind]?.publish;
-/** The .kachat Domains server that takes the names paths on each indexer's name. */
+/** The Usernames server that takes the names paths on each indexer's name. */
 const NAMES_FOR_INDEXER = { kachat: KACHAT_NAMES_PUBLISH, 'kachat-testnet': KACHAT_NAMES_TESTNET_PUBLISH };
 import { DASHBOARD_PORT } from './bridge.js';
 
@@ -52,8 +52,8 @@ export const TARGET_KINDS = {
     bridge: { label: 'Stratum bridge dashboard', websocket: false, grpc: false },
     kachat: { label: 'K-Digital-Freedom-Indexer API', websocket: true, grpc: false },
     'kachat-testnet': { label: 'K-Digital-Freedom-Indexer API (testnet-10)', websocket: true, grpc: false },
-    'kachat-names': { label: '.kachat Domains API', websocket: false, grpc: false },
-    'kachat-names-testnet': { label: '.kachat Domains API (testnet-10)', websocket: false, grpc: false },
+    'kachat-names': { label: 'Usernames API', websocket: false, grpc: false },
+    'kachat-names-testnet': { label: 'Usernames API (testnet-10)', websocket: false, grpc: false },
     desktop: { label: 'K-Desktop', websocket: true, grpc: false },
     nextcloud: { label: 'K Nextcloud', websocket: false, grpc: false, httpsOnly: true },
     custom: { label: 'Custom host:port', websocket: false, grpc: false },
@@ -548,7 +548,7 @@ function extraLocations(proxy, { namesOn = {} } = {}) {
         lines.push('    }');
         lines.push('');
     }
-    // .kachat names run in their own server (.kachat Domains). On an indexer's name, its paths
+    // .kachat names run in their own server (Usernames). On an indexer's name, its paths
     // go there once that network has it installed, so the apps keep one indexer URL.
     const names = NAMES_FOR_INDEXER[proxy.target?.kind];
     if (names && namesOn[proxy.target.kind]) {

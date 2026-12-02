@@ -266,7 +266,7 @@ export const unitFor = (key) => UNITS[key] ?? null;
 
 /**
  * A unit that is not a compose service but still installs, switches and uninstalls like one
- * (.kachat Domains: a tool image plus "is the indexer following its manifest"). It brings its
+ * (Usernames: a tool image plus "is the indexer following its manifest"). It brings its
  * own `hooks` -- status(), install(onLine), setRunning(running, onLine), uninstall({keepData,
  * onLine}) -- and every lifecycle call below defers to them, so the panel's install overlay,
  * sidebar switch and uninstall card treat it exactly like any other app.

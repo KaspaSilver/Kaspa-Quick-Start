@@ -167,10 +167,10 @@ export const APPS = {
 export const KACHAT_TESTNET_PUBLISH = { ...APPS.kachat.publish, hostname: 'kachat-app-testnet' };
 
 /**
- * The .kachat Domains servers (names follower + names-only API, docs/KACHAT_NAMES_STANDALONE.md
+ * The Usernames servers (names follower + names-only API, docs/KACHAT_NAMES_STANDALONE.md
  * in K-Digital-Freedom-Indexer). Published on a name of their own, or riding on the indexer's name: the
  * paths in NAMES_ROUTES are what the apps call for names, and the proxy sends them here
- * whenever this network has .kachat Domains installed.
+ * whenever this network has Usernames installed.
  */
 export const KACHAT_NAMES_PUBLISH = { hostname: 'kachat-names', port: 3080, websocket: false };
 export const KACHAT_NAMES_TESTNET_PUBLISH = { ...KACHAT_NAMES_PUBLISH, hostname: 'kachat-names-testnet' };

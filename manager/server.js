@@ -231,7 +231,7 @@ function nodeSiblings() {
         mining: bridge.loadBridgeConfig().enabled === true,
         indexer: Boolean(appsCfg.kachat?.enabled),
         bot: Boolean(appsCfg.bot?.enabled),
-        // The mainnet .kachat Domains server, from install to uninstall (KQS-016).
+        // The mainnet Usernames server, from install to uninstall (KQS-016).
         names: readEnvFile().KACHAT_NAMES_NEEDS_NODE === '1',
         // Kaspad gRPC published on a name (experimental): nginx dials the gRPC listener.
         grpcPublished: nginx.grpcNames(loadProxies()).length > 0,
@@ -256,7 +256,7 @@ async function ensureNodeListeners(onLine = () => {}) {
 
 async function applyNodeConfig(cfg, onLine = () => {}) {
     const args = writeArgsFile(cfg, nodeSiblings());
-    // The mainnet .kachat Domains server dials the node's own Borsh port, whatever the
+    // The mainnet Usernames server dials the node's own Borsh port, whatever the
     // indexer's settings say (KQS-016).
     if (String(readEnvFile().KACHAT_NAMES_NODE_PORT ?? '') !== String(ports(cfg).borsh)) {
         updateEnvFile({ KACHAT_NAMES_NODE_PORT: String(ports(cfg).borsh) });
@@ -3763,7 +3763,7 @@ route('DELETE', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/file$/, nextcloudT
 
 /** What the renderer needs besides the proxy hosts. */
 const renderOptions = () => ({
-    // The indexer names whose names paths go to that network's .kachat Domains server.
+    // The indexer names whose names paths go to that network's Usernames server.
     namesOn: { kachat: kachatDomains.routed('mainnet'), 'kachat-testnet': kachatDomains.routed('testnet') },
 });
 
@@ -4131,7 +4131,7 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/uninstall$/, async (req, res, mat
 
 // --------------------------------------------------------- .kachat names ----
 // The .kachat names registry (KACHAT_NAMES_INDEXER.md) runs inside each network's indexer.
-// Its manifest comes from .kachat Domains alone (kachat-domains' verified `publish`, below):
+// Its manifest comes from Usernames alone (kachat-domains' verified `publish`, below):
 // there is no bundled copy and no hand-set file, so an indexer only ever follows a manifest
 // that was checked against the contract source. Every route takes ?net=mainnet|testnet.
 // Mainnet has no registry yet, so its side installs but has nothing to switch on until
@@ -4140,7 +4140,7 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/uninstall$/, async (req, res, mat
 const namesNet = (url) => kachatDomains.netOf(url.searchParams.get('net'));
 
 /**
- * The rules of the registry .kachat Domains published and verified (conf/names), so the
+ * The rules of the registry Usernames published and verified (conf/names), so the
  * Rules tab can never describe a different deployment than the one being followed.
  */
 route('GET', /^\/api\/names\/rules$/, async (req, res, match, url) => {
@@ -4153,8 +4153,8 @@ route('GET', /^\/api\/names\/rules$/, async (req, res, match, url) => {
             res,
             404,
             N.network === 'mainnet'
-                ? 'Install .kachat Domains in the Mainnet view to see the rules of the mainnet registry it verifies.'
-                : 'Install .kachat Domains to see the rules of the registry it verifies.',
+                ? 'Install Usernames in the Mainnet view to see the rules of the mainnet registry it verifies.'
+                : 'Install Usernames to see the rules of the registry it verifies.',
         );
     }
     const hashes = Object.fromEntries(Object.entries(m.artifacts || {}).map(([k, a]) => [k, a?.templateHash ?? null]));
@@ -4176,7 +4176,7 @@ route('GET', /^\/api\/names\/rules$/, async (req, res, match, url) => {
 
 /**
  * The .kachat name of each address, for the Indexer screens that list authors. Asked of whatever
- * answers /identity on that network's public name (.kachat Domains when it is routed there,
+ * answers /identity on that network's public name (Usernames when it is routed there,
  * else the indexer's own webserver) with its POST /identity/batch, and kept for ten minutes:
  * the lists refresh every few seconds and names rarely change. Answers { names: {address: label} },
  * label null for an address without one.
@@ -4241,7 +4241,7 @@ route('POST', /^\/api\/names\/identities$/, async (req, res, match, url) => {
 });
 
 /**
- * Point one network's .kachat Domains server at a manifest in conf/names, and make it re-read
+ * Point one network's Usernames server at a manifest in conf/names, and make it re-read
  * it when it is running. `up -d` applies a changed manifest *path* (it recreates the
  * container), but a new manifest under the same file name -- the usual case after a new
  * genesis -- leaves the env as it was, so restart the processes too.
@@ -4252,10 +4252,10 @@ async function useNamesManifest(net, file, onLine, { restart = true } = {}) {
     onLine(file ? `Names manifest (${N.label}) set to ${file}.` : `Names manifest (${N.label}) cleared.`);
     const state = await dockerctl.containerState(N.container);
     if (restart && state.running) {
-        onLine(`Restarting the ${N.label} .kachat Domains server so it reads the manifest...`);
+        onLine(`Restarting the ${N.label} Usernames server so it reads the manifest...`);
         await lifecycle.composeSetRunning(N.compose, true, onLine);
         await dockerctl.docker(['restart', N.container], { onLine, timeoutMs: 3 * 60_000 });
-        onLine('Done. The .kachat Domains log shows the registry it now follows.');
+        onLine('Done. The Usernames log shows the registry it now follows.');
     }
 }
 
@@ -4283,7 +4283,7 @@ async function namesPushTarget(net) {
 }
 
 /**
- * Send (or stop sending) the names paths on this network's indexer name to its .kachat Domains
+ * Send (or stop sending) the names paths on this network's indexer name to its Usernames
  * server, rewriting and reloading the proxy only when that changes. On only while the server
  * runs with a registry: a stopped server behind those paths is a 502 for every app (KQS-013).
  */
@@ -4297,7 +4297,7 @@ async function setNamesRoute(net, on, onLine = () => {}) {
     }
     onLine(
         on
-            ? `Proxy: /names, /market, /offers, /profiles and /identity on the ${N.label} indexer name now go to .kachat Domains.`
+            ? `Proxy: /names, /market, /offers, /profiles and /identity on the ${N.label} indexer name now go to Usernames.`
             : `Proxy: the names paths on the ${N.label} indexer name are back on the indexer.`,
     );
 }
@@ -4325,7 +4325,7 @@ async function reconcileNamesRoutes() {
 
 // ---- .kachat domains: the registry's own verified manifest (kachat-domains docs/KQS.md) ---
 //
-// Each network gets its own .kachat Domains server (names follower, profiles follower and a
+// Each network gets its own Usernames server (names follower, profiles follower and a
 // names-only API over its own Postgres). It needs that network's node and nothing else. The
 // shared tool image (KaspaSilver/kachat-domains) recompiles the contracts, refuses a manifest
 // that does not match them, and publishes the verified one the server follows. Install builds
@@ -4381,7 +4381,7 @@ route('GET', /^\/api\/kachat-domains$/, async (req, res, match, url) => {
  * What the names server depends on, out of K-Digital-Freedom-Indexer. Its image compiles the
  * whole kachat-webserver, but runs it names-only (/names, /market, /offers, /profiles,
  * /identity); the rest of that crate is the chat/posts indexer's, which gets commits nearly
- * every day, and counting those (and every Cargo.lock bump) made .kachat Domains report an
+ * every day, and counting those (and every Cargo.lock bump) made Usernames report an
  * update after almost every indexer commit. So: the names code, its two crates and its image.
  *
  * The repo can say better itself: docker/kachat-names/watch-paths.txt, one path or prefix per
@@ -4449,7 +4449,7 @@ async function buildNamesServer(net, onLine, { fresh = false } = {}) {
     const env = readEnvFile();
     // Read before the build, like every other build record (KQS-007).
     const latest = await selfservice.latestCommit({ repo: apps.APPS.kachat.repo, ref: env.KACHAT_REF || 'main' }).catch(() => null);
-    onLine(`Building the ${N.label} .kachat Domains server from K-Digital-Freedom-Indexer${latest ? ` (${latest.sha.slice(0, 12)})` : ''}. Only the names parts are compiled.`);
+    onLine(`Building the ${N.label} Usernames server from K-Digital-Freedom-Indexer${latest ? ` (${latest.sha.slice(0, 12)})` : ''}. Only the names parts are compiled.`);
     // An update rebuilds without the cache: the context is a git ref, and the same ref string
     // would otherwise reuse the layers of the commit it pointed at last time.
     await dockerctl.compose(['build', ...(fresh ? ['--no-cache'] : []), ...N.compose.buildable], {
@@ -4478,7 +4478,7 @@ for (const net of Object.keys(kachatDomains.NETWORKS)) {
     const N = kachatDomains.NETWORKS[net];
     const other = net === 'mainnet' ? 'testnet' : 'mainnet';
     lifecycle.registerUnit(N.unit, {
-        label: '.kachat Domains',
+        label: 'Usernames',
         tab: 'names',
         data: N.compose.data,
         hooks: {
@@ -4489,7 +4489,7 @@ for (const net of Object.keys(kachatDomains.NETWORKS)) {
             async install(onLine) {
                 const node = await lifecycle.status(N.nodeUnit).catch(() => null);
                 if (!node?.installed) {
-                    throw new Error(`Install the ${N.label} Kaspad first: the .kachat Domains server reads the registry from that node.`);
+                    throw new Error(`Install the ${N.label} Kaspad first: the Usernames server reads the registry from that node.`);
                 }
                 await apps.ensureSecrets(onLine);
                 if (net === 'mainnet') await namesNodeListener(onLine);
@@ -4545,7 +4545,7 @@ for (const net of Object.keys(kachatDomains.NETWORKS)) {
                 updateEnvFile({ [N.envManifest]: '' });
                 const otherKeeps = (await dockerctl.containerState(kachatDomains.NETWORKS[other].container)).exists;
                 if (otherKeeps) {
-                    onLine(`The registry tooling is kept: .kachat Domains is still installed on ${other}.`);
+                    onLine(`The registry tooling is kept: Usernames is still installed on ${other}.`);
                 } else {
                     await kachatDomains.removeImage(onLine);
                     removed.images.push(kachatDomains.imageTag());
@@ -4571,8 +4571,8 @@ route('POST', /^\/api\/kachat-domains\/update$/, async (req, res) => {
     for (const n of Object.keys(kachatDomains.NETWORKS)) {
         if ((await dockerctl.containerState(kachatDomains.NETWORKS[n].container)).exists) nets.push(n);
     }
-    if (!nets.length) return fail(res, 409, 'Install .kachat Domains first.');
-    const job = startJob('Update .kachat Domains', async (onLine) => {
+    if (!nets.length) return fail(res, 409, 'Install Usernames first.');
+    const job = startJob('Update Usernames', async (onLine) => {
         const latest = await selfservice.latestCommit({ repo: kachatDomains.REPO, ref: kachatDomains.ref() });
         await kachatDomains.build(latest.sha, onLine);
         const before = Object.fromEntries(nets.map((n) => [n, kachatDomains.summaryFor(n)]));
@@ -4611,8 +4611,8 @@ route('GET', /^\/api\/names\/status$/, async (req, res, match, url) => {
                 reason: 'off',
                 message:
                     N.network === 'mainnet'
-                        ? 'The .kachat Domains server is running with no registry: there is no mainnet .kachat registry yet.'
-                        : 'The .kachat Domains server has no registry loaded. Run Updates → Update.',
+                        ? 'The Usernames server is running with no registry: there is no mainnet .kachat registry yet.'
+                        : 'The Usernames server has no registry loaded. Run Updates → Update.',
             });
         }
         if (!r.ok) {
@@ -4623,7 +4623,7 @@ route('GET', /^\/api\/names\/status$/, async (req, res, match, url) => {
         sendJson(res, 200, {
             available: false,
             reason: 'unreachable',
-            message: `The ${N.label} .kachat Domains server is not running. Install it and turn it on with its switch in the sidebar.`,
+            message: `The ${N.label} Usernames server is not running. Install it and turn it on with its switch in the sidebar.`,
         });
     }
 });
@@ -4640,7 +4640,7 @@ route('GET', /^\/api\/names\/stats$/, async (req, res, match, url) => {
                 available: false,
                 message:
                     r.status === 404
-                        ? 'Update the .kachat Domains server (Updates) to see registry stats.'
+                        ? 'Update the Usernames server (Updates) to see registry stats.'
                         : r.status === 503
                           ? 'Stats show once the server has synced the registry.'
                           : `Stats returned ${r.status}.`,
@@ -4648,7 +4648,7 @@ route('GET', /^\/api\/names\/stats$/, async (req, res, match, url) => {
         }
         sendJson(res, 200, { available: true, ...(await r.json()) });
     } catch {
-        sendJson(res, 200, { available: false, message: 'The .kachat Domains server is not running.' });
+        sendJson(res, 200, { available: false, message: 'The Usernames server is not running.' });
     }
 });
 
@@ -5680,7 +5680,7 @@ async function bootstrap() {
     // so does any image built for an older release.
     kachatNfc.stopServerHelper().then(() => kachatNfc.removeOldImages()).catch(() => {});
 
-    // The names paths follow whether each .kachat Domains server is really running (KQS-013).
+    // The names paths follow whether each Usernames server is really running (KQS-013).
     reconcileNamesRoutes().catch((e) => log('names route', e));
     setInterval(() => reconcileNamesRoutes().catch(() => {}), 60_000).unref?.();
     // .kachat offer refund keeper: every 6 h per network with a running names server.

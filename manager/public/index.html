@@ -151,13 +151,13 @@
       </div>
       <!-- .kachat names registry: runs on the viewed network's indexer (mainnet has no registry yet). -->
       <div class="nav-row">
-        <button class="nav-item" data-tab="names" title=".kachat Domains">
+        <button class="nav-item" data-tab="names" title="Usernames">
           <span class="nav-dot" data-health="names"></span>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2"/></svg>
-          <span class="label">.kachat Domains</span>
+          <span class="label">Usernames</span>
         </button>
-        <label class="switch mini" title="Start or stop this network's .kachat Domains server">
-          <input type="checkbox" data-service="kachat-domains" aria-label="Turn .kachat Domains on or off">
+        <label class="switch mini" title="Start or stop this network's Usernames server">
+          <input type="checkbox" data-service="kachat-domains" aria-label="Turn Usernames on or off">
           <span class="track"></span>
         </label>
       </div>
@@ -2003,12 +2003,12 @@
 </section>
 
     <!--
-      .kachat Domains: the names registry on its own server per network (K-Digital-Freedom-Indexer
+      Usernames: the names registry on its own server per network (K-Digital-Freedom-Indexer
       docs/KACHAT_NAMES_STANDALONE.md). It needs the node and nothing else. Mainnet's registry
       went live 2026-10-09 (kachat-domains manifests/kachat-names-mainnet.json).
     -->
     <section id="tab-names" class="tab">
-      <nav class="subnav" aria-label=".kachat Domains">
+      <nav class="subnav" aria-label="Usernames">
         <button class="subtab-btn active" data-subtab="names-overview">Overview</button>
         <button class="subtab-btn" data-subtab="names-updates">Updates</button>
         <button class="subtab-btn" data-subtab="names-refunds">Refunds</button>
@@ -2022,7 +2022,7 @@
         <div class="grid">
           <article class="card span2">
             <div class="node-head">
-              <h3>.kachat Domains</h3>
+              <h3>Usernames</h3>
               <span id="kd-state" class="tag">–</span>
             </div>
             <p class="muted">
@@ -2060,7 +2060,7 @@
               <div><dt>Indexed DAA</dt><dd id="names-daa">–</dd></div>
               <div><dt>Synced</dt><dd id="names-synced">–</dd></div>
             </dl>
-            <p class="hint" id="names-status-note">Waiting for the .kachat Domains server.</p>
+            <p class="hint" id="names-status-note">Waiting for the Usernames server.</p>
           </article>
         </div>
       </div>
@@ -2069,7 +2069,7 @@
       <div id="sub-names-updates" class="subtab">
         <div class="grid">
           <article class="card span2">
-            <h3>.kachat Domains software</h3>
+            <h3>Usernames software</h3>
             <p class="muted">
               Checks <code>KaspaSilver/kachat-domains</code> (the registry tooling) and
               <code>KaspaSilver/K-Digital-Freedom-Indexer</code> (the names server) for newer commits, rebuilds
@@ -2127,7 +2127,7 @@
 
       <!-- The names server's log (names + profiles followers, API) and its database. -->
       <div id="sub-names-log" class="subtab">
-        <div class="svclog" data-svclog="names" data-title=".kachat Domains log"></div>
+        <div class="svclog" data-svclog="names" data-title="Usernames log"></div>
       </div>
 
       <div id="sub-names-uninstall" class="subtab">
@@ -2743,7 +2743,7 @@
         <p><strong>This machine runs Docker Desktop.</strong> Docker Desktop hands every visitor to the
         proxy from one internal address, so the indexer cannot tell users apart: its per-user limits
         become one limit shared by everyone, and this panel sets them high to match. That is fine at
-        home. A public K-Digital-Freedom-Indexer or .kachat Domains server belongs on a Linux host, where each
+        home. A public K-Digital-Freedom-Indexer or Usernames server belongs on a Linux host, where each
         user is counted on their own.</p>
       </div>
       <!--

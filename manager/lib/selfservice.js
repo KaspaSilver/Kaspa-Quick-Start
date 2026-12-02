@@ -484,7 +484,7 @@ echo "result=ok" >> "$S"
 // ----------------------------------------------------------------- teardown ---
 
 // Swept by name prefix rather than listed (KQS-009): a hardcoded list missed every testnet-10
-// and .kachat Domains container and volume, and would miss the next service too. Everything
+// and Usernames container and volume, and would miss the next service too. Everything
 // this stack creates is named kaspa-node-*, like uninstall.sh assumes.
 const PREFIX = 'kaspa-node-';
 const TEARDOWN_CONTAINER = 'kaspa-node-teardown';

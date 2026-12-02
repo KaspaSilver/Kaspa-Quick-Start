@@ -64,27 +64,27 @@ export const SERVICES = [
         rootOnly: true,
         testnet: true,
         label: 'K-Digital-Freedom-Indexer (testnet-10)',
-        detail: 'The testnet indexer: Posts, chat and push, plus .kachat names when .kachat Domains is installed, on a name of its own.',
+        detail: 'The testnet indexer: Posts, chat and push, plus .kachat names when Usernames is installed, on a name of its own.',
         afterNote:
-            'Send https://{domain} to the KaChat app owner: it becomes the apps\' testnet indexer. Install and start the testnet Kaspad and Indexer from the Testnet view if they are not running. Names answer here once .kachat Domains is installed and on (the proxy routes the names paths to it).',
+            'Send https://{domain} to the KaChat app owner: it becomes the apps\' testnet indexer. Install and start the testnet Kaspad and Indexer from the Testnet view if they are not running. Names answer here once Usernames is installed and on (the proxy routes the names paths to it).',
     },
     {
-        // The .kachat Domains server on a name of its own: for a machine that runs it without
+        // The Usernames server on a name of its own: for a machine that runs it without
         // a K-Digital-Freedom-Indexer. On an indexer's name its paths are routed there automatically.
         key: 'kachat-names',
         kind: 'kachat-names',
         rootOnly: true,
-        label: '.kachat Domains',
+        label: 'Usernames',
         detail: 'The .kachat names, profiles and identity API, for a server without the K-Digital-Freedom-Indexer.',
         afterNote:
-            'https://{domain} now answers /names, /market, /offers, /profiles and /identity. If this machine also publishes the K-Digital-Freedom-Indexer, you do not need this: the indexer name already routes those paths to .kachat Domains.',
+            'https://{domain} now answers /names, /market, /offers, /profiles and /identity. If this machine also publishes the K-Digital-Freedom-Indexer, you do not need this: the indexer name already routes those paths to Usernames.',
     },
     {
         key: 'kachat-names-testnet',
         kind: 'kachat-names-testnet',
         rootOnly: true,
         testnet: true,
-        label: '.kachat Domains (testnet-10)',
+        label: 'Usernames (testnet-10)',
         detail: 'The testnet .kachat names, profiles and identity API, for a server without the testnet indexer.',
         afterNote:
             'https://{domain} now answers the testnet /names, /market, /offers, /profiles and /identity. If the testnet indexer is published too, its name already routes those paths here.',
@@ -228,7 +228,7 @@ export function readiness({ nodeCfg = loadNodeConfig(), appsCfg = loadAppsConfig
     ]) {
         state[key] = {
             ready: true,
-            reason: `Answers once .kachat Domains is installed and switched on (${where} view, .kachat Domains).`,
+            reason: `Answers once Usernames is installed and switched on (${where} view, Usernames).`,
         };
     }
 

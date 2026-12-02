@@ -15,11 +15,11 @@ import { loadNodeConfig, loadTestnetNodeConfig, readJson, writeJson } from './st
  * `refundAfter` has passed, can only pay the buyer back, and takes its fee from the offer, so a
  * node operator can send those refunds for every buyer with no key and no funds. That is this.
  *
- * Every few hours, for each network whose .kachat Domains server is running with a verified
+ * Every few hours, for each network whose Usernames server is running with a verified
  * manifest, it runs the kachat-domains tool image's `refund-expired --indexer <that server>
  * --submit` against this install's own node. Two installs refunding the same offer just race:
  * the loser reports "already spent", which is not a failure. Rows it cannot use are SKIPPED and
- * the run still exits 0. On by default; Settings is on the .kachat Domains tab (Refunds).
+ * the run still exits 0. On by default; Settings is on the Usernames tab (Refunds).
  */
 
 const FILE = path.join(CONF_DIR, 'refund-keeper.json');
@@ -68,10 +68,10 @@ const running = new Set();
 
 /** Whether this network has something to keep: its names server up with a verified manifest. */
 async function ready(net) {
-    if (!kachatDomains.manifestSet(net)) return 'no verified manifest (install .kachat Domains for this network)';
+    if (!kachatDomains.manifestSet(net)) return 'no verified manifest (install Usernames for this network)';
     if (!(await kachatDomains.installedRevision())) return 'the kachat-domains tool image is not built';
     const st = await containerState(kachatDomains.NETWORKS[net].container).catch(() => null);
-    if (!st?.running) return 'its .kachat Domains server is not running';
+    if (!st?.running) return 'its Usernames server is not running';
     // Checking an offer's coins is GetUtxosByAddresses, which needs the node's UTXO index. With
     // it off every due offer would be "skip"ped and nothing refunded (KQS-035).
     if (!TARGETS[net].config().flags?.utxoindex) return "the node's UTXO index is off (Node settings)";
@@ -137,7 +137,7 @@ export async function runOnce(net, { alert = async () => {}, log = () => {} } = 
     // An image built before the keeper existed does not know the command: that is an update
     // to make, not a failing keeper, so it neither counts towards nor raises the alert.
     const tooOld = error && /unrecognized subcommand|unexpected argument '--indexer'/i.test(`${lines.join('\n')}\n${error}`);
-    if (tooOld) error = 'the kachat-domains tool image is older than the refund keeper: Update .kachat Domains (Updates tab)';
+    if (tooOld) error = 'the kachat-domains tool image is older than the refund keeper: Update Usernames (Updates tab)';
     const report = parseReport(lines);
     // A clean exit that was due to refund offers but could not read a single one of them is not
     // OK: it is how an off UTXO index or a restarting node looks from outside (KQS-035).
@@ -160,7 +160,7 @@ export async function runOnce(net, { alert = async () => {}, log = () => {} } = 
             const label = kachatDomains.NETWORKS[net].label;
             await alert(
                 `Refund keeper alert: the .kachat offer refund keeper on ${label} failed ${r.fails} times in a row (${error}). ` +
-                    'Expired offers are not being refunded to their buyers from this server. See .kachat Domains, Refunds in the panel.',
+                    'Expired offers are not being refunded to their buyers from this server. See Usernames, Refunds in the panel.',
             ).catch((e) => log(`refund-keeper: alert not sent: ${e.message}`));
         }
     } else if (!error) {
