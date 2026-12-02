@@ -5780,11 +5780,18 @@ async function saveChannels() {
         await api(`/api/kachat/deleted-channels?net=${networkView}`, { method: 'POST', body: { channels: channelState.deleted } });
         channelState.configured = true;
         setChannelsDirty(false);
+        // Counted the way the page counts them: public channels on their own, the Arcade's
+        // game rooms apart, so the toast matches the "N channels indexed" tag.
+        const games = channelState.tracked.filter((c) => GAME_CHANNELS[c]).length;
+        const chats = channelState.tracked.length - games;
+        const parts = [];
+        if (chats) parts.push(`${chats} channel${chats === 1 ? '' : 's'}`);
+        if (games) parts.push(`${games} game room${games === 1 ? '' : 's'}`);
         toast(
-            channelState.tracked.length
-                ? `${channelState.tracked.length} channels indexed. Live within about fifteen seconds.`
+            parts.length
+                ? `${parts.join(' and ')} indexed. Live within about fifteen seconds.`
                 : 'No channels tracked, so nothing is being stored.',
-            channelState.tracked.length ? '' : 'bad',
+            parts.length ? '' : 'bad',
         );
         if (activeSubtab('kachat') === 'kachat-kaplay') loadKaplayRooms();
         else loadKachatBroadcasts();
