@@ -57,7 +57,7 @@ function stackHostPorts() {
     if (Number.isInteger(gui)) taken.set(gui, 'this control panel');
     try {
         const desktop = loadAppsConfig().desktop;
-        if (desktop?.enabled && Number.isInteger(desktop.hostPort)) taken.set(desktop.hostPort, 'KaChat Desktop');
+        if (desktop?.enabled && Number.isInteger(desktop.hostPort)) taken.set(desktop.hostPort, 'K-Desktop');
     } catch {
         /* no apps config yet: nothing of theirs is published */
     }

@@ -347,7 +347,7 @@ your Apple Team ID, Key ID and `.p8` key for iPhone, and sends to K's
 there is no per-app list here. Keys stay on this machine, readable by its owner
 only.
 
-**KaChat-Desktop.** The K web client, served from this machine instead
+**K-Desktop.** The K web client, served from this machine instead
 of a website. Switch it on and open the address it gives you in a browser. It is
 a browser app, so accounts and settings live in the browser you open it with,
 and it talks to whichever node and indexer you point it at from inside the app.
@@ -398,7 +398,7 @@ Tunnel & domains, and that name only lets through what K uses
 (their files and share links). Nextcloud's web login and pages are not
 on the internet. Its background jobs run from the panel every five minutes.
 
-KaChat Desktop's live site (`https://desktop.kachat.app`) connects to it
+K-Desktop's live site (`https://desktop.kachat.app`) connects to it
 straight from the browser, so the app password never passes through a server
 K runs. For that, nginx sends CORS headers for exactly that origin, on
 only what the site calls (WebDAV files, the login check, revoking the app

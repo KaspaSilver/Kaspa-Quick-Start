@@ -93,7 +93,7 @@ export const SERVICES = [
         key: 'desktop',
         kind: 'desktop',
         sharedPath: '/app',
-        label: 'KaChat Desktop',
+        label: 'K-Desktop',
         detail: 'The browser client, served from this machine.',
         afterNote: 'Open https://{domain} in a browser. Point it at your own indexer domain if you published one.',
     },

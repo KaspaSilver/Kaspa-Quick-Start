@@ -96,7 +96,7 @@ export const APPS = {
         adminPort: 3081,
     },
     desktop: {
-        label: 'KaChat-Desktop',
+        label: 'K-Desktop',
         repo: 'KaspaSilver/KaChat-Desktop',
         profile: 'kachat-desktop',
         services: ['kachat-desktop'],
@@ -106,7 +106,7 @@ export const APPS = {
         container: 'kaspa-node-kachat-desktop',
         publish: { hostname: 'kachat-desktop', port: 5173, websocket: true },
         ports: {
-            web: { port: 5173, label: 'KaChat Desktop', hostPort: 5173 },
+            web: { port: 5173, label: 'K-Desktop', hostPort: 5173 },
         },
         adminPort: null,
     },
@@ -382,7 +382,7 @@ export function validateAppsConfig(input) {
     const d = input.desktop ?? {};
     cfg.desktop.enabled = Boolean(d.enabled);
     const dref = String(d.ref ?? 'main').trim();
-    if (!REF_RE.test(dref)) errors.push('KaChat Desktop branch or tag contains invalid characters.');
+    if (!REF_RE.test(dref)) errors.push('K-Desktop branch or tag contains invalid characters.');
     else cfg.desktop.ref = dref;
 
     cfg.desktop.publish = { web: d.publish?.web !== false };
@@ -390,9 +390,9 @@ export function validateAppsConfig(input) {
     const dport = Number(d.hostPort ?? DEFAULT_APPS_CONFIG.desktop.hostPort);
     const dtaken = reservedHostPorts().get(dport);
     if (!Number.isInteger(dport) || dport < 1 || dport > 65535) {
-        errors.push('KaChat Desktop port must be a number between 1 and 65535.');
+        errors.push('K-Desktop port must be a number between 1 and 65535.');
     } else if (dtaken) {
-        errors.push(`Port ${dport} is already used by ${dtaken}. Pick another for KaChat Desktop.`);
+        errors.push(`Port ${dport} is already used by ${dtaken}. Pick another for K-Desktop.`);
     } else {
         cfg.desktop.hostPort = dport;
     }

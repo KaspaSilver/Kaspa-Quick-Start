@@ -1735,7 +1735,7 @@ const SERVICE_NAMES = {
     node: 'the node',
     mining: 'mining',
     kachat: 'K-Digital-Freedom-Indexer',
-    desktop: 'KaChat-Desktop',
+    desktop: 'K-Desktop',
     kassigner: 'KasSigner',
     extension: 'the K Extension',
     nextcloud: 'K Nextcloud',

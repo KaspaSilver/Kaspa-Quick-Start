@@ -86,7 +86,7 @@ export const UNITS = {
         data: 'the downloaded language models, which are several gigabytes and have to be fetched again',
     },
     desktop: {
-        label: 'KaChat-Desktop',
+        label: 'K-Desktop',
         profile: 'kachat-desktop',
         services: ['kachat-desktop'],
         containers: ['kaspa-node-kachat-desktop'],

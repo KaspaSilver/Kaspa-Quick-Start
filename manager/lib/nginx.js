@@ -54,7 +54,7 @@ export const TARGET_KINDS = {
     'kachat-testnet': { label: 'K-Digital-Freedom-Indexer API (testnet-10)', websocket: true, grpc: false },
     'kachat-names': { label: '.kachat Domains API', websocket: false, grpc: false },
     'kachat-names-testnet': { label: '.kachat Domains API (testnet-10)', websocket: false, grpc: false },
-    desktop: { label: 'KaChat Desktop', websocket: true, grpc: false },
+    desktop: { label: 'K-Desktop', websocket: true, grpc: false },
     nextcloud: { label: 'K Nextcloud', websocket: false, grpc: false, httpsOnly: true },
     custom: { label: 'Custom host:port', websocket: false, grpc: false },
 };
