@@ -5457,6 +5457,8 @@ const SCHED_PAGE = 25;
 let schedPage = { page: 1, total: 0 };
 const SCHED_STATUS = {
     scheduled: ['Waiting', 'warn'],
+    // Claimed by the scheduler and being relayed to the node; it lasts seconds.
+    submitting: ['Sending', 'warn'],
     submitted: ['Sent', 'ok'],
     failed: ['Failed', 'bad'],
     cancelled: ['Cancelled', 'off'],
@@ -5477,9 +5479,10 @@ function renderSchedRows(rows) {
         ? rows
               .map((r) => {
                   const [label, cls] = SCHED_STATUS[r.status] || [r.status, 'off'];
-                  // Waiting: when it will go out. Finished: when it went (or was due).
-                  const at = r.status === 'scheduled' ? r.not_before : r.submitted_at || r.not_before;
-                  const when = r.status === 'scheduled' ? kUntil(r.not_before - now) : kAge(now - at);
+                  // Waiting or sending: when it is due. Finished: when it went (or was due).
+                  const pending = r.status === 'scheduled' || r.status === 'submitting';
+                  const at = pending ? r.not_before : r.submitted_at || r.not_before;
+                  const when = pending ? kUntil(r.not_before - now) : kAge(now - at);
                   const text = String(r.post_content ?? '');
                   const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
                   return `<tr>
