@@ -18,6 +18,7 @@ const publishOf = (kind) => OWN_PUBLISH[kind] ?? APPS[kind]?.publish;
 /** The Usernames server that takes the names paths on each indexer's name. */
 const NAMES_FOR_INDEXER = { kachat: KACHAT_NAMES_PUBLISH, 'kachat-testnet': KACHAT_NAMES_TESTNET_PUBLISH };
 import { DASHBOARD_PORT } from './bridge.js';
+import { writeFileAtomic } from './store.js';
 
 const DOMAIN_RE = /^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$/;
 // A path is a location prefix, so it has to be safe to paste into the nginx
@@ -92,6 +93,9 @@ export function rateLimitOf(proxy) {
     return Number.isInteger(n) && n >= 1 && n <= MAX_RATE_LIMIT ? n : null;
 }
 
+// Target kinds that never share a name with anything, by the label used in errors.
+const OWN_NAME = { grpc: 'Kaspad gRPC', manager: 'This control panel' };
+
 /** Throws on anything that would let a value escape into the nginx grammar. */
 export function validateProxy(proxy, { existing = [], panelHasPassword = true, names = null } = {}) {
     const errors = [];
@@ -132,15 +136,20 @@ export function validateProxy(proxy, { existing = [], panelHasPassword = true, n
     }
 
     if (!TARGET_KINDS[proxy.target?.kind]) errors.push('Unknown target type.');
-    // gRPC is served on a listener of its own (GRPC_PORT), and the tunnel route for its name
-    // points there rather than at TUNNEL_PORT, so the name cannot carry anything else.
+    // Two kinds need a name to themselves. gRPC is served on a listener of its own
+    // (GRPC_PORT), and the tunnel route for its name points there rather than at
+    // TUNNEL_PORT. The panel holds the keys to the Docker daemon: anything else on its
+    // name shares its origin, so a script injected there (a chat client showing
+    // strangers' messages, a LAN page) could call /api with the panel's cookie.
     if (domain && !errors.length) {
         const sameName = existing.filter((p) => p.id !== proxy.id && p.domain === domain);
-        if (proxy.target?.kind === 'grpc' && path !== '/') errors.push('Kaspad gRPC has to be at the root of its name.');
-        if (proxy.target?.kind === 'grpc' && sameName.length) {
-            errors.push(`Kaspad gRPC needs a name of its own, and ${domain} already serves something else.`);
-        } else if (sameName.some((p) => p.target?.kind === 'grpc')) {
-            errors.push(`${domain} carries Kaspad gRPC, which needs the name to itself. Use another name.`);
+        const loner = OWN_NAME[proxy.target?.kind];
+        const holder = sameName.find((p) => OWN_NAME[p.target?.kind]);
+        if (loner && path !== '/') errors.push(`${loner} has to be at the root of its name.`);
+        if (loner && sameName.length) {
+            errors.push(`${loner} needs a name of its own, and ${domain} already serves something else.`);
+        } else if (holder) {
+            errors.push(`${domain} carries ${OWN_NAME[holder.target.kind]}, which needs the name to itself. Use another name.`);
         }
     }
 
@@ -756,7 +765,7 @@ server {
     }
 }
 `;
-    fs.writeFileSync(path.join(NGINX_CONF_D, '00-default.conf'), grpcOn ? BASE_CONF + grpcDefault : BASE_CONF, 'utf8');
+    writeFileAtomic(path.join(NGINX_CONF_D, '00-default.conf'), grpcOn ? BASE_CONF + grpcDefault : BASE_CONF);
 
     // Grouped by name: several services can share one, and nginx wants them in
     // one server block rather than in competing ones.
@@ -770,7 +779,7 @@ server {
     for (const [domain, hosts] of byDomain) {
         const file = `10-${domain}.conf`;
         keep.add(file);
-        fs.writeFileSync(path.join(NGINX_CONF_D, file), renderDomain(domain, hosts, nodeConfig, options), 'utf8');
+        writeFileAtomic(path.join(NGINX_CONF_D, file), renderDomain(domain, hosts, nodeConfig, options));
     }
 
     // htpasswd files stay per host: two services on one name can have different
@@ -778,7 +787,7 @@ server {
     for (const proxy of proxies) {
         const htpasswd = path.join(NGINX_SNIPPETS, `${proxy.id}.htpasswd`);
         if (proxy.auth?.enabled && proxy.auth.htpasswd) {
-            fs.writeFileSync(htpasswd, `${proxy.auth.htpasswd}\n`, 'utf8');
+            writeFileAtomic(htpasswd, `${proxy.auth.htpasswd}\n`);
         } else if (fs.existsSync(htpasswd)) {
             fs.rmSync(htpasswd);
         }

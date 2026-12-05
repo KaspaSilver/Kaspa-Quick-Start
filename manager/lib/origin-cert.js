@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { writeFileAtomic } from './store.js';
 
 /**
  * A self-signed certificate for nginx's gRPC listener, made with nothing but
@@ -84,8 +85,8 @@ export function ensureCert(certFile, keyFile, cn) {
         // Missing or unreadable: make a new pair below.
     }
     const { cert, key } = selfSigned(cn);
-    fs.writeFileSync(keyFile, key, { mode: 0o600 });
+    writeFileAtomic(keyFile, key, { mode: 0o600 });
     fs.chmodSync(keyFile, 0o600);
-    fs.writeFileSync(certFile, cert, 'utf8');
+    writeFileAtomic(certFile, cert);
     return true;
 }

@@ -24,6 +24,7 @@ import {
     saveNodeConfig,
     saveProxies,
     saveTestnetNodeConfig,
+    writeFileAtomic,
     writeJson,
 } from './lib/store.js';
 import { buildArgs, portMatrix, ports, publicPorts, renderPortsOverride, renderTestnetPortsOverride, setPortState, writeArgsFile, writeTestnetArgsFile } from './lib/kaspad-args.js';
@@ -339,7 +340,7 @@ function argsDrifted() {
 
 function recordAppliedArgs() {
     try {
-        fs.writeFileSync(APPLIED_ARGS_FILE, `${JSON.stringify({ hash: argsHash(), at: new Date().toISOString() }, null, 2)}\n`);
+        writeFileAtomic(APPLIED_ARGS_FILE, `${JSON.stringify({ hash: argsHash(), at: new Date().toISOString() }, null, 2)}\n`);
     } catch (err) {
         log(`could not record applied kaspad arguments: ${err.message}`);
     }
@@ -817,6 +818,10 @@ route('PUT', /^\/api\/kachat\/backup$/, async (req, res) => {
 route('POST', /^\/api\/kachat\/backup\/run$/, async (req, res) => {
     const cfg = backup.loadConfig();
     if (!cfg.dest) return fail(res, 400, 'Set and save a destination folder first.');
+    // An update or stop in the queue could take the database away mid-dump.
+    if (jobs.busy || jobs.pending.length) {
+        return fail(res, 409, 'The Update Queue is busy. Back up once it has finished (System, Update Queue).');
+    }
     // Fire-and-forget: a full backup can take a while; the UI polls GET /api/kachat/backup.
     backup.runBackup(log).catch((e) => log(`[backup] ${e.message}`));
     sendJson(res, 202, { started: true });
@@ -888,9 +893,10 @@ function scheduleExternalIpWatch(log = () => {}) {
         if (!cfg.peering?.externalipAuto) return;
         const ip = await network.publicIp().catch(() => null);
         if (!ip || ip === cfg.peering.externalip) return;
-        // Something else is mid-job, or the panel is being replaced. Persist nothing and
-        // leave the difference in place, so the next tick sees it still needs doing and retries.
-        if (jobs.busy || replacing) return;
+        // Something else is mid-job, a backup or restore runs, or the panel is being replaced.
+        // Persist nothing and leave the difference in place, so the next tick sees it still
+        // needs doing and retries.
+        if (jobs.busy || replacing || backup.busy()) return;
 
         const was = cfg.peering.externalip || '(none)';
         cfg.peering.externalip = ip;
@@ -1486,9 +1492,22 @@ route('POST', /^\/api\/proxy\/enabled$/, async (req, res) => {
     const enabled = Boolean(body.enabled);
     if (enabled === proxyEnabled()) return sendJson(res, 200, { ok: true, unchanged: true });
 
-    const job = startJob(enabled ? 'Start reverse proxy' : 'Stop reverse proxy', (onLine) =>
-        applyProxyState(enabled, onLine),
-    );
+    // Saved now, not when the job runs, as Mining does: a Stop clicked while the Start
+    // still waits in the queue would otherwise read "already off", answer unchanged, and
+    // the Start would then turn the proxy on.
+    const setEnabled = (on) => {
+        const mgr = loadManagerConfig();
+        mgr.proxy.enabled = on;
+        saveManagerConfig(mgr);
+    };
+    setEnabled(enabled);
+    let job;
+    try {
+        job = startJob(enabled ? 'Start reverse proxy' : 'Stop reverse proxy', (onLine) => applyProxyState(enabled, onLine));
+    } catch (err) {
+        setEnabled(!enabled);
+        throw err;
+    }
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
 
@@ -1569,6 +1588,13 @@ async function replacePanel(what, start) {
  */
 function startJob(name, fn) {
     if (replacing) throw Object.assign(new Error(replacingMessage()), { httpStatus: 409 });
+    // A restore stops the indexer and writes its database; an Update, Stop or Uninstall
+    // queued meanwhile would recreate (or delete) those containers under it, and a backup
+    // would be cut short the same way.
+    if (backup.busy()) {
+        const what = backup.status().restoring ? 'A KaChat restore' : 'A KaChat backup';
+        throw Object.assign(new Error(`${what} is running. Try again once it has finished (K-Digital-Freedom-Indexer, Backups).`), { httpStatus: 409 });
+    }
     return jobs.start(name, fn);
 }
 
@@ -3280,7 +3306,8 @@ route('POST', /^\/api\/bots\/([a-z0-9-]+)\/sweep$/, async (req, res, match) => {
     const problem = bots.payoutProblem(to, apps.loadAppsConfig().bot.network);
     if (problem) return fail(res, 409, problem);
     if (!(await botImageBuilt())) return fail(res, 409, 'Rebuild the KaChat Bot first (Bot, Updates, Rebuild).');
-    const job = startJob(`Send ${b.type} bot funds to your wallet`, async (onLine) => {
+    // The address in the name: two bots of one type are two jobs, not one the queue merges.
+    const job = startJob(`Send ${b.type} bot funds (…${String(b.address).slice(-8)}) to your wallet`, async (onLine) => {
         onLine(`Sending everything in ${b.address} to ${to}.`);
         bots.ownBotState(); // the one-off runs as the bot user (BOT-008/009)
         const { stdout } = await dockerctl.compose(
@@ -3645,6 +3672,8 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
         if (!buildable.length) throw new Error(`${app.label} has nothing to build.`);
         // Read before the build, so a push while it runs shows up as an update (KQS-007).
         const upstream = await apps.checkUpstream(name, cfg);
+        // Nextcloud more than one major behind stable is stepped through them, one per Update.
+        const ncTag = name === 'nextcloud' ? await apps.nextcloudBuildTag(onLine) : 'stable';
         // --no-cache: the build context is a git ref, and Docker would otherwise
         // reuse the layer it already has for that same ref string.
         //
@@ -3670,6 +3699,12 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
             if (name === 'nextcloud') await nextcloudAfterStart(onLine);
         } else {
             onLine(`${app.label} is stopped, so it stays stopped. It runs the new build when you start it.`);
+        }
+        if (ncTag !== 'stable') {
+            // Not stable's digest, so the update check still offers the next step.
+            apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: upstream.ref, builtAt: new Date().toISOString() });
+            onLine(`${app.label} is now on Nextcloud ${ncTag}. Press Update again to go on towards ${upstream.image}.`);
+            return;
         }
         apps.writeBuildRecord(name, { sha: upstream.latestSha, ref: upstream.ref, builtAt: new Date().toISOString() });
         onLine(`${app.label} is now running ${upstream.shortSha}.`);
@@ -4478,7 +4513,9 @@ for (const net of Object.keys(kachatDomains.NETWORKS)) {
     const N = kachatDomains.NETWORKS[net];
     const other = net === 'mainnet' ? 'testnet' : 'mainnet';
     lifecycle.registerUnit(N.unit, {
-        label: 'Usernames',
+        // Told apart like the other testnet units: the queue treats two waiting jobs with
+        // one name as one, so Install on Testnet then Mainnet used to run only the second.
+        label: net === 'testnet' ? 'Usernames (testnet-10)' : 'Usernames',
         tab: 'names',
         data: N.compose.data,
         hooks: {
@@ -5539,6 +5576,30 @@ function migrateToTunnel() {
 }
 
 /**
+ * Hosts saved before validateProxy refused them, brought in line at every start.
+ *
+ * - A gRPC host with a password ticked: renderGrpcDomain never asks for one, so it was
+ *   always open, and the "password" tag on the page said otherwise. The tick goes.
+ * - The panel on a name that serves something else: that service shares the panel's
+ *   origin and can call /api with its cookie. The panel comes off that name; it stays
+ *   reachable on this machine, and can be given a name of its own again.
+ */
+function enforceOwnNames() {
+    const proxies = loadProxies();
+    let changed = false;
+    for (const p of proxies) {
+        if (p.target?.kind === 'grpc' && p.auth?.enabled) {
+            delete p.auth;
+            changed = true;
+            log(`publishing: ${p.domain} (gRPC) was never password protected, gRPC apps cannot send one. The password setting is removed; use an IP allowlist to limit who connects.`);
+        }
+    }
+    const shared = proxies.filter((p) => p.target?.kind === 'manager' && proxies.some((o) => o !== p && o.domain === p.domain));
+    for (const p of shared) log(`publishing: this panel is taken off ${p.domain}, which also serves something else and so could act as the panel. Give the panel a name of its own.`);
+    if (shared.length || changed) saveProxies(proxies.filter((p) => !shared.includes(p)));
+}
+
+/**
  * The proxy container of an older version still holds ports 80 and 443: a
  * published port is fixed when a container is created, and the compose file no
  * longer asks for them. Recreated once, here, so the ports close. Its configs
@@ -5586,6 +5647,7 @@ async function bootstrap() {
     }
 
     migrateToTunnel();
+    enforceOwnNames();
 
     const cfg = loadNodeConfig();
     migrateExposeModel(cfg);

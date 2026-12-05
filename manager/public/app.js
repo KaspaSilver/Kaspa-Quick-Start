@@ -965,7 +965,11 @@ function refreshKaspadForView() {
     // and a Posts page belong to the other network's indexer.
     channelState.dirty = false;
     kapostsPage = { page: 1, total: 0 };
+    schedPage = { page: 1, total: 0 };
     bcastPage = { page: 1, total: 0 };
+    // A Word filter scan lists what the other indexer holds, and "Delete these" goes to the one
+    // on screen: hide it, so nothing is deleted that was never shown.
+    resetWordFilterScan();
     if (activeSubtab('kachat')) refreshKachatPanel();
     if (activeSubtab('kachat') === 'kachat-kaplay') loadKaplay();
     if (activeSubtab('kachat') === 'kachat-profiles') loadProfiles().catch(() => {});
@@ -6570,14 +6574,24 @@ async function loadWordFilter() {
     renderWordFilterWords();
 }
 
+function resetWordFilterScan() {
+    $('kachat-wf-scan-result').hidden = true;
+    $('kachat-wf-purged').hidden = true;
+    $('kachat-wf-purge').dataset.total = '0';
+    setWfTag('kachat-wf-scan-tag', '–');
+}
+
 /** The dry run: what the list catches among stored messages now. Nothing is deleted. */
 async function scanWordFilter() {
     const button = $('kachat-wf-scan');
     button.disabled = true;
     $('kachat-wf-purged').hidden = true;
     setWfTag('kachat-wf-scan-tag', 'checking…');
+    const base = kachatBase();
     try {
         const r = await kachat('word-filter/purge', { method: 'POST', body: { dry_run: true } });
+        // The network was switched while it ran: the answer is the other indexer's.
+        if (kachatBase() !== base) return;
         const matches = r.matches ?? [];
         const total = r.total ?? matches.length;
         const parts = [];
@@ -6599,6 +6613,7 @@ async function scanWordFilter() {
         $('kachat-wf-purge').textContent = `Delete ${total === 1 ? 'this message' : `these ${fmtNum(total)} messages`}`;
         $('kachat-wf-purge').dataset.total = String(total);
     } catch (e) {
+        if (kachatBase() !== base) return;
         setWfTag('kachat-wf-scan-tag', 'failed', 'off');
         $('kachat-wf-scan-result').hidden = true;
         toast(e.status === 404 ? WF_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message, 'bad');

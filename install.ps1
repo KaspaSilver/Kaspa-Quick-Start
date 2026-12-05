@@ -336,7 +336,12 @@ function Write-TextFile {
     # LF endings and no BOM: docker compose keeps a trailing CR as part of the
     # value, which would corrupt STACK_DIR and every path derived from it.
     $normalized = $Content -replace "`r`n", "`n"
-    [System.IO.File]::WriteAllText($Path, $normalized, (New-Object System.Text.UTF8Encoding $false))
+    # Written beside it and swapped in, so a full disk leaves the old file whole
+    # rather than an empty .env.
+    $tmp = "$Path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $normalized, (New-Object System.Text.UTF8Encoding $false))
+    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, $null) }
+    else { [System.IO.File]::Move($tmp, $Path) }
 }
 
 # Written into every install directory. uninstall.ps1 deletes a folder whole only
@@ -429,7 +434,7 @@ function Get-Stack {
     $installed = Join-Path $StackDir 'conf\panel-installed'
     if ($sha) {
         # LF line endings: the panel reads it on Linux.
-        [System.IO.File]::WriteAllText($installed, "repo=$StackRepo`nref=$StackRef`nsha=$sha`n")
+        Write-TextFile $installed "repo=$StackRepo`nref=$StackRef`nsha=$sha`n"
     } elseif (Test-Path $installed) {
         Remove-Item $installed -Force
     }

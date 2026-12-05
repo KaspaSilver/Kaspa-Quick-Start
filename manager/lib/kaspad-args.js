@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { KASPAD_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE, PORTS_OVERRIDE, PORTS_TESTNET_OVERRIDE } from './paths.js';
-import { NETWORKS } from './store.js';
+import { NETWORKS, writeFileAtomic } from './store.js';
 
 export const ports = (cfg) => NETWORKS[cfg.network] ?? NETWORKS.mainnet;
 
@@ -117,7 +117,7 @@ export function writeArgsFile(cfg, siblings = {}, file = KASPAD_ARGS_FILE) {
         `# utxoindex-managed: ${cfg.flags.utxoindex ? 'on' : 'off'}`,
         '',
     ].join('\n');
-    fs.writeFileSync(file, `${header}${args.join('\n')}\n`, 'utf8');
+    writeFileAtomic(file, `${header}${args.join('\n')}\n`);
     return args;
 }
 
@@ -175,7 +175,7 @@ export function renderPortsOverride(cfg, { file = PORTS_OVERRIDE, service = 'kas
     if (mappings.length === 0) lines.push('      []');
     for (const { bind, port } of mappings) lines.push(`      - "${bind}:${port}:${port}/tcp"`);
 
-    fs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+    writeFileAtomic(file, `${lines.join('\n')}\n`);
     return mappings.map((m) => m.port);
 }
 

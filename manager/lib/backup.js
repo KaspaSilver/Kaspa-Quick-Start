@@ -104,18 +104,35 @@ export function listDrives() {
     });
 }
 
+// Every step has a deadline. One that hangs (a pg_dump waiting on a lock, a wget that never
+// ends) kept `running` true for good, and with it every later backup and restore, every panel
+// update and every port or bind change refused with 409 until the panel was restarted.
+const STEP_MS = 10 * 60_000;
+const BULK_MS = 2 * 60 * 60_000; // moving the data itself: the dump, the export, the archive
+
+/** Kills the children and rejects once `ms` has passed; returns the clear function. */
+function deadline(children, ms, what, reject) {
+    const t = setTimeout(() => {
+        for (const c of children) if (c.exitCode === null) c.kill('SIGKILL');
+        reject(new Error(`${what} did not finish within ${Math.round(ms / 60_000)} minutes, so it was stopped.`));
+    }, ms);
+    t.unref?.();
+    return () => clearTimeout(t);
+}
+
 /** Spawn a command, capturing stderr; resolve on exit 0, reject otherwise. */
-function spawnP(cmd, args, { env } = {}) {
+function spawnP(cmd, args, { env, timeoutMs = STEP_MS } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(cmd, args, env ? { env } : {});
+        const clear = deadline([child], timeoutMs, `docker ${args.slice(0, 2).join(' ')}`, reject);
         let err = '';
         if (child.stderr) child.stderr.on('data', (d) => { if (err.length < 4000) err += d.toString(); });
-        child.on('error', reject);
-        child.on('close', (code) =>
-            code === 0
-                ? resolve()
-                : reject(new Error(`docker ${args.slice(0, 2).join(' ')} exited ${code}: ${err.trim().slice(0, 600)}`)),
-        );
+        child.on('error', (e) => { clear(); reject(e); });
+        child.on('close', (code) => {
+            clear();
+            if (code === 0) resolve();
+            else reject(new Error(`docker ${args.slice(0, 2).join(' ')} exited ${code}: ${err.trim().slice(0, 600)}`));
+        });
     });
 }
 
@@ -124,10 +141,11 @@ function spawnP(cmd, args, { env } = {}) {
  * died halfway is never taken for a good one. A side that quits early breaks the pipe
  * (EPIPE); that is caught here, because unhandled it takes the whole panel down.
  */
-function pipeP(fromArgs, toArgs, what) {
+function pipeP(fromArgs, toArgs, what, timeoutMs = BULK_MS) {
     return new Promise((resolve, reject) => {
         const from = spawn('docker', fromArgs);
         const to = spawn('docker', toArgs);
+        const clear = deadline([from, to], timeoutMs, what, reject);
         let err = '';
         const codes = [];
         const keep = (d) => { if (err.length < 4000) err += d.toString(); };
@@ -140,6 +158,7 @@ function pipeP(fromArgs, toArgs, what) {
         const done = (code) => {
             codes.push(code);
             if (codes.length < 2) return;
+            clear();
             if (codes.every((c) => c === 0)) resolve();
             else reject(new Error(`${what} failed: ${err.trim().slice(0, 600)}`));
         };
@@ -193,7 +212,7 @@ export async function runBackup(log = () => {}) {
                     'wget -q --header="x-internal-secret: $KACHAT_INTERNAL_SECRET" -O "$1/chat-store.export" "$2"',
                 'sh', stage, CHAT_EXPORT_URL,
             ],
-            { env: secretEnv() },
+            { env: secretEnv(), timeoutMs: BULK_MS },
         );
         // 2) Posts DB dump → stage
         progress = { step: 2, of: 3, label: 'Dumping Posts database…' };
@@ -208,7 +227,7 @@ export async function runBackup(log = () => {}) {
                 'mv -f "/w/$4" "/w/$1" && rm -rf "$2" && ' +
                 'ls -t /w/kachat-backup-*.tar.gz 2>/dev/null | tail -n +"$3" | xargs -r rm -f',
             'sh', name, stage, String(keep + 1), tmp,
-        ]);
+        ], { timeoutMs: BULK_MS });
         const last = { ok: true, at: Date.now(), date: localDate(), file: name, ms: Date.now() - started };
         saveConfig({ last });
         log(`[backup] done: ${name} (${last.ms} ms)`);
@@ -316,7 +335,7 @@ export async function restoreBackup(filePath, log = () => {}) {
                     '--header="x-internal-secret: $KACHAT_INTERNAL_SECRET" --post-file="$1/chat-store.export" "$2" >/dev/null',
                 'sh', stage, CHAT_IMPORT_URL,
             ],
-            { env: secretEnv() },
+            { env: secretEnv(), timeoutMs: BULK_MS },
         );
         await spawnP('docker', ['run', '--rm', '-v', mount, IMG, 'sh', '-c', 'rm -rf "$1"', 'sh', stage]).catch(() => {});
         log(`[restore] done from ${file}`);

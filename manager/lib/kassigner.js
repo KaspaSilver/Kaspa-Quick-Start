@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { CONF_DIR, STACK_LOCAL, hostPath } from './paths.js';
 import { docker } from './dockerctl.js';
 import { github } from './github.js';
+import { writeFileAtomic } from './store.js';
 
 /**
  * KasSigner: an air-gapped signing device, not a service.
@@ -103,7 +104,7 @@ const readState = () => {
 };
 const writeState = (s) => {
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, `${JSON.stringify(s, null, 2)}\n`);
+    writeFileAtomic(STATE_FILE, `${JSON.stringify(s, null, 2)}\n`);
 };
 
 export const loadState = readState;
@@ -611,31 +612,23 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
     // KasSigner has closed its USB port, and resetting it from here can fail outright ("Protocol
     // error") or bring it back on another port; a board already in download mode answers as it is.
     onLine('Connecting to the board. This changes nothing on it.');
-    let reached = false;
-    for (const strategy of CONNECT_STRATEGIES) {
-        const at = await findBoard(id, port);
-        if (!at) {
-            onLine('The board is not on USB right now. Waiting a moment for it to come back...');
-            await new Promise((resolve) => setTimeout(resolve, 3000));
-            port = (await findBoard(id, port)) || port;
-            continue;
-        }
-        if (at !== port) onLine(`The board is on ${at} now.`);
-        port = at;
-        onLine(strategy.note);
-        try {
-            await docker(
-                esptool(port, ['--before', strategy.before, '--after', 'no_reset', '--connect-attempts', strategy.attempts, 'read_mac']),
-                { onLine: withoutTraceback(onLine), timeoutMs: 2 * 60_000 },
+    const reached = await reachBoard({ id, port, esptool, command: 'read_mac', onLine });
+    if (!reached) throw notReady('The board did not answer: it is not in download mode, and a running KasSigner keeps its USB port closed.');
+    port = reached.port;
+
+    // The P4 image begins with 0x2000 bytes of 0xFF, so esptool finds no header there to check
+    // the chip revision against and writes it to any P4. The firmware runs on v1.x only (its
+    // header says min v1.0, max v1.99); the connect above printed which one this is.
+    if (target?.chip === 'esp32p4') {
+        const rev = /ESP32-P4[^\n]*?revision v(\d+)\.(\d+)/i.exec(reached.stdout);
+        if (!rev) throw new Error('Could not read which ESP32-P4 revision this board is, so nothing was written.');
+        if (rev[1] !== '1') {
+            throw new Error(
+                `This board is an ESP32-P4 revision v${rev[1]}.${rev[2]}. KasSigner's P4 firmware runs on revision v1.x only, ` +
+                    'so it would not start on this one. Nothing was written.',
             );
-            reached = true;
-            break;
-        } catch (err) {
-            onLine(`  did not answer (${lastLine(err.message)})`);
-            await new Promise((resolve) => setTimeout(resolve, 2000));
         }
     }
-    if (!reached) throw notReady('The board did not answer: it is not in download mode, and a running KasSigner keeps its USB port closed.');
 
     onLine('');
     onLine(`Writing the ${label} for ${target?.label ?? board} to ${port} at ${offset}.`);
@@ -748,6 +741,49 @@ const CONNECT_STRATEGIES = [
     { before: 'no_reset', attempts: '7', note: 'Connecting again after the reset.' },
 ];
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Reaches a board with a command that changes nothing, trying each of CONNECT_STRATEGIES in
+ * turn. --after no_reset leaves it in download mode for the write: reset, a released KasSigner
+ * would boot and close its USB port again. A reset drops an S3 off USB for a few seconds, so a
+ * board that is not there is waited for, up to a deadline, and then given the same try: moving
+ * on to the next strategy instead used to skip the last one, "Connecting again after the
+ * reset", whenever the board took longer than one short wait to come back.
+ * Returns { port, stdout }, or null when nothing answered.
+ */
+async function reachBoard({ id, port, esptool, command, onLine }) {
+    for (const strategy of CONNECT_STRATEGIES) {
+        let at = await findBoard(id, port);
+        if (!at) {
+            onLine('The board is not on USB right now. Waiting for it to come back...');
+            for (const until = Date.now() + 15_000; !at && Date.now() < until; ) {
+                await sleep(1000);
+                at = await findBoard(id, port);
+            }
+            if (!at) {
+                onLine('  it did not come back within 15 seconds.');
+                continue;
+            }
+        }
+        if (at !== port) onLine(`The board is on ${at} now.`);
+        port = at;
+        onLine(strategy.note);
+        try {
+            const { stdout } = await docker(
+                esptool(port, ['--before', strategy.before, '--after', 'no_reset', '--connect-attempts', strategy.attempts, command]),
+                { onLine: withoutTraceback(onLine), timeoutMs: 2 * 60_000 },
+            );
+            return { port, stdout: String(stdout ?? '') };
+        } catch (err) {
+            onLine(`  did not answer (${lastLine(err.message)})`);
+            // A reset drops the USB port; give it a moment to come back.
+            await sleep(2000);
+        }
+    }
+    return null;
+}
+
 /** Where a board is now. Its by-id name carries its MAC, so it survives coming back as another port. */
 async function findBoard(id, port) {
     const devices = await detectDevices();
@@ -824,32 +860,9 @@ export async function restoreFactory({ port, board, onLine = () => {} }) {
 
     onLine('');
     onLine('Reading the security settings on the board. This changes nothing.');
-    let stdout = null;
-    for (const strategy of CONNECT_STRATEGIES) {
-        const at = await findBoard(id, port);
-        if (!at) {
-            onLine('The board is not on USB right now. Waiting a moment for it to come back...');
-            await new Promise((resolve) => setTimeout(resolve, 3000));
-            port = (await findBoard(id, port)) || port;
-            continue;
-        }
-        if (at !== port) onLine(`The board is on ${at} now.`);
-        port = at;
-        onLine(strategy.note);
-        try {
-            // --after no_reset leaves it in download mode for the write. Reset, a
-            // released KasSigner would boot and close its USB port again.
-            ({ stdout } = await docker(
-                esptool(port, ['--before', strategy.before, '--after', 'no_reset', '--connect-attempts', strategy.attempts, 'get_security_info']),
-                { onLine: withoutTraceback(onLine), timeoutMs: 2 * 60_000 },
-            ));
-            break;
-        } catch (err) {
-            onLine(`  did not answer (${lastLine(err.message)})`);
-            // A reset drops the USB port; give it a moment to come back.
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-    }
+    const reached = await reachBoard({ id, port, esptool, command: 'get_security_info', onLine });
+    if (reached) port = reached.port;
+    const stdout = reached?.stdout ?? null;
     if (stdout === null) throw unplugged('The board did not answer: it is not in download mode, and KasSigner keeps its USB port switched off.');
 
     const locked = [

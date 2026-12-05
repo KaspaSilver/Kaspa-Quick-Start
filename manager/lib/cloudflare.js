@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { CONF_DIR } from './paths.js';
-import { loadDomains, loadProxies, readEnvFile, readJson, saveDomains, updateEnvFile, writeJson } from './store.js';
+import { loadDomains, loadProxies, readEnvFile, readJson, saveDomains, updateEnvFile, writeJson, writeFileAtomic } from './store.js';
 import { compose, containerState } from './dockerctl.js';
 import { GRPC_PORT, TUNNEL_PORT, grpcNames } from './nginx.js';
 import * as cf from './cloudflare-api.js';
@@ -68,7 +68,7 @@ const err400 = (message) => Object.assign(new Error(message), { status: 400 });
 
 function writeSecret(file, contents) {
     fs.mkdirSync(CLOUDFLARE_DIR, { recursive: true });
-    fs.writeFileSync(file, contents, { mode: 0o600 });
+    writeFileAtomic(file, contents, { mode: 0o600 });
     // 0600 whether or not it existed: one restored from a backup must not stay readable.
     fs.chmodSync(file, 0o600);
 }

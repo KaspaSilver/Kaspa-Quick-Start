@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { logs } from './dockerctl.js';
 import { CONF_DIR } from './paths.js';
-import { updateEnvFile } from './store.js';
+import { updateEnvFile, writeFileAtomic } from './store.js';
 
 /**
  * The testnet-10 CPU miner (kaspanet/cpuminer, the "kaspa-miner" Kaspa core maintains
@@ -47,7 +47,7 @@ export function validate(input) {
 
 export function saveConfig(cfg) {
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    fs.writeFileSync(CONFIG_FILE, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    writeFileAtomic(CONFIG_FILE, `${JSON.stringify(cfg, null, 2)}\n`);
     writeEnv(cfg);
 }
 

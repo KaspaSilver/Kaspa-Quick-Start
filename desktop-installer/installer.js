@@ -10,6 +10,7 @@
 // tails the log for progress and watches the done file for the result.
 
 const cp = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -20,6 +21,12 @@ const RAW = 'https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/mai
 // local account could pre-create /tmp/<name>.done and fake a result, or plant a symlink the root
 // shell would write through (KQS-020).
 const runDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'kqs-'));
+// What a root shell writes (macOS's log, the done file) goes in a folder that shell makes
+// itself, in the sticky /tmp, never in the user's run directory: anything running as the
+// user could put a symlink there that root would then write through. The app only
+// names it; mkdir refuses a name that already exists, and the done file is believed only
+// from a folder root owns.
+const rootOutDir = () => path.join('/tmp', `kqs-out-${crypto.randomBytes(8).toString('hex')}`);
 const sh = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`; // single-quote for POSIX shells
 const osa = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`; // AppleScript string
 // A PowerShell single-quoted string: nothing inside is special except the quote
@@ -71,6 +78,8 @@ function posixBootstrap(scriptFile, args, logFile, doneFile, { toLog = false } =
     `[ -d ${sh(dir)} ] && find ${sh(dir)} -path ${sh(path.join(dir, 'conf', 'bot'))} -prune -o ! -uid ${uid} -exec chown -h ${uid}:${gid} {} + 2>/dev/null; ` +
     `printf '%s' "$code" > ${sh(`${doneFile}.tmp`)} && mv -f ${sh(`${doneFile}.tmp`)} ${sh(doneFile)}; ` +
     `echo "[installer] finished with code $code"`;
+  const outDir = path.dirname(doneFile);
+  const mkout = `umask 022; mkdir -m 755 ${sh(outDir)} || { echo "[installer] ${outDir} already exists, so nothing was run."; exit 1; }; `;
   // Two ways the app gets progress, one per elevation channel:
   //   - Linux (pkexec) streams the child's stdout/stderr live, so leave output on
   //     the pipe the app captures.
@@ -82,7 +91,7 @@ function posixBootstrap(scriptFile, args, logFile, doneFile, { toLog = false } =
   //     so the panel gets clean, live step text. osascript's OWN stderr (a
   //     dismissed password prompt) still reaches the app, since only the inner
   //     command's output is redirected here.
-  return toLog ? `{ ${body} ; } > ${sh(logFile)} 2>&1` : body;
+  return mkout + (toLog ? `{ ${body} ; } > ${sh(logFile)} 2>&1` : body);
 }
 
 function launchWindows(scriptFile, args, logFile, doneFile, cap) {
@@ -177,11 +186,20 @@ function launch(base, posixArgs, winArgs, logFile, doneFile) {
 }
 
 function run(base, posixArgs, winArgs, { onLine = () => {}, onDone = () => {} } = {}) {
-  const dir = runDir();
+  const posix = process.platform !== 'win32';
+  // Windows' elevated shell writes as the same user, so its files stay in the run directory.
+  const dir = posix ? rootOutDir() : runDir();
   const logFile = path.join(dir, `kaspa-quick-start-${base}.log`);
   const doneFile = path.join(dir, `kaspa-quick-start-${base}.done`);
-  try { fs.writeFileSync(logFile, ''); } catch { /* best effort */ }
-  try { fs.rmSync(doneFile, { force: true }); } catch { /* best effort */ }
+  if (!posix) {
+    try { fs.writeFileSync(logFile, ''); } catch { /* best effort */ }
+    try { fs.rmSync(doneFile, { force: true }); } catch { /* best effort */ }
+  }
+  // A done file counts only from a folder root made, not one planted under the same name.
+  const trusted = () => {
+    if (!posix) return true;
+    try { const st = fs.lstatSync(dir); return st.isDirectory() && st.uid === 0; } catch { return false; }
+  };
 
   let child;
   try {
@@ -250,7 +268,7 @@ function run(base, posixArgs, winArgs, { onLine = () => {}, onDone = () => {} } 
   const timer = setInterval(() => {
     pump();
     let code = null;
-    try { code = fs.readFileSync(doneFile, 'utf8').trim(); } catch { /* not done yet */ }
+    if (trusted()) try { code = fs.readFileSync(doneFile, 'utf8').trim(); } catch { /* not done yet */ }
     if (code !== null && code !== '') { finish({ ok: code === '0', code: Number(code) }); return; }
     if (childExited && ++graceAfterExit >= 6) {
       // The elevated process ended without leaving a result. Either the

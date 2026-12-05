@@ -292,6 +292,8 @@ services:
     image: kaspa-one-click/nextcloud:1
     build:
       context: ./nextcloud
+      args:
+        NEXTCLOUD_TAG: ${NEXTCLOUD_TAG:-stable}
     container_name: kaspa-node-nextcloud
     hostname: nextcloud
     profiles: ["nextcloud"]

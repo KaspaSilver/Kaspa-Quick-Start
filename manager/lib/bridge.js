@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONF_DIR } from './paths.js';
 import { ports } from './kaspad-args.js';
-import { readJson, writeJson, loadTestnetNodeConfig, readEnvFile } from './store.js';
+import { readJson, writeJson, loadTestnetNodeConfig, readEnvFile, writeFileAtomic } from './store.js';
 import { reservedHostPorts, loadAppsConfig } from './apps.js';
 
 export const BRIDGE_CONFIG_FILE = path.join(CONF_DIR, 'bridge.yaml');
@@ -197,7 +197,7 @@ export function renderBridgePortsOverride(bridgeCfg) {
     if (bridgeCfg.publishDashboard) lines.push(`      - "0.0.0.0:${DASHBOARD_PORT}:${DASHBOARD_PORT}/tcp"`);
 
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    fs.writeFileSync(BRIDGE_PORTS_OVERRIDE, `${lines.join('\n')}\n`, 'utf8');
+    writeFileAtomic(BRIDGE_PORTS_OVERRIDE, `${lines.join('\n')}\n`);
     return published;
 }
 
@@ -205,7 +205,7 @@ export function writeBridgeFiles(bridgeCfg, nodeCfg) {
     // Callers reach this from bootstrap, node re-config and the mining route;
     // not all of them are guaranteed to run after ensureDirs().
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    fs.writeFileSync(BRIDGE_CONFIG_FILE, renderBridgeYaml(bridgeCfg, nodeCfg), 'utf8');
+    writeFileAtomic(BRIDGE_CONFIG_FILE, renderBridgeYaml(bridgeCfg, nodeCfg));
     return renderBridgePortsOverride(bridgeCfg);
 }
 
@@ -218,10 +218,9 @@ export function writeBridgeFiles(bridgeCfg, nodeCfg) {
 export function writeTestnetBridgeFiles(bridgeCfg) {
     fs.mkdirSync(CONF_DIR, { recursive: true });
     const nodeCfg = loadTestnetNodeConfig();
-    fs.writeFileSync(
+    writeFileAtomic(
         BRIDGE_TESTNET_CONFIG_FILE,
         renderBridgeYaml(bridgeCfg, nodeCfg, { nodeHost: 'kaspad-testnet', stratumOffset: TESTNET_STRATUM_OFFSET }),
-        'utf8',
     );
     const published = bridgeCfg.instances
         .filter((i) => i.publish)
@@ -238,7 +237,7 @@ export function writeTestnetBridgeFiles(bridgeCfg) {
     if (bridgeCfg.publishDashboard) {
         lines.push(`      - "0.0.0.0:${DASHBOARD_PORT + TESTNET_STRATUM_OFFSET}:${DASHBOARD_PORT}/tcp"`);
     }
-    fs.writeFileSync(BRIDGE_TESTNET_PORTS_OVERRIDE, `${lines.join('\n')}\n`, 'utf8');
+    writeFileAtomic(BRIDGE_TESTNET_PORTS_OVERRIDE, `${lines.join('\n')}\n`);
     return published;
 }
 

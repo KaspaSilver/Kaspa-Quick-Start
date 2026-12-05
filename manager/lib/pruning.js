@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONF_DIR } from './paths.js';
+import { writeFileAtomic } from './store.js';
 
 /**
  * When the node next prunes, and what that gives back.
@@ -120,7 +121,7 @@ function writeHistory(force = false) {
     savedAt = Date.now();
     try {
         fs.mkdirSync(CONF_DIR, { recursive: true });
-        fs.writeFileSync(HISTORY_FILE, `${JSON.stringify(history, null, 2)}\n`);
+        writeFileAtomic(HISTORY_FILE, `${JSON.stringify(history, null, 2)}\n`);
     } catch {
         /* the countdown still works without a saved history */
     }

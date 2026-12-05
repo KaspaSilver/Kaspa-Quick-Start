@@ -117,6 +117,16 @@ ok()   { printf '%s  ok%s %s\n' "$GRN" "$R" "$*"; }
 warn() { printf '%swarn%s %s\n' "$YLW" "$R" "$*" >&2; }
 die()  { printf '%sfail%s %s\n' "$RED" "$R" "$*" >&2; exit 1; }
 
+# Writes stdin to a file in the stack folder through a temp file beside it and a
+# rename. A full disk leaves the old file whole, and when this runs as root (the
+# desktop app) a symlink planted under the name is replaced, never written through.
+put_file() {
+    local tmp; tmp="$(mktemp "$1.XXXXXX")" || die "Could not write $1."
+    cat > "$tmp" || { rm -f "$tmp"; die "Could not write $1 (is the disk full?)."; }
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$1" || { rm -f "$tmp"; die "Could not write $1."; }
+}
+
 confirm() {
     [ "$ASSUME_YES" = "1" ] && return 0
     # When piped from curl, stdin is the script itself -- read from the tty.
@@ -302,10 +312,12 @@ install_docker_apt() {
 
 install_docker_generic() {
     say "Installing Docker Engine (get.docker.com)"
-    local script; script="$(mktemp)"
-    curl -fsSL https://get.docker.com -o "$script" || die "Could not download the Docker install script."
+    # Made by root, so nothing running as this user can swap the script between the
+    # download and root running it.
+    local script; script="$($SUDO mktemp)" || die "Could not make a file for the Docker install script."
+    $SUDO curl -fsSL https://get.docker.com -o "$script" || die "Could not download the Docker install script."
     $SUDO sh "$script" || die "The Docker install script failed. Install Docker manually, then re-run this."
-    rm -f "$script"
+    $SUDO rm -f "$script"
 }
 
 install_docker_linux() {
@@ -326,10 +338,19 @@ install_docker_linux() {
     if command -v systemctl >/dev/null 2>&1; then
         $SUDO systemctl enable --now docker >/dev/null 2>&1 || warn "Could not enable the docker service automatically."
     fi
+    # The last statement decides what the function returns, and under set -e a
+    # non-zero return ended the whole install with no message: usermod fails for an
+    # LDAP, SSSD or AD account that is not in /etc/passwd. id -un, because USER can
+    # be unset and set -u would stop here too.
     if [ "$(id -u)" -ne 0 ]; then
-        $SUDO usermod -aG docker "$USER" >/dev/null 2>&1 \
-            && warn "Added $USER to the 'docker' group. Log out and back in to use docker without sudo."
+        local me; me="$(id -un)"
+        if $SUDO usermod -aG docker "$me" >/dev/null 2>&1; then
+            warn "Added $me to the 'docker' group. Log out and back in to use docker without sudo."
+        else
+            warn "Could not add $me to the 'docker' group, so docker needs sudo for now. Ask your administrator to add you to it."
+        fi
     fi
+    return 0
 }
 
 # macOS installs Docker Desktop, the same engine Windows uses. We fetch Docker's
@@ -349,10 +370,14 @@ install_docker_macos() {
         say "Downloading Docker Desktop ($url)"
         curl -fsSL "$url" -o "$dmg" || die "Could not download Docker Desktop from $url"
         say "Installing the app (this needs your password)"
-        hdiutil attach "$dmg" -nobrowse -quiet || die "Could not mount Docker.dmg"
-        $SUDO /Volumes/Docker/Docker.app/Contents/MacOS/install --accept-license \
-            || { hdiutil detach /Volumes/Docker -quiet || true; die "Docker Desktop installation failed."; }
-        hdiutil detach /Volumes/Docker -quiet || true
+        # A mount point of our own: by name, /Volumes/Docker can already be somebody
+        # else's folder, and the image would then mount as "Docker 1" beside it.
+        local mnt; mnt="$(mktemp -d)"
+        hdiutil attach "$dmg" -nobrowse -quiet -mountpoint "$mnt" || die "Could not mount Docker.dmg"
+        $SUDO "$mnt/Docker.app/Contents/MacOS/install" --accept-license \
+            || { hdiutil detach "$mnt" -quiet || true; die "Docker Desktop installation failed."; }
+        hdiutil detach "$mnt" -quiet || true
+        rmdir "$mnt" 2>/dev/null || true
         rm -f "$dmg"
     fi
 
@@ -526,7 +551,16 @@ ensure_docker() {
 
         if ! resolve_docker_access; then
             [ "$SKIP_DOCKER_INSTALL" = "1" ] && die "Docker is not available and --skip-docker-install was given."
-            confirm "Docker is not installed. Install it now?" || die "Docker is required."
+            # A docker command that is here but unreachable is usually Docker Desktop for
+            # Linux or rootless Docker, which root's CLI cannot see. Installing Docker
+            # Engine beside it (and purging a docker-ce from another repository first)
+            # is not something --yes or a missing terminal should agree to.
+            if command -v docker >/dev/null 2>&1; then
+                confirm_tty "Docker is installed but this installer cannot reach it (Docker Desktop or rootless Docker?). Install Docker Engine as well?" \
+                    || die "Docker is installed but not reachable. Start it, or run this installer as the user Docker runs for (docker info has to work), then re-run this."
+            else
+                confirm "Docker is not installed. Install it now?" || die "Docker is required."
+            fi
             if [ "$PLATFORM" = linux ]; then install_docker_linux; else install_docker_macos; fi
             wait_for_docker 480 || die "$(docker_start_help)"
         fi
@@ -620,7 +654,7 @@ fetch_stack() {
             || warn "Could not chown $STACK_DIR; if the update fails, run: sudo find \"$STACK_DIR\" -path \"$STACK_DIR/conf/bot\" -prune -o -exec chown -h $(id -un) {} +"
     fi
     printf '%s\n' "Kaspa Quick Start install directory. uninstall.sh deletes this folder only while this file is in it." \
-        > "$STACK_DIR/$STACK_MARKER"
+        | put_file "$STACK_DIR/$STACK_MARKER"
 
     # The indexer's run-*.sh as they were, to tell below whether this refresh changed them.
     # A fresh install has none, and under pipefail the failed cat would end the script here
@@ -641,11 +675,11 @@ fetch_stack() {
     rm -f "$STACK_DIR/EXPERIMENTAL.json"
     [ -f "$src_dir/EXPERIMENTAL.json" ] && cp "$src_dir/EXPERIMENTAL.json" "$STACK_DIR/EXPERIMENTAL.json"
     mkdir -p "$STACK_DIR/conf"
-    printf '%s\n' "$STACK_REF" > "$STACK_DIR/conf/panel-ref"
+    printf '%s\n' "$STACK_REF" | put_file "$STACK_DIR/conf/panel-ref"
     # The commit just installed, for the panel's own update check. Unknown (a local
     # checkout, or GitHub's API unreachable) means no update is ever claimed.
     if [ -n "$sha" ]; then
-        printf 'repo=%s\nref=%s\nsha=%s\n' "$STACK_REPO" "$STACK_REF" "$sha" > "$STACK_DIR/conf/panel-installed"
+        printf 'repo=%s\nref=%s\nsha=%s\n' "$STACK_REPO" "$STACK_REF" "$sha" | put_file "$STACK_DIR/conf/panel-installed"
     else
         rm -f "$STACK_DIR/conf/panel-installed"
     fi
@@ -681,7 +715,7 @@ fetch_stack() {
     # someone asks for them. The manager rewrites this file whenever settings
     # change, so this only has to be right once.
     if [ ! -f "$STACK_DIR/conf/kaspad.args" ]; then
-        cat > "$STACK_DIR/conf/kaspad.args" <<'ARGS'
+        put_file "$STACK_DIR/conf/kaspad.args" <<'ARGS'
 # Seeded by install.sh; regenerated by the control panel when you change settings.
 # --appdir, --yes and --utxoindex are added by the container entrypoint; the
 # marker below is what decides whether the index is on.
@@ -700,7 +734,7 @@ ARGS
     # the world talk back is a decision for the panel, made once the person
     # installing this has decided what they want reachable.
     if [ ! -f "$STACK_DIR/conf/ports.yml" ]; then
-        cat > "$STACK_DIR/conf/ports.yml" <<'YAML'
+        put_file "$STACK_DIR/conf/ports.yml" <<'YAML'
 # Regenerated by the control panel whenever you change which ports are public.
 services:
   kaspad:
@@ -803,7 +837,10 @@ write_env() {
     fi
     [ -n "$existing_secret" ] || existing_secret="$(random_hex 32)"
 
-    tmp="$(mktemp)"
+    # Made in the stack folder and renamed over .env: a full disk leaves the old file
+    # whole, and a rename replaces a symlink rather than writing through it.
+    # umask 077: a new .env holds the session secret, so it is never readable by others.
+    tmp="$(umask 077; mktemp "$STACK_DIR/.env.XXXXXX")" || die "Could not write $env_file."
     {
         printf '%s\n' "$ENV_HEADER"
         printf 'STACK_DIR=%s\n' "$STACK_DIR"
@@ -818,12 +855,9 @@ write_env() {
             # Everything else, in its original order (blank lines and our header dropped).
             grep -v -E "^(${INSTALLER_ENV_KEYS})=" "$env_file" | grep -v -x -F "$ENV_HEADER" | grep -v '^[[:space:]]*$' || true
         fi
-    } > "$tmp"
-    # umask 077: a new .env holds the session secret, so it is never readable by
-    # others, not even for the moment before the chmod.
-    ( umask 077; cat "$tmp" > "$env_file" )
-    rm -f "$tmp"
-    chmod 600 "$env_file"
+    } > "$tmp" || { rm -f "$tmp"; die "Could not write $env_file (is the disk full?)."; }
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$env_file" || { rm -f "$tmp"; die "Could not write $env_file."; }
     ENV_HAD_PASSWORD=$([ -n "$existing_hash" ] && echo 1 || echo 0)
 }
 
@@ -832,12 +866,12 @@ write_env() {
 # appears in a process listing.
 write_password_hash() {
     # sed -i differs between GNU and BSD; rewrite the file instead.
-    local tmp; tmp="$(mktemp)"
-    grep -v '^ADMIN_PASSWORD_HASH=' "$STACK_DIR/.env" > "$tmp"
-    printf 'ADMIN_PASSWORD_HASH=%s\n' "${1:-}" >> "$tmp"
-    ( umask 077; cat "$tmp" > "$STACK_DIR/.env" )
-    rm -f "$tmp"
-    chmod 600 "$STACK_DIR/.env"
+    # A temp file renamed into place, as in write_env.
+    local tmp; tmp="$(umask 077; mktemp "$STACK_DIR/.env.XXXXXX")" || die "Could not write $STACK_DIR/.env."
+    { grep -v '^ADMIN_PASSWORD_HASH=' "$STACK_DIR/.env"; printf 'ADMIN_PASSWORD_HASH=%s\n' "${1:-}"; } > "$tmp" \
+        || { rm -f "$tmp"; die "Could not write $STACK_DIR/.env (is the disk full?)."; }
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$STACK_DIR/.env" || { rm -f "$tmp"; die "Could not write $STACK_DIR/.env."; }
 }
 
 set_password() {

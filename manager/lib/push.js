@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { CONF_DIR } from './paths.js';
+import { writeFileAtomic } from './store.js';
 
 /**
  * The K-Digital-Freedom-Indexer's push credentials: an Apple .p8 (iOS / APNs) and a Firebase
@@ -22,7 +23,7 @@ export const FCM_KEY = path.join(PUSH_DIR, 'fcm', 'service-account.json');
 
 const secret = (file, contents) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, contents, { mode: 0o600 });
+    writeFileAtomic(file, contents, { mode: 0o600 });
     // Written 0600 whether or not it existed already: a file created by an
     // earlier version, or restored from a backup, must not stay world readable.
     fs.chmodSync(file, 0o600);

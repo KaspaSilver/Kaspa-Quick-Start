@@ -120,6 +120,9 @@ export const SERVICES = [
         // root of a name: give it one of its own, a prefix in front of an
         // existing name included.
         rootOnly: true,
+        // And nothing may join it there: whatever shares its name shares its
+        // origin, cookie and all, and could call /api as the owner.
+        ownName: true,
         label: 'This control panel',
         detail: 'Everything on this page, from anywhere. Needs a name of its own.',
         afterNote: 'This panel is at https://{domain}. It drives the Docker daemon, so keep the admin password somewhere safe.',
@@ -159,7 +162,8 @@ export function pathFor(service, domain, proxies) {
     // Nothing else there: take the root, whoever you are.
     if (!others.length) return { path: '/', sharedWith: [] };
 
-    // gRPC's name has its own tunnel route and listener, so it shares with nothing either way.
+    // gRPC's name has its own tunnel route and listener, and the panel's origin is the
+    // keys to the machine, so either one shares with nothing.
     const loner = service.ownName ? service : SERVICES.find((sv) => sv.ownName && others.some((p) => p.target?.kind === sv.kind));
     if (loner) {
         const err = new Error(`${loner.label} needs a name of its own, and ${domain} ${service.ownName ? 'already serves something else' : 'carries it'}.`);

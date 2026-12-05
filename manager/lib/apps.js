@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { COMPOSE_FILE, CONF_DIR } from './paths.js';
-import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor } from './store.js';
+import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor, writeFileAtomic } from './store.js';
 
 export { imageTagFor };
 import { docker } from './dockerctl.js';
@@ -615,7 +615,7 @@ export function renderAppsPortsOverride(cfg) {
     }
 
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    fs.writeFileSync(APPS_PORTS_OVERRIDE, `${lines.join('\n')}\n`, 'utf8');
+    writeFileAtomic(APPS_PORTS_OVERRIDE, `${lines.join('\n')}\n`);
     return published;
 }
 
@@ -664,6 +664,47 @@ export async function listRefs(name, { force = false } = {}) {
     const value = { repo: app.repo, branches, tags };
     refsCache.set(name, { at: Date.now(), value });
     return value;
+}
+
+const NEXTCLOUD_IMAGE = 'kaspa-one-click/nextcloud:1';
+
+/** The Nextcloud major a version string starts with, or null. */
+const ncMajor = (text, re) => {
+    const m = re.exec(String(text ?? ''));
+    return m ? Number(m[1]) : null;
+};
+
+/**
+ * Which nextcloud tag an Update builds on, written to .env as NEXTCLOUD_TAG.
+ *
+ * The official image upgrades one major version at a time: started on data two majors
+ * behind, it refuses, and Nextcloud crash-loops with K's media inside it. A machine whose
+ * Update was not pressed for a year is that far behind stable. So the build goes to the next
+ * major instead, and each Update after it takes one more, until stable is one step away.
+ * What is installed is read from the data volume when Nextcloud runs (that is what the
+ * upgrade checks), else from the image last built. Returns 'stable' or the major stepped to.
+ */
+export async function nextcloudBuildTag(onLine = () => {}) {
+    const running = await docker(['exec', APPS.nextcloud.container, 'cat', '/var/www/html/version.php'], { timeoutMs: 30_000 })
+        .then((r) => ncMajor(r.stdout, /\$OC_VersionString\s*=\s*'(\d+)\./))
+        .catch(() => null);
+    const built = await docker(['image', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', NEXTCLOUD_IMAGE], { timeoutMs: 30_000 })
+        .then((r) => ncMajor(r.stdout, /^NEXTCLOUD_VERSION=(\d+)\./m))
+        .catch(() => null);
+    const installed = running ?? built;
+    let tag = 'stable';
+    if (installed !== null) {
+        await docker(['pull', 'nextcloud:stable'], { onLine, timeoutMs: 30 * 60_000 });
+        const stable = await docker(['image', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', 'nextcloud:stable'], { timeoutMs: 30_000 })
+            .then((r) => ncMajor(r.stdout, /^NEXTCLOUD_VERSION=(\d+)\./m))
+            .catch(() => null);
+        if (stable !== null && stable > installed + 1) {
+            tag = String(installed + 1);
+            onLine(`Nextcloud ${installed} cannot go straight to ${stable}: it upgrades one major version at a time. This update takes it to ${tag}; press Update again afterwards for the next one.`);
+        }
+    }
+    updateEnvFile({ NEXTCLOUD_TAG: tag === 'stable' ? '' : tag });
+    return tag;
 }
 
 /**
