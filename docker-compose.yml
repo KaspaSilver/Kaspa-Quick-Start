@@ -344,9 +344,13 @@ services:
   # it is named directly and nothing has to be published to the host for the bot
   # to work.
   #
-  # It holds a wallet key, which is why its settings are a file mounted from
-  # conf/bot rather than values in .env: that file is written 0600 by the panel
-  # and .env is not.
+  # It holds a wallet key, which is why its settings are a file of their own,
+  # conf/bot/bot.env (0600), rather than values in .env with everything else.
+  # Compose loads that file through env_file, which copies every value, the key
+  # included, into the container's config: `docker inspect` shows it to anyone
+  # who can use Docker on this machine. Keeping it out needs the bot to read the
+  # file itself from its /conf mount, which is a change in KaChat-Bot: its image
+  # starts as root and drops to its own user, so a wrapper here would bypass that.
   kachat-bot:
     image: kaspa-one-click/kachat-bot:${BOT_TAG:-${BOT_REF:-main}}
     build:
@@ -366,9 +370,11 @@ services:
       KACHAT_INDEXER_URL: ${BOT_INDEXER_URL:-}
       BRIDGE_STATS_URL: http://${BOT_BRIDGE_HOST:-bridge}:3030/api/stats
       PYTHONUNBUFFERED: "1"
-    # Everything that identifies a wallet lives here, written by the panel and
-    # readable only by its owner. `required: false` so a stack that has never
-    # set the bot up can still run every other compose command.
+    # Everything that identifies a wallet lives here, written 0600 by the panel
+    # (and in the container's config once loaded, see above). Compose runs `$`
+    # interpolation over it, so the panel writes a `$` as `$$`. `required: false`
+    # so a stack that has never set the bot up can still run every other compose
+    # command.
     env_file:
       - path: ./conf/bot/bot.env
         required: false

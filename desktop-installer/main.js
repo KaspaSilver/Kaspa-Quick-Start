@@ -23,11 +23,13 @@ function createWindow() {
   return win;
 }
 
-// An install keeps running (and its log keeps being tailed) even if the user
-// closes the window -- the elevated script is independent of us. So a stray
-// progress line can arrive after the window is gone; sending to a destroyed
-// window throws "Object has been destroyed" and crashes the main process. Always
-// aim at the current, live window and drop the message if there isn't one.
+// An install keeps running even if the user closes the window: the elevated
+// script writes to its own log file, not to us, so it does not notice we are
+// gone. On Windows and Linux closing the window quits the app; on macOS the app
+// stays up and keeps tailing the log, so a stray progress line can arrive after
+// the window is gone. Sending to a destroyed window throws "Object has been
+// destroyed" and crashes the main process. Always aim at the current, live
+// window and drop the message if there isn't one.
 function send(channel, payload) {
   if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
     win.webContents.send(channel, payload);
@@ -42,14 +44,13 @@ app.whenReady().then(() => {
     onDone: (result) => send('install:done', result),
   };
 
+  // The log's path comes with the result, and only when the log is still there to read.
   ipcMain.handle('install:start', (_e, port) => {
-    const r = runInstall({ port, ...stream });
-    send('install:logpath', r && r.logFile);
+    runInstall({ port, ...stream });
     return true;
   });
   ipcMain.handle('uninstall:start', (_e, deleteData) => {
-    const r = runUninstall({ deleteData: Boolean(deleteData), ...stream });
-    send('install:logpath', r && r.logFile);
+    runUninstall({ deleteData: Boolean(deleteData), ...stream });
     return true;
   });
 

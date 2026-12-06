@@ -38,6 +38,20 @@ const HOP_BY_HOP = new Set([
     'content-length',
 ]);
 
+/**
+ * Set on every answer, whatever the indexer sent. These answers come from this panel's origin,
+ * so one the browser rendered as a page (HTML from an error, a name echoed back) would run
+ * with the panel's cookie. Nothing here is meant to be rendered: JSON is read by the page's
+ * own code and anything else is a download.
+ */
+const SAFE_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
+};
+
+/** Ours instead of the indexer's, or never passed on: the indexer has no cookie to set here. */
+const REPLACED = new Set(['content-type', 'content-security-policy', 'x-content-type-options', 'set-cookie', 'set-cookie2']);
+
 const adminToken = () => String(readEnvFile().KACHAT_ADMIN_TOKEN || '').trim();
 
 export const handle = (req, res, url) => proxy(req, res, url, MOUNT, ADMIN_ORIGIN);
@@ -49,7 +63,7 @@ async function proxy(req, res, url, mount, origin) {
     // Only the API is reachable. Upstream's own page is no longer served through
     // here, and nothing else on that port should be exposed by accident.
     if (!target.startsWith('/api/')) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', ...SAFE_HEADERS });
         res.end(JSON.stringify({ error: 'Not found' }));
         return;
     }
@@ -82,15 +96,21 @@ async function proxy(req, res, url, mount, origin) {
     } catch (err) {
         // A shape the panel can read, so every KaChat screen can say "not
         // running yet" rather than failing to parse an error page.
-        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', ...SAFE_HEADERS });
         res.end(JSON.stringify({ error: `The K-Digital-Freedom-Indexer is not answering: ${err.message}`, unreachable: true }));
         return;
     }
 
     const headers = {};
     for (const [key, value] of response.headers) {
-        if (!HOP_BY_HOP.has(key.toLowerCase())) headers[key] = value;
+        const name = key.toLowerCase();
+        if (!HOP_BY_HOP.has(name) && !REPLACED.has(name)) headers[key] = value;
     }
+    // JSON stays JSON; anything else (the chat export) goes out as bytes to save, never as a
+    // type the browser would render.
+    const type = response.headers.get('content-type') || '';
+    headers['Content-Type'] = /^application\/([\w.+-]+\+)?json\b/i.test(type) ? 'application/json; charset=utf-8' : 'application/octet-stream';
+    Object.assign(headers, SAFE_HEADERS);
 
     res.writeHead(response.status, headers);
     if (response.body) {

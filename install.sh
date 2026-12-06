@@ -4,15 +4,14 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install.sh | bash
 #
-# Installs Docker if it is missing, fetches the stack, builds a kaspad image
-# from the official rusty-kaspa release, and starts:
-#   kaspad   - the node itself, always with --utxoindex
-#   manager  - the web control panel
+# Installs Docker if it is missing, fetches the stack, and builds and starts
+# one thing: the web control panel. Everything else is installed from the
+# panel, when you ask for it there:
+#   kaspad   - the node itself, built from the official rusty-kaspa release
+#   bridge   - a stratum bridge for miners
 #   proxy    - nginx and a Cloudflare Tunnel, for web addresses on a domain
-#              you own (off until you connect Cloudflare in the panel)
-#
-# A stratum bridge for miners is included but stays down until you switch
-# mining on in the panel.
+#              you own
+#   and the apps (the indexer, Nextcloud, the bot, translation)
 #
 # Everything it creates lives in one directory and a handful of docker objects,
 # all removable with uninstall.sh.
@@ -103,6 +102,10 @@ USAGE
 done
 # No trailing slash, so paths built from it (and matched by find below) are exact.
 case "$STACK_DIR" in ?*/) STACK_DIR="${STACK_DIR%/}" ;; esac
+# Absolute, because it is written to .env as STACK_DIR, and compose reads a bare
+# name there (--dir kn) as a named volume rather than a folder. fetch_stack tidies
+# it once the folder exists.
+case "$STACK_DIR" in /*) ;; *) STACK_DIR="$PWD/$STACK_DIR" ;; esac
 
 # ------------------------------------------------------------------ output --
 
@@ -341,9 +344,10 @@ install_docker_linux() {
     # The last statement decides what the function returns, and under set -e a
     # non-zero return ended the whole install with no message: usermod fails for an
     # LDAP, SSSD or AD account that is not in /etc/passwd. id -un, because USER can
-    # be unset and set -u would stop here too.
+    # be unset and set -u would stop here too; and the number when id -un has no name
+    # to give, which would otherwise stop it the same way.
     if [ "$(id -u)" -ne 0 ]; then
-        local me; me="$(id -un)"
+        local me; me="$(id -un 2>/dev/null || id -u)"
         if $SUDO usermod -aG docker "$me" >/dev/null 2>&1; then
             warn "Added $me to the 'docker' group. Log out and back in to use docker without sudo."
         else
@@ -542,22 +546,35 @@ ensure_docker() {
         if command -v docker >/dev/null 2>&1; then
             say "Docker is installed but not responding, so trying to start it"
             if [ "$PLATFORM" = macos ]; then
-                open -a Docker >/dev/null 2>&1 || true
-            elif command -v systemctl >/dev/null 2>&1; then
-                $SUDO systemctl start docker >/dev/null 2>&1 || true
+                # Docker Desktop's VM takes minutes to boot, longer after an upgrade,
+                # and its first run waits on the person: the same 8 minutes as after
+                # installing it. Without Docker.app (only a docker command, from
+                # Homebrew or Colima) there is nothing to wait for.
+                if open -a Docker >/dev/null 2>&1; then
+                    wait_for_docker 480 || die "$(docker_start_help)"
+                fi
+            else
+                if command -v systemctl >/dev/null 2>&1; then
+                    $SUDO systemctl start docker >/dev/null 2>&1 || true
+                fi
+                wait_for_docker 120 || true
             fi
-            wait_for_docker 120 || true
         fi
 
         if ! resolve_docker_access; then
             [ "$SKIP_DOCKER_INSTALL" = "1" ] && die "Docker is not available and --skip-docker-install was given."
             # A docker command that is here but unreachable is usually Docker Desktop for
-            # Linux or rootless Docker, which root's CLI cannot see. Installing Docker
-            # Engine beside it (and purging a docker-ce from another repository first)
-            # is not something --yes or a missing terminal should agree to.
+            # Linux or rootless Docker, which root's CLI cannot see, or on macOS Colima.
+            # Installing Docker beside it (and on Linux purging a docker-ce from another
+            # repository first) is not something --yes or a missing terminal should agree to.
             if command -v docker >/dev/null 2>&1; then
-                confirm_tty "Docker is installed but this installer cannot reach it (Docker Desktop or rootless Docker?). Install Docker Engine as well?" \
-                    || die "Docker is installed but not reachable. Start it, or run this installer as the user Docker runs for (docker info has to work), then re-run this."
+                if [ "$PLATFORM" = macos ]; then
+                    confirm_tty "Docker is installed but this installer cannot reach it (Colima, or another Docker?). Install Docker Desktop as well?" \
+                        || die "Docker is installed but not reachable. Start it (docker info has to work), then re-run this."
+                else
+                    confirm_tty "Docker is installed but this installer cannot reach it (Docker Desktop or rootless Docker?). Install Docker Engine as well?" \
+                        || die "Docker is installed but not reachable. Start it, or run this installer as the user Docker runs for (docker info has to work), then re-run this."
+                fi
             else
                 confirm "Docker is not installed. Install it now?" || die "Docker is required."
             fi
@@ -649,6 +666,8 @@ fetch_stack() {
     fi
 
     mkdir -p "$STACK_DIR"
+    # Without any ./ or ../ a relative --dir brought with it.
+    STACK_DIR="$(cd "$STACK_DIR" && pwd)" || die "Could not open $STACK_DIR."
 
     # Reclaim ownership before refreshing. A stack dir left root-owned -- by an
     # earlier install accidentally run under sudo, or by containers (which run as
@@ -1012,8 +1031,9 @@ case "$AUTH_STATE" in
         ;;
 esac
 # Quoted for the shell it will be pasted into: a folder with a space in it is
-# otherwise two arguments. uninstall.sh does not look for itself, so a folder
-# other than the default has to be named.
+# otherwise two arguments. uninstall.sh finds the install it sits in by itself,
+# but a folder other than the default is still named, so the line stays right
+# when it is run as a copy from somewhere else (or from curl).
 UNINSTALL_CMD="bash $(printf '%q' "$STACK_DIR/uninstall.sh")"
 [ "$STACK_DIR" = "${HOME:-}/.kaspa-node" ] || UNINSTALL_CMD+=" --dir $(printf '%q' "$STACK_DIR")"
 cat <<SUMMARY

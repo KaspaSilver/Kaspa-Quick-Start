@@ -3,6 +3,8 @@ import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig } from
 import { rpc, rpcTestnet } from './rpc.js';
 import { loadBridgeConfig } from './bridge.js';
 import { github } from './github.js';
+import { jobs } from './jobs.js';
+import { jobContext } from './jobcontext.js';
 
 const REPO = process.env.UPSTREAM_REPO || 'kaspanet/rusty-kaspa';
 const API = `https://api.github.com/repos/${REPO}`;
@@ -15,7 +17,9 @@ const TAG_RE = /^v?\d+\.\d+\.\d+/;
  * at a time: numbers as numbers, so toc.10 is newer than toc.9 (as text it sorted
  * below, which offered a toc.10 node toc.9 as its "update"). A number sorts
  * below a word, and when every shared identifier is equal the shorter list is
- * the older one. Build metadata (+...) is ignored.
+ * the older one. Build metadata (+...) is ignored. A word with a number on the
+ * end and no dot before it (rc9, rc10) compares its number as a number too, so
+ * rc10 is newer than rc9; semver alone would sort it as text.
  */
 export function compareVersions(a, b) {
     const parse = (v) => {
@@ -42,6 +46,9 @@ export function compareVersions(a, b) {
         }
         if (numeric(x)) return -1;
         if (numeric(y)) return 1;
+        const wx = /^(.*?)(\d+)$/.exec(x);
+        const wy = /^(.*?)(\d+)$/.exec(y);
+        if (wx && wy && wx[1] === wy[1] && Number(wx[2]) !== Number(wy[2])) return Number(wx[2]) < Number(wy[2]) ? -1 : 1;
         return x < y ? -1 : 1;
     }
     return Math.sign(pa.pre.length - pb.pre.length);
@@ -159,6 +166,23 @@ export async function listReleases({ force = false } = {}) {
     return value;
 }
 
+/**
+ * Whether the job running this was cancelled. After a cancel every docker call is refused, and
+ * a refused `docker inspect` once read as "absent": a cancelled update then took the "node is
+ * stopped" path and kept the new pin while the old container ran on.
+ */
+function cancelled() {
+    const id = jobContext.getStore()?.id;
+    return Boolean(id && jobs.current?.id === id && jobs.current.cancelled);
+}
+
+/** The node's state, or a throw when the job was cancelled, so the caller puts the pin back. */
+async function nodeState(container) {
+    const state = await containerState(container);
+    if (cancelled()) throw new Error('Cancelled.');
+    return state;
+}
+
 export async function applyUpdate(version, onLine = () => {}, { testnet = false } = {}) {
     if (!TAG_RE.test(version)) throw new Error(`Refusing to install "${version}": not a release tag.`);
     if (testnet) return applyTestnetUpdate(version, onLine);
@@ -168,17 +192,22 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
 
     updateEnvFile({ KASPAD_VERSION: version });
 
+    // Once the node runs the new image, or is stopped and will boot from it, the new pin is
+    // right whatever happens after.
+    let applied = false;
     try {
         onLine('Building the kaspad image...');
         await compose(['build', '--pull', 'kaspad'], { onLine, timeoutMs: 90 * 60_000 });
 
         // An update is not a reason to start a node that is switched off. The
         // new image is simply what it boots from whenever that happens.
-        if ((await containerState(KASPAD_CONTAINER)).running) {
+        if ((await nodeState(KASPAD_CONTAINER)).running) {
             onLine('Restarting the node...');
             await compose(['up', '-d', '--force-recreate', 'kaspad'], { onLine, timeoutMs: 10 * 60_000 });
+            applied = true;
             onLine(`kaspad is now running ${version}.`);
         } else {
+            applied = true;
             onLine(`The node is stopped, so it stays stopped. It runs ${version} when you start it.`);
         }
 
@@ -212,11 +241,13 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
 
         return { ok: true, version, previous };
     } catch (err) {
-        // Put the pin back so a failed build does not leave the stack claiming a
-        // version it never managed to produce.
-        if (previous) updateEnvFile({ KASPAD_VERSION: previous });
-        onLine(`Update failed: ${err.message}`);
-        if (previous) onLine(`Reverted the configured version to ${previous}.`);
+        if (applied) throw err;
+        // Put the pin back so a failed or cancelled build does not leave the stack
+        // claiming a version the running node is not on. Empty when .env had none:
+        // compose then uses its default, as before.
+        updateEnvFile({ KASPAD_VERSION: previous ?? '' });
+        onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
+        onLine(previous ? `Reverted the configured version to ${previous}.` : 'Removed the new version pin again.');
         throw err;
     }
 }
@@ -230,18 +261,21 @@ async function applyTestnetUpdate(version, onLine) {
     const previous = env.KASPAD_TESTNET_VERSION || null;
     onLine(`Updating the testnet kaspad ${previous ?? env.KASPAD_VERSION ?? '(unknown)'} -> ${version}`);
     updateEnvFile({ KASPAD_TESTNET_VERSION: version });
+    let applied = false;
     try {
         onLine('Building the testnet kaspad image...');
         await compose(['build', '--pull', 'kaspad-testnet'], { onLine, profile: 'testnet', timeoutMs: 90 * 60_000 });
-        if ((await containerState(KASPAD_TESTNET_CONTAINER)).running) {
+        if ((await nodeState(KASPAD_TESTNET_CONTAINER)).running) {
             onLine('Restarting the testnet node...');
             await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
                 onLine,
                 profile: 'testnet',
                 timeoutMs: 10 * 60_000,
             });
+            applied = true;
             onLine(`The testnet node is now running ${version}.`);
         } else {
+            applied = true;
             onLine(`The testnet node is stopped, so it stays stopped. It runs ${version} when you start it.`);
         }
         // The testnet stratum bridge ships in the same release; rebuild it only if it exists.
@@ -262,8 +296,9 @@ async function applyTestnetUpdate(version, onLine) {
         }
         return { ok: true, version, previous, testnet: true };
     } catch (err) {
+        if (applied) throw err;
         updateEnvFile({ KASPAD_TESTNET_VERSION: previous ?? '' });
-        onLine(`Update failed: ${err.message}`);
+        onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
         onLine(previous ? `Reverted the testnet version to ${previous}.` : 'The testnet node stays on the mainnet version.');
         throw err;
     }

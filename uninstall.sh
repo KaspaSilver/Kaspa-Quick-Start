@@ -30,7 +30,20 @@ if [ "$(uname -s)" = Darwin ]; then
     export PATH
 fi
 
-STACK_DIR="${KASPA_STACK_DIR:-$HOME/.kaspa-node}"
+# The install this script sits in, when it is one: the copy install.sh leaves in a
+# folder chosen with --dir then removes that folder, not ~/.kaspa-node. Run from curl
+# there is no such folder, and the default is the usual one.
+SELF_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || SELF_DIR=""
+fi
+if [ -n "${KASPA_STACK_DIR:-}" ]; then
+    STACK_DIR="$KASPA_STACK_DIR"
+elif [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/.kqs-install" ]; then
+    STACK_DIR="$SELF_DIR"
+else
+    STACK_DIR="$HOME/.kaspa-node"
+fi
 ASSUME_YES="${KASPA_YES:-0}"
 # A true uninstall by default: wipe everything, so nothing lingers. --keep-data
 # opts into keeping the synced chain + install dir for an instant reinstall.
@@ -50,13 +63,15 @@ while [ $# -gt 0 ]; do
             cat <<'USAGE'
 Usage: uninstall.sh [options]
 
-  --dir <path>          Install directory (default: ~/.kaspa-node)
+  --dir <path>          Install directory (default: the install this script is
+                        in, else ~/.kaspa-node)
   --keep-data           Keep the synced blockchain, the app data volumes and the
                         install directory, so a reinstall is instant (already
                         synced). Without this, uninstall removes everything.
   --delete-data         Full wipe (the default): also removes the chain, the data
                         volumes and the install directory. Accepted for clarity.
-  --keep-base-images    Keep nginx / cloudflared / node / alpine images
+  --keep-base-images    Keep the images the stack pulled (postgres, nginx,
+                        Nextcloud and the others), even when nothing uses them
   --yes, -y             Do not ask for confirmation
 USAGE
             exit 0 ;;
@@ -64,6 +79,9 @@ USAGE
     esac
 done
 case "$STACK_DIR" in ?*/) STACK_DIR="${STACK_DIR%/}" ;; esac
+# Absolute, as install.sh wrote it, so the folder named in the messages and in the
+# sudo hint is the same one wherever they are run from.
+case "$STACK_DIR" in /*) ;; *) STACK_DIR="$PWD/$STACK_DIR" ;; esac
 
 if [ -t 1 ]; then
     B=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; CYN=$'\033[36m'; R=$'\033[0m'
@@ -185,18 +203,31 @@ else
     fi
 
     say "Removing images"
-    # Images this stack built.
+    # Images this stack built (the NFC card helper's are kaspa-quick-start/).
     while read -r image; do
         [ -n "$image" ] || continue
         d rmi -f "$image" >/dev/null 2>&1 && ok "removed image $image" || true
-    done < <(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep '^kaspa-one-click/' || true)
+    done < <(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^kaspa-(one-click|quick-start)/' || true)
 
     if [ "$KEEP_BASE_IMAGES" = "0" ]; then
-        # Base images the stack pulled. These may be shared with other projects,
-        # so a refusal here is expected and harmless.
-        for image in nginx:1.27-alpine cloudflare/cloudflared:2026.10.2 certbot/certbot:latest node:22-alpine alpine:3.21 \
+        # Images the stack pulled: the ones it runs as they are, and the bases its own
+        # images are built on (Nextcloud's by major version, one per update step). All
+        # of this stack's containers are gone by now, so a container still on one of
+        # these (or on an image built from it, which --filter ancestor also matches)
+        # belongs to another project, and the image stays. One that only another
+        # project's Dockerfile starts from, with none of its containers on it, goes
+        # too; that project pulls it again on its next build.
+        for image in libretranslate/libretranslate:latest nextcloud:stable \
+                     $(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
+                         | grep -E '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' || true) \
+                     nginx:1.27-alpine cloudflare/cloudflared:2026.10.2 \
                      postgres:17-alpine mariadb:10.11 redis:7-alpine \
-                     nextcloud/aio-imaginary:latest nextcloud:stable; do
+                     node:22-alpine alpine:3.21 rust:1.91-alpine3.23 python:3.12-alpine; do
+            d image inspect "$image" >/dev/null 2>&1 || continue
+            if [ -n "$(d ps -aq --filter "ancestor=$image" 2>/dev/null)" ]; then
+                ok "kept image $image (another project's containers use it)"
+                continue
+            fi
             d rmi "$image" >/dev/null 2>&1 && ok "removed image $image" || true
         done
     fi
@@ -219,12 +250,15 @@ else
 
     say "Removing the network"
     d network rm kaspa-node-net >/dev/null 2>&1 && ok "removed network kaspa-node-net" || true
+    # The NFC helper's own network, made by the panel rather than compose.
+    d network rm kaspa-node-nfc >/dev/null 2>&1 && ok "removed network kaspa-node-nfc" || true
 
-    # Our images are gone by this point, so their build cache is now dangling
-    # and this reclaims it (several GB after an arm64 source build). Plain
-    # `prune` without -a leaves cache that other projects' images still
-    # reference, which is the point -- nothing unrelated gets touched.
-    d builder prune -f >/dev/null 2>&1 || true
+    # The build cache is left alone. Docker cannot tell which of it this stack made:
+    # it carries no project label, and `docker builder prune` takes every other
+    # project's unused cache with ours. So say how to reclaim it (several GB after
+    # an arm64 source build) instead.
+    ok "kept the build cache, which Docker cannot tell apart from other projects'"
+    printf '     %sto reclaim it for every project on this machine: %sdocker builder prune%s\n' "$DIM" "${DOCKER_SUDO:+$DOCKER_SUDO }" "$R"
 
     # Verify: never claim success while a container is still up. This is the check
     # that would have caught "panel still running" instead of printing Done.

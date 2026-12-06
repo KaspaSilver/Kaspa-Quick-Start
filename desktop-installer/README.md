@@ -79,9 +79,18 @@ The elevation path is the one part that must be verified on real machines:
   scripts add Docker Desktop's and Homebrew's locations. Note a *fresh* Docker
   install uses Homebrew, which dislikes running as root; verify on a box that
   doesn't yet have Docker Desktop.
-- **Windows:** `Start-Process -Verb RunAs` (UAC) runs `install.ps1 -Yes`,
-  redirecting output to a log the app tails.
+- **Windows:** `Start-Process -Verb RunAs` (UAC) runs `install.ps1 -Yes -Dir <the
+  user's folder>`, so someone else's admin password still installs into this
+  user's profile.
 
-The scripts are downloaded to the run's private folder and checked before they
-run, so an offline machine shows a failure instead of a false "installed".
+On every system the elevated side writes its output to a log file the app tails,
+never to a pipe, so closing the window does not stop an install. The log and the
+result file live in a folder the elevated side makes for itself (`/tmp/kqs-out-*`,
+or `%ProgramData%\kqs-out-*` on Windows), which only this user can read. The app
+deletes it after a clean run; after a failure it stays until the next run, and
+the window shows where the log is.
+
+On macOS and Linux the script is downloaded to a folder root makes and checked
+before it runs, so an offline machine shows a failure instead of a false
+"installed"; on Windows the elevated side downloads it and runs it from memory.
 Cancelling the password/UAC prompt is detected and shown as "cancelled".

@@ -1,11 +1,17 @@
 name: Panel checks
 
 # Cheap checks on every push: the panel's JavaScript parses, and its user-facing text has no
-# em dashes (kachat-audits KQS-022).
+# em dashes (kachat-audits KQS-022). The installers parse too: the shell scripts, the desktop
+# app's JavaScript, and the PowerShell scripts under Windows PowerShell 5.1, the oldest one
+# they have to run on.
 on:
   push:
     branches: [main]
   pull_request:
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
 
 jobs:
   checks:
@@ -20,5 +26,26 @@ jobs:
           node-version: 22
       - name: JavaScript parses
         run: for f in manager/server.js manager/lib/*.js manager/public/app.js; do node --check "$f"; done
+      - name: Desktop installer JavaScript parses
+        run: for f in desktop-installer/*.js desktop-installer/renderer/*.js; do node --check "$f"; done
+      - name: Shell scripts parse
+        run: for f in install.sh uninstall.sh dev.sh; do bash -n "$f"; done
       - name: No em dashes in panel text
         run: node scripts/check-no-em-dash.mjs
+
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: PowerShell scripts parse
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($f in 'install.ps1', 'uninstall.ps1') {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$null, [ref]$errors) | Out-Null
+            foreach ($e in $errors) { Write-Host "${f}:$($e.Extent.StartLineNumber): $($e.Message)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }

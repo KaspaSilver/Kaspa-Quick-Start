@@ -15,16 +15,17 @@ the [block notifier bot](https://github.com/KaspaSilver/Kaspa-Block-Notifier) ca
 be switched on from the same panel, each tracking its own source.
 
 This repository is packaging only. The node itself is stock
-[kaspad](https://github.com/kaspanet/rusty-kaspa). The installer builds its
-image from the official release archive, and the update button in the panel
-tracks releases in that same repository.
+[kaspad](https://github.com/kaspanet/rusty-kaspa). The panel builds its image
+from the official release archive when you install the node there, and its
+update button tracks releases in that same repository.
 
 ---
 
 ## Install
 
-One line in a terminal. It installs Docker if needed, fetches the stack, builds
-the kaspad image and brings up the control panel.
+One line in a terminal. It installs Docker if needed, fetches the stack, and
+builds and starts the control panel. That is all it installs: the node and
+everything else are installed from the panel.
 
 ### Linux / macOS
 
@@ -125,11 +126,18 @@ curl -fsSL https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/
 ```
 
 The installer also leaves a copy of both scripts in the install directory, so
-you never need the URL twice:
+you never need the URL twice. Run from there, the copy removes the install it
+sits in, wherever that is:
 
 ```bash
 bash ~/.kaspa-node/uninstall.sh
 ```
+
+Images the stack pulled (Postgres, nginx, Nextcloud and the others) are removed
+only when no other project's container uses them; `--keep-base-images`
+(`-KeepBaseImages`) keeps them all. Docker's build cache is left alone, because
+Docker cannot tell this stack's cache from anyone else's. The uninstaller prints
+the command that clears it for every project.
 
 Docker itself is never removed. It is shared machine-wide, so uninstalling it
 would destroy every unrelated container, image and volume too. If you want
@@ -483,8 +491,9 @@ hasn't finished starting yet — give it a minute.)
 On `linux/amd64` the kaspad image is built by downloading the official release
 archive. Those binaries are static musl builds, so the image is a bare Alpine
 plus one file and builds in seconds. There is no upstream `linux/arm64` asset,
-so on arm64 the image compiles kaspad from source at the same tag instead; the
-installer warns first, and it takes 30–60 minutes.
+so on arm64 the image compiles kaspad from source at the same tag instead. That
+takes 30 to 60 minutes, and it is the panel that runs the build, with its log on
+screen, when you press Install on Kaspad.
 
 ---
 
@@ -497,10 +506,17 @@ installer warns first, and it takes 30–60 minutes.
 --password <pass>     require a password to open the panel
 --no-password         drop a password set by an earlier run (the panel then asks for a new one)
 --version <vX.Y.Z>    install a specific kaspad release
+--stack-repo <o/r>    repository to fetch the stack from (default KaspaSilver/Kaspa-Quick-Start)
+--stack-ref <ref>     branch or tag of that repository (default main)
 --yes                 no prompts
+--restart-docker      restart Docker to apply the inbound-P2P setting even when other
+                      containers are running (Linux; otherwise only a yes typed at a terminal does)
+--skip-docker-install fail instead of installing Docker
 ```
 
-PowerShell uses the same names as parameters: `-Dir`, `-GuiPort`, `-Password`, …
+PowerShell uses the same names as parameters: `-Dir`, `-GuiPort`, `-Password`,
+`-StackRepo`, `-StackRef`, `-SkipDockerInstall` and the others. `--restart-docker`
+has no Windows counterpart, since Docker Desktop manages that setting itself.
 
 Re-running the installer is safe: it upgrades the stack files and keeps your
 settings, chain data and existing password.

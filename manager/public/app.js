@@ -340,7 +340,8 @@ $('firstrun-form').addEventListener('submit', async (event) => {
         // session cookie and the password is in force at once (auth reads it live
         // from .env), so there is no restart to wait on -- just reload into the
         // panel, already signed in.
-        await api('/api/auth/password', { method: 'POST', body: { password } });
+        const code = $('firstrun-code-row').hidden ? undefined : $('firstrun-code').value.trim();
+        await api('/api/auth/password', { method: 'POST', body: { password, code } });
         const status = $('firstrun-status');
         status.hidden = false;
         status.textContent = 'Password set. Opening the panel…';
@@ -748,7 +749,7 @@ const SVC_LOGS = {
         mainnet: [['kachat-names', 'Usernames'], ['kachat-names-db', 'postgres']],
         testnet: [['kachat-names-testnet', 'Usernames'], ['kachat-names-db-testnet', 'postgres']],
     },
-    desktop: { mainnet: [['kachat-desktop', 'kachat desktop']] },
+    desktop: { mainnet: [['kachat-desktop', 'K-Desktop']] },
     bot: { mainnet: [['kachat-bot', 'kachat bot']] },
     push: { mainnet: [['kachat-push', 'push service']], testnet: [['kachat-push-testnet', 'push service']] },
     nextcloud: {
@@ -1814,7 +1815,7 @@ for (const input of document.querySelectorAll('[data-service]')) {
 
         // Into the Update Queue; the switch stays held until the job has finished.
         const job = await queueAction({
-            title: `${wanted ? 'Starting' : 'Stopping'} ${name}${unitKey !== service ? ' (testnet)' : ''}`,
+            title: `${wanted ? 'Starting' : 'Stopping'} ${name}${unitKey !== service ? ' (testnet-10)' : ''}`,
             request: (headers) => request(wanted, headers),
         });
 
@@ -5311,7 +5312,7 @@ const KACHAT_TX_GROUPS = [
     // Every Posts op the indexer reads (kasia-indexer FOREIGN_KACHAT_OPS), tips apart (KQS-030).
     ['Posts', ['post', 'reply', 'quote', 'unquote', 'vote', 'upvote', 'downvote', 'follow', 'unfollow', 'block', 'unblock', 'edit', 'delete', 'poll', 'pollvote', 'broadcast']],
     ['tips', ['tip']],
-    ['.kachat', ['name', 'offer', 'prices']],
+    ['usernames', ['name', 'offer', 'prices']],
     ['profiles', ['profile']],
 ];
 
@@ -5435,6 +5436,17 @@ const TRASH_SVG =
 const KAPOSTS_PAGE = 25;
 let kapostsPage = { page: 1, total: 0 };
 
+// The paged lists (Recently indexed, Scheduled posts, Public chat history) draw only their newest
+// request's answer. The poll re-reads the page it started on, so its answer landing after a page
+// click used to put that page back.
+const listSeq = { recent: 0, sched: 0, bcast: 0 };
+
+/** Starts a request on one list; what it returns says whether that request is still the newest. */
+function newestRequest(list) {
+    const seq = ++listSeq[list];
+    return () => listSeq[list] === seq;
+}
+
 /**
  * Numbered page buttons: first, last, and the current page ±2, with … for the gaps, then the
  * count. Each button carries its page number in `attr` (a data- attribute name).
@@ -5487,8 +5499,17 @@ function renderRecentRows(rows) {
 }
 
 async function loadRecentPage(page) {
+    const newest = newestRequest('recent');
     const offset = (page - 1) * KAPOSTS_PAGE;
-    const res = await kachat(`moderation/recent?limit=${KAPOSTS_PAGE}&offset=${offset}`);
+    let res;
+    try {
+        res = await kachat(`moderation/recent?limit=${KAPOSTS_PAGE}&offset=${offset}`);
+    } catch (e) {
+        // An older request's failure says nothing about the page now on screen.
+        if (newest()) throw e;
+        return;
+    }
+    if (!newest()) return;
     // New API returns {total, items}; tolerate the old bare-array shape until the indexer is updated
     // (then there is just one page).
     const items = Array.isArray(res) ? res : res.items || [];
@@ -5574,9 +5595,17 @@ function renderSchedCounts(counts = {}) {
 }
 
 async function loadSchedPage(page) {
+    const newest = newestRequest('sched');
     const status = $('kachat-sched-status').value;
     const offset = (page - 1) * SCHED_PAGE;
-    const res = await kachat(`scheduled-posts?status=${status}&limit=${SCHED_PAGE}&offset=${offset}`);
+    let res;
+    try {
+        res = await kachat(`scheduled-posts?status=${status}&limit=${SCHED_PAGE}&offset=${offset}`);
+    } catch (e) {
+        if (newest()) throw e;
+        return;
+    }
+    if (!newest()) return;
     renderSchedRows(res.items || []);
     renderSchedCounts(res.counts);
     schedPage = { page, total: res.total || 0 };
@@ -5753,7 +5782,7 @@ function renderChannels(counts, total) {
         return `<div class="channel-card${on ? '' : ' off'}${on ? '' : ' untracked'}">
           <div class="head">
             <span class="name" title="#${escapeHtml(name)}">#${escapeHtml(name)}</span>
-            <label class="switch"><input type="checkbox" data-channel="${escapeHtml(name)}"${on ? ' checked' : ''}><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" data-channel="${escapeHtml(name)}" aria-label="Track #${escapeHtml(name)}"${on ? ' checked' : ''}><span class="track"></span></label>
           </div>
           <div class="foot">
             <div class="count">${fmtNum(counts[name] || 0)}</div>
@@ -5814,7 +5843,7 @@ function renderKaplayRooms() {
             return `<div class="channel-card game${on ? '' : ' off'}">
               <div class="head">
                 <span class="name" title="#${escapeHtml(name)}">#${escapeHtml(name)}</span>
-                ${bySwitch ? '' : `<label class="switch"><input type="checkbox" data-channel="${escapeHtml(name)}"${on ? ' checked' : ''}><span class="track"></span></label>`}
+                ${bySwitch ? '' : `<label class="switch"><input type="checkbox" data-channel="${escapeHtml(name)}" aria-label="Track #${escapeHtml(name)}"${on ? ' checked' : ''}><span class="track"></span></label>`}
               </div>
               <div class="count">${fmtNum(counts[name] || 0)}</div>
               <div class="kind">${escapeHtml(GAME_CHANNELS[name])}</div>
@@ -5852,9 +5881,14 @@ async function saveChannels() {
         channelState.configured = true;
         setChannelsDirty(false);
         // Counted the way the page counts them: public channels on their own, the Arcade's
-        // game rooms apart, so the toast matches the "N channels indexed" tag.
-        const games = channelState.tracked.filter((c) => GAME_CHANNELS[c]).length;
-        const chats = channelState.tracked.length - games;
+        // game rooms apart, so the toast matches the "N channels indexed" tag. An indexer with
+        // its own Arcade switch follows every game room by that switch, whatever the list says.
+        const chats = channelState.tracked.filter((c) => !GAME_CHANNELS[c]).length;
+        const games = channelState.kaplaySwitch
+            ? $('kachat-tg-kaplay').checked
+                ? Object.keys(GAME_CHANNELS).length
+                : 0
+            : channelState.tracked.filter((c) => GAME_CHANNELS[c]).length;
         const parts = [];
         if (chats) parts.push(`${chats} channel${chats === 1 ? '' : 's'}`);
         if (games) parts.push(`${games} game room${games === 1 ? '' : 's'}`);
@@ -5949,11 +5983,14 @@ const BCAST_PAGE = 50;
 let bcastPage = { page: 1, total: 0 };
 
 async function loadBroadcastRows(page = bcastPage.page) {
+    // A newer page click or room pick has the list now, error or not.
+    const newest = newestRequest('bcast');
     const channel = $('kachat-bcast-channel').value;
     const query = new URLSearchParams({ limit: String(BCAST_PAGE), offset: String((page - 1) * BCAST_PAGE) });
     if (channel) query.set('channel', channel);
     try {
         const res = await kachat(`broadcasts?${query}`);
+        if (!newest()) return;
         const onePage = Array.isArray(res);
         const rows = onePage ? res : res.items || [];
         const total = onePage ? rows.length : res.total || 0;
@@ -5983,6 +6020,7 @@ async function loadBroadcastRows(page = bcastPage.page) {
                   .join('')
             : '<tr><td colspan="5" class="muted">Nothing here yet.</td></tr>';
     } catch (e) {
+        if (!newest()) return;
         $('kachat-bcast-rows').innerHTML = `<tr><td colspan="5" class="muted">${
             e instanceof IndexerDown ? 'The indexer is not running.' : 'Could not load.'
         }</td></tr>`;
@@ -6154,9 +6192,15 @@ function renderKachatOffline() {
     ]) {
         $(id).innerHTML = `<tr><td colspan="${span}" class="muted">${message}</td></tr>`;
     }
-    for (const id of ['kachat-services', 'kachat-chat-tiles', 'kachat-group-tiles', 'kachat-wf-words']) {
+    for (const id of ['kachat-services', 'kachat-chat-tiles', 'kachat-group-tiles', 'kachat-wf-words', 'kachat-channels', 'kaplay-rooms']) {
         $(id).innerHTML = `<p class="muted">${message}</p>`;
     }
+    // The channel and game-room cards: an unsaved list can no longer be saved, and the next read
+    // once the indexer is back is the list it really has.
+    channelState = { tracked: [], defaults: [], deleted: [], configured: false };
+    setChannelsDirty(false);
+    document.getElementById('kachat-channels-none')?.remove();
+    for (const id of ['kaplay-rooms-off', 'kaplay-rooms-save-row', 'kaplay-rooms-note']) $(id).hidden = true;
     for (const id of ['kachat-stats', 'kachat-activity']) $(id).innerHTML = '';
     // Stale counters under a fold nobody opened would outlive the indexer.
     $('kachat-chat-more').hidden = true;
@@ -6167,6 +6211,7 @@ function renderKachatOffline() {
         'kachat-group-tag',
         'kachat-personal-tag',
         'kachat-group-personal-tag',
+        'kachat-channels-tag',
     ]) {
         $(id).textContent = 'not running';
         $(id).className = 'tag off';
@@ -6509,6 +6554,10 @@ function timeLeft(expiresAt) {
     return h ? `${h} h ${min % 60} min` : `${min} min`;
 }
 
+// Set while Time out's own request runs: the poll's loadTimeouts must not re-enable the button
+// under it, or a second click sends the same address again.
+let timeoutAdding = false;
+
 async function loadTimeouts() {
     const rows = $('kachat-to-rows');
     let list;
@@ -6517,11 +6566,11 @@ async function loadTimeouts() {
     } catch (e) {
         const old = e.status === 404;
         setTimeoutTag(old ? 'needs an update' : 'unavailable', old ? 'warn' : 'off');
-        $('kachat-to-add').disabled = old;
+        $('kachat-to-add').disabled = old || timeoutAdding;
         rows.innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(old ? TIMEOUT_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message)}</td></tr>`;
         return;
     }
-    $('kachat-to-add').disabled = false;
+    $('kachat-to-add').disabled = timeoutAdding;
     setTimeoutTag(list.length ? `${fmtNum(list.length)} running` : 'none running', list.length ? 'warn' : '');
     rows.innerHTML = list.length
         ? list
@@ -6552,6 +6601,7 @@ $('kachat-to-add').addEventListener('click', async () => {
     }
     if (!await askConfirm(`Time out ${kasShort(address)} for 24 hours?\n\nThis blocks its public posts for 24 hours and deletes the last 24 hours of its public posts now (Posts, room messages, game scores, profile records). Its private chats are not limited. Deleted posts do not come back.`)) return;
     const button = $('kachat-to-add');
+    timeoutAdding = true;
     button.disabled = true;
     try {
         const r = await kachat('timeouts/add', { method: 'POST', body: note ? { address, note } : { address } });
@@ -6568,6 +6618,7 @@ $('kachat-to-add').addEventListener('click', async () => {
         error.textContent = e.status === 404 ? TIMEOUT_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message;
         error.hidden = false;
     } finally {
+        timeoutAdding = false;
         button.disabled = false;
         loadTimeouts();
     }
@@ -6594,6 +6645,12 @@ $('kachat-to-refresh').addEventListener('click', () => loadTimeouts());
 
 const WF_OLD_BUILD = 'This indexer build has no word filter yet. Update the indexer under Updates once a build with it is out.';
 let wordFilterWords = [];
+// Add and Check stay disabled while their own request runs, whatever the poll's loadWordFilter
+// reads. Each scan takes a number: only the newest one ends the busy state, so an older scan
+// (from before a network switch, say) finishing cannot free Check under a newer one.
+let wfAdding = false;
+let wfScanning = false;
+let wfScanSeq = 0;
 
 function setWfTag(id, text, cls = '') {
     const tag = $(id);
@@ -6629,11 +6686,13 @@ async function loadWordFilter() {
     } catch (e) {
         const old = e.status === 404;
         setWfTag('kachat-wf-tag', old ? 'needs an update' : 'unavailable', old ? 'warn' : 'off');
-        for (const id of ['kachat-wf-add', 'kachat-wf-scan']) $(id).disabled = old;
+        $('kachat-wf-add').disabled = old || wfAdding;
+        $('kachat-wf-scan').disabled = old || wfScanning;
         $('kachat-wf-words').innerHTML = `<p class="muted">${escapeHtml(old ? WF_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message)}</p>`;
         return;
     }
-    for (const id of ['kachat-wf-add', 'kachat-wf-scan']) $(id).disabled = false;
+    $('kachat-wf-add').disabled = wfAdding;
+    $('kachat-wf-scan').disabled = wfScanning;
     wordFilterWords = r.words ?? [];
     const n = wordFilterWords.length;
     setWfTag('kachat-wf-tag', `${fmtNum(n)} ${n === 1 ? 'entry' : 'entries'}${r.enabled === false ? ', switched off' : ''}`, r.enabled === false ? 'off' : 'ok');
@@ -6645,19 +6704,28 @@ function resetWordFilterScan() {
     $('kachat-wf-purged').hidden = true;
     $('kachat-wf-purge').dataset.total = '0';
     setWfTag('kachat-wf-scan-tag', '–');
+    // What Add said was about the other indexer's list.
+    $('kachat-wf-result').hidden = true;
+    $('kachat-wf-error').hidden = true;
+    // A scan still out belongs to the other indexer: this one's Check is free to run its own.
+    wfScanSeq++;
+    wfScanning = false;
 }
 
 /** The dry run: what the list catches among stored messages now. Nothing is deleted. */
 async function scanWordFilter() {
     const button = $('kachat-wf-scan');
+    const seq = ++wfScanSeq;
+    wfScanning = true;
     button.disabled = true;
     $('kachat-wf-purged').hidden = true;
     setWfTag('kachat-wf-scan-tag', 'checking…');
     const base = kachatBase();
     try {
         const r = await kachat('word-filter/purge', { method: 'POST', body: { dry_run: true } });
-        // The network was switched while it ran: the answer is the other indexer's.
-        if (kachatBase() !== base) return;
+        // The network was switched while it ran (the answer is the other indexer's), or a newer
+        // scan has the result box.
+        if (kachatBase() !== base || seq !== wfScanSeq) return;
         const matches = r.matches ?? [];
         const total = r.total ?? matches.length;
         const parts = [];
@@ -6675,16 +6743,19 @@ async function scanWordFilter() {
                 </tr>`,
             )
             .join('');
-        $('kachat-wf-more').textContent = total > matches.length ? `The ${fmtNum(matches.length)} newest are listed; all ${fmtNum(total)} are deleted.` : '';
+        $('kachat-wf-more').textContent = total > matches.length ? `Only the ${fmtNum(matches.length)} newest are listed; all ${fmtNum(total)} will be deleted.` : '';
         $('kachat-wf-purge').textContent = `Delete ${total === 1 ? 'this message' : `these ${fmtNum(total)} messages`}`;
         $('kachat-wf-purge').dataset.total = String(total);
     } catch (e) {
-        if (kachatBase() !== base) return;
+        if (kachatBase() !== base || seq !== wfScanSeq) return;
         setWfTag('kachat-wf-scan-tag', 'failed', 'off');
         $('kachat-wf-scan-result').hidden = true;
         toast(e.status === 404 ? WF_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message, 'bad');
     } finally {
-        button.disabled = false;
+        if (seq === wfScanSeq) {
+            wfScanning = false;
+            button.disabled = false;
+        }
     }
 }
 
@@ -6696,9 +6767,16 @@ $('kachat-wf-add').addEventListener('click', async () => {
     const words = $('kachat-wf-new').value.trim();
     if (!words) return;
     const button = $('kachat-wf-add');
+    wfAdding = true;
     button.disabled = true;
+    const base = kachatBase();
     try {
         const r = await kachat('word-filter/add', { method: 'POST', body: { words } });
+        // Switched while it ran: the boxes and the scan now belong to the other network.
+        if (kachatBase() !== base) {
+            toast(`${r.added ? `Added ${fmtNum(r.added)}` : 'Nothing new added'} to the ${base.includes('testnet') ? 'Testnet-10' : 'Mainnet'} word filter.`);
+            return;
+        }
         const invalid = r.invalid ?? [];
         result.className = invalid.length ? 'verdict bad' : 'verdict ok';
         result.innerHTML =
@@ -6709,9 +6787,11 @@ $('kachat-wf-add').addEventListener('click', async () => {
         $('kachat-wf-new').value = '';
         if (r.added) scanWordFilter();
     } catch (e) {
+        if (kachatBase() !== base) return toast(e instanceof IndexerDown ? 'The indexer is not running.' : e.message, 'bad');
         error.textContent = e.status === 404 ? WF_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message;
         error.hidden = false;
     } finally {
+        wfAdding = false;
         button.disabled = false;
         loadWordFilter();
     }
@@ -6744,11 +6824,18 @@ $('kachat-wf-purge').addEventListener('click', async () => {
 The indexer deletes them and keeps them out for good. They are still on the Kaspa chain. This cannot be undone here.`)) return;
     const button = $('kachat-wf-purge');
     button.disabled = true;
+    const base = kachatBase();
     try {
         const r = await kachat('word-filter/purge', { method: 'POST', body: {} });
+        const text = `Deleted ${fmtNum(r.public_chats ?? 0)} public chat${r.public_chats === 1 ? '' : 's'} and ${fmtNum(r.kaposts ?? 0)} post${r.kaposts === 1 ? '' : 's'}.`;
+        // Switched while it ran: this screen is the other network's, so say it in a toast instead.
+        if (kachatBase() !== base) {
+            toast(`${text.slice(0, -1)} on ${base.includes('testnet') ? 'Testnet-10' : 'Mainnet'}.`);
+            return;
+        }
         const done = $('kachat-wf-purged');
         done.className = 'verdict ok';
-        done.textContent = `Deleted ${fmtNum(r.public_chats ?? 0)} public chat${r.public_chats === 1 ? '' : 's'} and ${fmtNum(r.kaposts ?? 0)} post${r.kaposts === 1 ? '' : 's'}.`;
+        done.textContent = text;
         done.hidden = false;
         $('kachat-wf-scan-result').hidden = true;
         setWfTag('kachat-wf-scan-tag', 'nothing caught', 'ok');
@@ -7414,6 +7501,14 @@ async function loadPublish() {
         publishState = await api('/api/publish');
         if ($('shared-client-notice')) $('shared-client-notice').hidden = !publishState.sharedClientAddress;
         const p = publishState.panel;
+        // The panel needs a name of its own, and was taken off one it shared when it started.
+        const moved = p?.movedOff?.domains ?? [];
+        $('panel-moved-off').hidden = !moved.length;
+        $('panel-moved-off').textContent = moved.length
+            ? `This control panel no longer answers on ${moved.join(', ')}: it needs a name of its own, and ${
+                  moved.length > 1 ? 'those also served' : 'that one also served'
+              } something else. The other services there still work. Set up the panel on a name of its own to reach it from outside again.`
+            : '';
         if (p) {
             $('panel-port').value = p.port;
             $('panel-port-state').textContent = `This panel answers on port ${p.port}.`;
@@ -9098,12 +9193,17 @@ $('backup-save')?.addEventListener('click', async () => {
 });
 $('backup-run')?.addEventListener('click', async () => {
     const el = $('backup-status'); el.hidden = false;
+    // Held while the request runs, so a second click cannot start a second backup.
+    const button = $('backup-run');
+    button.disabled = true;
     try {
         await api('/api/kachat/backup/run', { method: 'POST' });
         el.textContent = 'Backup started… (a full run can take a while)';
         renderBackupStatus({ running: true });
     } catch (e) {
         el.textContent = `Could not start backup: ${e.message}`;
+    } finally {
+        button.disabled = false;
     }
 });
 $('backup-restore')?.addEventListener('click', async () => {
@@ -9111,11 +9211,17 @@ $('backup-restore')?.addEventListener('click', async () => {
     if (!p) return;
     if (!await askConfirm(`Restore OVERWRITES the current Posts database and re-imports the chat store from:\n${p}\n\nContinue?`)) return;
     const el = $('backup-status'); el.hidden = false; el.textContent = 'Restoring… do not close this page.';
+    // A restore runs for as long as the request does; a second click would start another over it.
+    const button = $('backup-restore');
+    button.disabled = true;
     try {
         await api('/api/kachat/backup/restore', { method: 'POST', body: { path: p } });
         el.textContent = 'Restore complete.';
     } catch (e) {
-        el.textContent = `Restore failed: ${e.message}`;
+        // The server may already say "Restore failed"; it is not said twice.
+        el.textContent = /^restore failed/i.test(e.message) ? e.message : `Restore failed: ${e.message}`;
+    } finally {
+        button.disabled = false;
     }
 });
 
@@ -9916,9 +10022,14 @@ function openProxyDialog(proxy) {
     $('px-rate').value = proxy?.rateLimit ?? '';
     $('px-enabled').checked = proxy?.enabled !== false;
 
+    pxAuthBeforeGrpc = null;
     toggleCustomTarget();
     $('proxy-dialog').showModal();
 }
+
+// The password box as it was before a gRPC target unticked it. Picking another target puts it
+// back, or a host with a password would be saved open just for having passed through gRPC.
+let pxAuthBeforeGrpc = null;
 
 const toggleCustomTarget = () => {
     const kind = $('px-target').value;
@@ -9926,13 +10037,22 @@ const toggleCustomTarget = () => {
     // No password on a gRPC name (the manager refuses one): its apps cannot answer the prompt.
     // Unticked as well as hidden, so a host saved with one before can still be saved.
     const grpc = kind === 'grpc' || Boolean(targetKinds[kind]?.grpc);
-    if (grpc) $('px-auth').checked = false;
+    if (grpc) {
+        pxAuthBeforeGrpc ??= $('px-auth').checked;
+        $('px-auth').checked = false;
+    } else if (pxAuthBeforeGrpc !== null) {
+        $('px-auth').checked = pxAuthBeforeGrpc;
+        pxAuthBeforeGrpc = null;
+    }
     $('px-auth').disabled = grpc;
     $('px-auth-row').hidden = grpc;
-    $('px-auth-fields').hidden = grpc;
+    // The fields show only with the box ticked: filled in under an unticked box, they read as a
+    // password that is on while Save publishes the host open.
+    $('px-auth-fields').hidden = grpc || !$('px-auth').checked;
     $('px-auth-grpc').hidden = !grpc;
 };
 $('px-target').addEventListener('change', toggleCustomTarget);
+$('px-auth').addEventListener('change', toggleCustomTarget);
 
 $('proxy-form').addEventListener('submit', async (event) => {
     if (event.submitter?.value !== 'save') return; // cancel
@@ -10780,6 +10900,10 @@ api('/api/session')
         // the panel shows is the screen to set one.
         needsSetup = Boolean(s.needsSetup);
         if (s.needsSetup) {
+            // Docker Desktop: the first password also takes the one-time code from the stack folder.
+            $('firstrun-code-row').hidden = !s.setupCodeFile;
+            $('firstrun-code').required = Boolean(s.setupCodeFile);
+            $('firstrun-code-file').textContent = s.setupCodeFile || '';
             showFirstRun();
         } else if (s.authenticated) {
             showApp();

@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import { docker } from './dockerctl.js';
 
@@ -35,33 +36,62 @@ export async function publicIp() {
     return null;
 }
 
-let cache = { at: 0, addresses: [] };
+let cache = { at: 0, addresses: [], all: [] };
 const CACHE_MS = 60_000;
 
 const PRIVATE_RE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
 
 export async function hostAddresses({ force = false } = {}) {
-    if (!force && Date.now() - cache.at < CACHE_MS && cache.addresses.length) return cache.addresses;
+    return (await readHostAddresses({ force })).addresses;
+}
 
-    let addresses = [];
+/**
+ * Every IPv4 address the host has, Docker's own bridges included (docker0's 172.17.0.1 and
+ * the like). Those are where a container reaches the host, and so a port published on it.
+ */
+export async function allHostAddresses({ force = false } = {}) {
+    return (await readHostAddresses({ force })).all;
+}
+
+async function readHostAddresses({ force = false } = {}) {
+    if (!force && Date.now() - cache.at < CACHE_MS && cache.all.length) return cache;
+
+    let all = [];
     try {
         const { stdout } = await docker(
             ['run', '--rm', '--network', 'host', 'alpine:3.21', 'ip', '-4', '-o', 'addr', 'show', 'scope', 'global'],
             { timeoutMs: 30_000 },
         );
-        addresses = stdout
+        all = stdout
             .split('\n')
             .map((line) => /^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)\/(\d+)/.exec(line))
             .filter(Boolean)
-            .map((m) => ({ iface: m[1], ip: m[2], prefix: Number(m[3]) }))
-            // Docker's own bridges are not where a miner lives.
-            .filter((a) => !/^(docker|br-|veth|lo)/.test(a.iface));
+            .map((m) => ({ iface: m[1], ip: m[2], prefix: Number(m[3]) }));
     } catch {
-        addresses = [];
+        all = [];
     }
 
-    cache = { at: Date.now(), addresses };
-    return addresses;
+    // Docker's own bridges are not where a miner lives.
+    cache = { at: Date.now(), all, addresses: all.filter((a) => !/^(docker|br-|veth|lo)/.test(a.iface)) };
+    return cache;
+}
+
+/**
+ * Every address a name resolves to here, IPv4 and IPv6, or [] when it does not resolve. An
+ * address is returned as itself. Asked of the same Docker DNS the proxy uses, so a stack
+ * container's name resolves the way nginx would see it.
+ */
+export async function resolveHost(name) {
+    if (net.isIP(name)) return [name];
+    try {
+        const found = await Promise.race([
+            dns.lookup(name, { all: true, verbatim: true }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000).unref?.()),
+        ]);
+        return found.map((a) => a.address);
+    } catch {
+        return [];
+    }
 }
 
 /** The address to hand out on the LAN: a private one if there is one. */

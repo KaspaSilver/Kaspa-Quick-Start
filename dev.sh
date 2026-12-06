@@ -26,6 +26,8 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK_DIR="${KASPA_STACK_DIR:-$HOME/.kaspa-node}"
+# Absolute, as the installer writes it to .env: the override below mounts by this path.
+case "$STACK_DIR" in /*) ;; *) STACK_DIR="$PWD/$STACK_DIR" ;; esac
 OVERRIDE="$STACK_DIR/conf/dev.yml"
 
 if [ -t 1 ]; then
@@ -58,11 +60,25 @@ dc() {
 STACK_ITEMS="docker-compose.yml kaspad manager bridge kachat kassigner nextcloud uninstall.sh uninstall.ps1 README.md"
 
 copy_stack_items() {
+    # The indexers mount each kachat/run-*.sh as a single file, and a single-file
+    # bind mount holds on to the file it was started with, so a running indexer
+    # keeps the old scripts after the copy until it starts again. As in install.sh:
+    # restart the ones running, only when the scripts changed.
+    local before c
+    before="$({ cat "$STACK_DIR"/kachat/run-*.sh 2>/dev/null || true; } | cksum)"
     for item in $STACK_ITEMS; do
         [ -e "$REPO/$item" ] || continue
         rm -rf "${STACK_DIR:?}/${item:?}"
         cp -R "$REPO/$item" "$STACK_DIR/$item"
     done
+    if [ "$({ cat "$STACK_DIR"/kachat/run-*.sh 2>/dev/null || true; } | cksum)" != "$before" ]; then
+        for c in $($DOCKER_SUDO docker ps --format '{{.Names}}' 2>/dev/null \
+                   | grep -xE 'kaspa-node-kachat(-testnet)?' || true); do
+            say "Restarting $c so it runs the updated indexer scripts"
+            $DOCKER_SUDO docker restart "$c" >/dev/null 2>&1 \
+                || printf '%s  could not restart %s. Restart it from the panel.%s\n' "$YLW" "$c" "$R"
+        done
+    fi
 }
 
 link_repo() {

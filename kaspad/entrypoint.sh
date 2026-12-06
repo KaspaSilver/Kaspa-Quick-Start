@@ -19,6 +19,20 @@ if [ -f "$ARGS_FILE" ]; then
     done <"$ARGS_FILE"
 fi
 
+# An args file was named (the image always names one) but is missing or holds no
+# arguments: emptied by a full disk, say. kaspad with no arguments is a mainnet
+# node, and in the testnet container it would sync mainnet into the testnet
+# volume. Stopping here is the safe failure; the panel writes the file again on
+# any node settings save.
+if [ -n "${KASPAD_ARGS_FILE:-}" ] && [ "$#" -eq 0 ]; then
+    if [ -f "$ARGS_FILE" ]; then
+        echo "kaspad not started: $ARGS_FILE has no arguments in it. Save the node settings in the panel to write it again." >&2
+    else
+        echo "kaspad not started: $ARGS_FILE is missing. Save the node settings in the panel to write it again." >&2
+    fi
+    exit 1
+fi
+
 # --appdir is enforced here rather than in the args file so the UI cannot turn
 # it off, and --yes keeps kaspad from blocking on a prompt.
 #

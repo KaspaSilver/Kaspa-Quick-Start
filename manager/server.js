@@ -75,12 +75,9 @@ import {
     issueSession,
     revokeAllSessions,
     sessionCookie,
-    verifyPasswordAsync,
     clientKey,
     loginBlockedFor,
-    recordLoginFailure,
-    recordLoginSuccess,
-    withLoginSlot,
+    attemptPassword,
 } from './lib/auth.js';
 
 // Identifies this manager process, and nothing more. The panel reads it on
@@ -500,6 +497,8 @@ route(
                 // yet, so the panel shows only its set-password screen.
                 required: true,
                 needsSetup: !authConfigured(),
+                // Docker Desktop: where the one-time code for the first password is (setupCode).
+                setupCodeFile: (await setupCodeNeeded()) ? (setupCode(), SETUP_CODE_HOST) : null,
                 authenticated: Boolean(cookie),
                 // A stored hash that cannot be verified would otherwise present as
                 // "your password is wrong", forever.
@@ -525,16 +524,16 @@ route(
         const key = clientKey(req);
         const wait = loginBlockedFor(key);
         if (wait) return fail(res, 429, `Too many wrong passwords. Try again in ${wait} s.`);
-        const ok = await withLoginSlot(() => verifyPasswordAsync(String(body.password ?? '')), key);
-        if (ok === null) return fail(res, 429, 'Busy checking other sign-ins. Try again in a moment.');
-        if (!ok) {
+        // The lock-out is checked again inside the slot, so parallel requests are counted too.
+        const r = await attemptPassword(key, String(body.password ?? ''));
+        if (r.busy) return fail(res, 429, 'Busy checking other sign-ins. Try again in a moment.');
+        if (r.wait) return fail(res, 429, `Too many wrong passwords. Try again in ${r.wait} s.`);
+        if (!r.ok) {
             // Held back so the endpoint is not a fast password oracle, longer while the panel
             // as a whole is seeing a burst of wrong answers (KQS-017).
-            const hold = recordLoginFailure(key);
-            await new Promise((r) => setTimeout(r, hold));
+            await new Promise((done) => setTimeout(done, r.hold));
             return fail(res, 401, 'Incorrect password.');
         }
-        recordLoginSuccess(key);
         const { token } = issueSession();
         const secure = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
         sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(token, { secure }) });
@@ -555,18 +554,21 @@ async function confirmPassword(req, res, password) {
         fail(res, 429, `Too many wrong passwords. Try again in ${wait} s.`);
         return false;
     }
-    const ok = await withLoginSlot(() => verifyPasswordAsync(String(password ?? '')), key);
-    if (ok === null) {
+    const r = await attemptPassword(key, String(password ?? ''));
+    if (r.busy) {
         fail(res, 429, 'Busy checking other sign-ins. Try again in a moment.');
         return false;
     }
-    if (!ok) {
-        await new Promise((r) => setTimeout(r, recordLoginFailure(key)));
+    if (r.wait) {
+        fail(res, 429, `Too many wrong passwords. Try again in ${r.wait} s.`);
+        return false;
+    }
+    if (!r.ok) {
+        await new Promise((done) => setTimeout(done, r.hold));
         // 403, not 401: 401 means "signed out" to the page, and this session is still good.
         fail(res, 403, 'That is not the current password.');
         return false;
     }
-    recordLoginSuccess(key);
     return true;
 }
 
@@ -1378,6 +1380,14 @@ async function saveProxyList(list, cfg, onLine) {
     // Only once nginx has taken the hosts: told first, Nextcloud kept trusting a name that
     // nginx then refused and the caller rolled back (audit #28).
     tellNextcloud(onLine);
+    // The note that the panel was taken off a shared name goes once it has a name again.
+    if (list.some((p) => p.target?.kind === 'manager')) {
+        const mgr = loadManagerConfig();
+        if (mgr.panelMovedOff) {
+            delete mgr.panelMovedOff;
+            saveManagerConfig(mgr);
+        }
+    }
     // Kaspad's gRPC listener follows the published gRPC hosts (nodeSiblings). Only the setup
     // wizard used to turn it on, so a gRPC host added here answered 502 (audit #13).
     if (nginx.grpcNames(list).sort().join(',') !== grpcBefore) await followGrpcListener(onLine, warn);
@@ -1412,11 +1422,34 @@ async function followGrpcListener(onLine, warn) {
     }
 }
 
+/**
+ * Changes to the proxy list, one at a time. Each one loads the list, then waits (a DNS lookup,
+ * nginx), and saves what it loaded plus its change: two at once each saved their own list, and
+ * the later one dropped the other's host.
+ */
+let proxyListQueue = Promise.resolve();
+function withProxyList(fn) {
+    const turn = proxyListQueue.then(fn, fn);
+    proxyListQueue = turn.catch(() => {});
+    return turn;
+}
+
+/** Puts a proxy list back after a save nginx refused, so what it rejected never stays on disk. */
+function restoreProxyList(list) {
+    saveProxies(list);
+    nginx.writeAll(list, loadNodeConfig(), renderOptions());
+    tellNextcloud();
+}
+
 /** The body of a successful proxy save, with what did not follow it when something did not. */
 const withWarnings = (body, warnings) => (warnings?.length ? { ...body, warnings } : body);
 
 route('POST', /^\/api\/proxies$/, async (req, res) => {
     const body = await readBody(req);
+    await withProxyList(() => addProxy(req, res, body));
+});
+
+async function addProxy(req, res, body) {
     const list = loadProxies();
     const proxy = {
         enabled: true,
@@ -1448,10 +1481,14 @@ route('POST', /^\/api\/proxies$/, async (req, res) => {
         return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
     }
     sendJson(res, 201, withWarnings({ ok: true, proxy: { ...proxy, auth: undefined } }, warnings));
-});
+}
 
 route('PUT', /^\/api\/proxies\/([a-f0-9]{12})$/, async (req, res, match) => {
     const body = await readBody(req);
+    await withProxyList(() => changeProxy(req, res, match, body));
+});
+
+async function changeProxy(req, res, match, body) {
     const list = loadProxies();
     const index = list.findIndex((p) => p.id === match[1]);
     if (index < 0) return fail(res, 404, 'No such proxy host.');
@@ -1483,15 +1520,24 @@ route('PUT', /^\/api\/proxies\/([a-f0-9]{12})$/, async (req, res, match) => {
         return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
     }
     sendJson(res, 200, withWarnings({ ok: true, proxy: { ...proxy, auth: undefined } }, warnings));
-});
+}
 
-route('DELETE', /^\/api\/proxies\/([a-f0-9]{12})$/, async (req, res, match) => {
-    const list = loadProxies();
-    const next = list.filter((p) => p.id !== match[1]);
-    if (next.length === list.length) return fail(res, 404, 'No such proxy host.');
-    const warnings = await saveProxyList(next, loadNodeConfig());
-    sendJson(res, 200, withWarnings({ ok: true }, warnings));
-});
+route('DELETE', /^\/api\/proxies\/([a-f0-9]{12})$/, (req, res, match) =>
+    withProxyList(async () => {
+        const list = loadProxies();
+        const next = list.filter((p) => p.id !== match[1]);
+        if (next.length === list.length) return fail(res, 404, 'No such proxy host.');
+        let warnings;
+        try {
+            warnings = await saveProxyList(next, loadNodeConfig());
+        } catch (err) {
+            // Put back, as an edit is: the host stays until nginx takes the list without it.
+            restoreProxyList(list);
+            return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
+        }
+        sendJson(res, 200, withWarnings({ ok: true }, warnings));
+    }),
+);
 
 /**
  * Switches Tunnel & domains on or off: the saved flag, which says whether nginx is there to
@@ -1689,8 +1735,11 @@ route('POST', /^\/api\/proxy\/reload$/, async (req, res) => {
  */
 let sharedClientAddress = false;
 async function applySharedClientLimits() {
-    const system = (await host.machine().catch(() => null))?.system || '';
+    const m = await host.machine().catch(() => null);
+    const system = m?.system || '';
     sharedClientAddress = /docker desktop/i.test(system);
+    // The host's own name, which a browser on the LAN may open the panel by (hostAllowed).
+    machineName = String(m?.hostname || '').toLowerCase();
     const want = sharedClientAddress ? '600000' : '6000';
     if (readEnvFile().WEBSERVER_RATE_LIMIT !== want) updateEnvFile({ WEBSERVER_RATE_LIMIT: want });
 }
@@ -1746,6 +1795,9 @@ route('GET', /^\/api\/publish$/, async (req, res) => {
             bind: managerBind(),
             lan: !isLoopbackBind(),
             hasPassword: authConfigured(),
+            // Names the panel was taken off at start because they also served something else
+            // (enforceOwnNames): { domains, at }, or null.
+            movedOff: loadManagerConfig().panelMovedOff ?? null,
         },
         container: await dockerctl.containerState(dockerctl.PROXY_CONTAINER),
     });
@@ -1803,14 +1855,21 @@ route('POST', /^\/api\/publish\/([a-z][a-z-]*)$/, async (req, res, match) => {
     const body = await readBody(req);
     const wanted = body.domain ? String(body.domain).trim().toLowerCase() : null;
 
-    const list = loadProxies();
-    const index = list.findIndex((p) => p.target?.kind === service.kind);
-
     if (!wanted) {
-        if (index < 0) return sendJson(res, 200, { ok: true, unchanged: true });
-        const [removed] = list.splice(index, 1);
-        const warnings = await saveProxyList(list, loadNodeConfig());
-        return sendJson(res, 200, withWarnings({ ok: true, domain: null, was: removed.domain }, warnings));
+        return withProxyList(async () => {
+            const list = loadProxies();
+            const index = list.findIndex((p) => p.target?.kind === service.kind);
+            if (index < 0) return sendJson(res, 200, { ok: true, unchanged: true });
+            const next = list.filter((_, i) => i !== index);
+            let warnings;
+            try {
+                warnings = await saveProxyList(next, loadNodeConfig());
+            } catch (err) {
+                restoreProxyList(list);
+                return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
+            }
+            sendJson(res, 200, withWarnings({ ok: true, domain: null, was: list[index].domain }, warnings));
+        });
     }
 
     if (!domainNames().includes(wanted)) return fail(res, 400, `${wanted} is not one of your names.`, { details: ['Set it up from a service first.'] });
@@ -1827,7 +1886,11 @@ route('POST', /^\/api\/publish\/([a-z][a-z-]*)$/, async (req, res, match) => {
  * Shared by the dropdown on the services page and by the setup wizard, so both
  * produce exactly the same proxy host. Returns it with saveProxyList's warnings.
  */
-async function attachDomain(service, domain, extras = null, onLine = undefined) {
+function attachDomain(service, domain, extras = null, onLine = undefined) {
+    return withProxyList(() => attachDomainNow(service, domain, extras, onLine));
+}
+
+async function attachDomainNow(service, domain, extras, onLine) {
     const list = loadProxies();
     const index = service.multiple ? -1 : list.findIndex((p) => p.target?.kind === service.kind);
     // Where it sits on that name depends on what is already there. Throws with
@@ -1958,20 +2021,56 @@ async function customTarget(raw) {
  * the stack's own network, where a container's name or address reaches it directly: set to
  * manager:8080 it would put the panel (the Docker socket) on the internet past everything
  * that guards publishing it (audit #35). Checked for the wizard and the advanced screen alike.
+ *
+ * A name is checked by every address it resolves to, the way nginx will reach it: one that
+ * resolves into the stack (172-18-0-5.nip.io) is the same as typing that address. The panel's
+ * own port on an address of this machine is the panel, whichever address it is reached by,
+ * Docker's gateway (172.17.0.1) included.
  */
 async function customTargetProblem(host, port) {
     const name = String(host ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (name.startsWith('kaspa-node-') || stackHostnames().has(name)) {
         return `${host} is part of this stack, not something else on your network. Publish it from its own service instead.`;
     }
-    if (net.isIPv4(name) && stackSubnets().some((n) => inSubnet(name, n))) {
-        return `${host} is an address on this stack's own Docker network. Use the address the device has on your home network, like 192.168.1.20.`;
+    const addresses = (await network.resolveHost(name)).map(normalIp);
+    if (!addresses.length) return `${host} does not resolve to an address from here. Check the name, or use the device's address, like 192.168.1.20.`;
+    const named = !net.isIP(name);
+    if (addresses.some((a) => isLoopbackIp(a) || a === '0.0.0.0' || a === '0:0:0:0:0:0:0:0')) {
+        return `${host} ${named ? 'resolves to' : 'is'} localhost, which inside the proxy's container is the proxy. Use the address the device has on your home network, like 192.168.1.20.`;
     }
-    const own = await network.hostAddresses().catch(() => []);
-    if (Number(port) === (Number(readEnvFile().GUI_PORT) || 8080) && own.some((a) => a.ip === name)) {
+    if (addresses.some((a) => net.isIPv4(a) && stackSubnets().some((n) => inSubnet(a, n)))) {
+        return `${host} ${named ? 'resolves to an address' : 'is an address'} on this stack's own Docker network. Use the address the device has on your home network, like 192.168.1.20.`;
+    }
+    if (Number(port) === (Number(readEnvFile().GUI_PORT) || 8080) && (await anyIsThisMachine(addresses))) {
         return 'That is this panel. It cannot be published as something else on the network.';
     }
     return null;
+}
+
+/**
+ * Whether any of these addresses reaches this machine, for the panel's own port. Its own
+ * addresses (Docker's bridges included), the gateways of this container's networks, and the
+ * names Docker Desktop gives the host. Where those cannot be listed in full, every private
+ * address counts: the host's list could not be read, or Docker Desktop, whose list is its
+ * VM's and not the computer's, which a container still reaches on its LAN address.
+ */
+async function anyIsThisMachine(addresses) {
+    const own = await network.allHostAddresses().catch(() => []);
+    const mine = new Set([...own.map((a) => a.ip), ...containerGateways(), '172.17.0.1']);
+    for (const alias of ['host.docker.internal', 'gateway.docker.internal']) {
+        for (const a of await network.resolveHost(alias)) mine.add(normalIp(a));
+    }
+    if (addresses.some((a) => mine.has(a))) return true;
+    return (!own.length || sharedClientAddress) && addresses.some(isPrivateIp);
+}
+
+/** RFC 1918, carrier-grade NAT and link-local IPv4, and unique-local and link-local IPv6. */
+function isPrivateIp(ip) {
+    if (net.isIPv4(ip)) {
+        const [a, b] = ip.split('.').map(Number);
+        return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254);
+    }
+    return /^f[cd][0-9a-f]{0,2}:/.test(ip) || /^fe[89ab][0-9a-f]?:/.test(ip);
 }
 
 // Never a custom target, even if the compose file cannot be read.
@@ -2768,7 +2867,8 @@ route('POST', /^\/api\/kassigner\/flash$/, async (req, res) => {
  */
 route('POST', /^\/api\/kassigner\/factory-restore$/, async (req, res) => {
     const body = await readBody(req);
-    if (!kassigner.FACTORY[body.board]) return fail(res, 400, 'There is no factory firmware for that board here.');
+    // Own names only: `constructor` and the like are on every object.
+    if (!Object.hasOwn(kassigner.FACTORY, String(body.board))) return fail(res, 400, 'There is no factory firmware for that board here.');
 
     const job = startJob(`Restore factory firmware to ${body.port}`, (onLine) =>
         kassigner.restoreFactory({ port: body.port, board: body.board, onLine }),
@@ -3354,9 +3454,10 @@ route('POST', /^\/api\/bots\/([a-z0-9-]+)\/sweep$/, async (req, res, match) => {
     const problem = bots.payoutProblem(to, apps.loadAppsConfig().bot.network);
     if (problem) return fail(res, 409, problem);
     if (!(await botImageBuilt())) return fail(res, 409, 'Rebuild the KaChat Bot first (Bot, Updates, Rebuild).');
-    // The address in the name: two bots of one type are two jobs, not one the queue merges.
-    const job = startJob(`Send ${b.type} bot funds (…${String(b.address).slice(-8)}) to your wallet`, async (onLine) => {
-        onLine(`Sending everything in ${b.address} to ${to}.`);
+    // The bot's id in the name: two bots of one type are two jobs, not one the queue merges.
+    // Not its address, which a bot without a wallet yet does not have.
+    const job = startJob(`Send ${b.type} bot funds (${id}) to your wallet`, async (onLine) => {
+        onLine(`Sending everything in ${b.address ?? "the bot's wallet"} to ${to}.`);
         bots.ownBotState(); // the one-off runs as the bot user (BOT-008/009)
         const { stdout } = await dockerctl.compose(
             ['run', '--rm', ...bots.BOT_USER_ARGS, '-T', '--no-deps', '--entrypoint', 'python', 'kachat-bot', 'botd.py', '--sweep', id, to],
@@ -3749,6 +3850,9 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
         } else {
             onLine(`${app.label} is stopped, so it stays stopped. It runs the new build when you start it.`);
         }
+        // A cancel that landed after the last docker call must not leave a record of a build
+        // the queue calls cancelled.
+        dockerctl.throwIfCancelled();
         if (ncTag !== 'stable') {
             // Not stable's digest, so the update check still offers the next step.
             apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: upstream.ref, builtAt: new Date().toISOString() });
@@ -3950,8 +4054,21 @@ async function peerIsThisMachine(req) {
     const peer = normalIp(req.socket?.remoteAddress);
     if (isLoopbackIp(peer)) return true;
     if (!isLoopbackBind()) return false;
+    if ((await onDockerDesktop()) !== false) return false;
     if (onOwnNetwork(peer) && !containerGateways().has(peer)) return false;
     return publishedOnLoopbackOnly().catch(() => false);
+}
+
+/**
+ * Docker Desktop (macOS, Windows, and its Linux app) gives every container the computer's own
+ * loopback as host.docker.internal. A container there reaches a panel published on 127.0.0.1
+ * from the same address a browser on the computer does (audit L6), and nothing in the
+ * connection tells the two apart, so there the first password is never taken from a browser.
+ * null when the daemon did not say what it is, which peerIsThisMachine treats as Docker Desktop.
+ */
+async function onDockerDesktop() {
+    const m = await host.machine().catch(() => null);
+    return m?.hostname ? /docker desktop/i.test(m.system || '') : null;
 }
 
 /**
@@ -3978,9 +4095,44 @@ async function hostIsThisMachine(req) {
     return own.some((a) => a.ip === host);
 }
 
+/**
+ * On Docker Desktop the first password also needs a one-time setup code (audit L6): a
+ * container reaches the panel the same way the owner's browser does, but cannot read the
+ * stack folder on the computer, where the code is written. Made on first ask, removed once
+ * the password is set.
+ */
+const SETUP_CODE_FILE = path.join(CONF_DIR, 'first-password-code');
+// As the owner's computer names it: a Windows stack folder takes backslashes.
+const SETUP_CODE_HOST = STACK_HOST.includes('\\') ? `${STACK_HOST.replace(/\\+$/, '')}\\conf\\first-password-code` : path.join(STACK_HOST, 'conf', 'first-password-code');
+
+async function setupCodeNeeded() {
+    return !authConfigured() && isLoopbackBind() && (await onDockerDesktop()) === true;
+}
+
+function setupCode() {
+    try {
+        const code = fs.readFileSync(SETUP_CODE_FILE, 'utf8').trim();
+        if (/^[a-z0-9]{10}$/.test(code)) return code;
+    } catch {
+        /* none yet */
+    }
+    const code = crypto.randomBytes(5).toString('hex');
+    writeFileAtomic(SETUP_CODE_FILE, `${code}\n`, { mode: 0o600 });
+    return code;
+}
+
+function setupCodeMatches(given) {
+    const a = Buffer.from(String(given ?? '').trim().toLowerCase());
+    const b = Buffer.from(setupCode());
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 /** What the first-run screen says when the first password is refused: what to do instead. */
-function firstPasswordRefusal() {
+async function firstPasswordRefusal() {
     const port = Number(readEnvFile().GUI_PORT) || 8080;
+    if (await setupCodeNeeded()) {
+        return `The setup code is missing or wrong. It is in ${SETUP_CODE_HOST} on this computer: open that file and copy the code from it.`;
+    }
     if (!isLoopbackBind()) {
         return (
             `This panel is open to the network (${managerBind()}) and has no password yet, so it will not take one from a browser: ` +
@@ -3996,10 +4148,15 @@ route(
     /^\/api\/auth\/password$/,
     async (req, res) => {
     const body = await readBody(req);
+    let usedCode = false;
     if (authConfigured()) {
         if (!isAuthenticated(req)) return fail(res, 401, 'Not signed in.');
-    } else if (!(await peerIsThisMachine(req)) || !(await hostIsThisMachine(req))) {
-        return fail(res, 403, firstPasswordRefusal());
+    } else if (!(await hostIsThisMachine(req))) {
+        return fail(res, 403, await firstPasswordRefusal());
+    } else if (!(await peerIsThisMachine(req))) {
+        // Docker Desktop: the code from the stack folder stands in for the connection's proof.
+        if (!(await setupCodeNeeded()) || !setupCodeMatches(body.code)) return fail(res, 403, await firstPasswordRefusal());
+        usedCode = true;
     }
 
     // Throttled like sign-in: a session alone must not make this a fast password oracle.
@@ -4012,6 +4169,7 @@ route(
     if (password.length > 200) return fail(res, 400, 'That is longer than 200 characters.');
 
     updateEnvFile({ ADMIN_PASSWORD_HASH: hashPassword(password) });
+    if (usedCode) fs.rmSync(SETUP_CODE_FILE, { force: true });
 
     // Setting a password never changes who can reach the panel (KQS-005): opening
     // it to the network is only ever the "Reachable from other machines" switch.
@@ -4067,14 +4225,28 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
     }
 
     const job = startJob(`Install ${unit.label}`, async (onLine) => {
+        // What was switched on below, undone if the install fails or is cancelled: saved first,
+        // a failed install left the service marked on, and the node's args following it.
+        const undo = [];
+
         // Whatever the service needs written before it starts. Enabling it in
         // the apps config keeps the rest of the panel agreeing with reality.
         const appsCfg = apps.loadAppsConfig();
         if (appsCfg[match[1]]) {
+            const was = appsCfg[match[1]].enabled;
             appsCfg[match[1]].enabled = true;
             apps.saveAppsConfig(appsCfg);
             apps.writeAppsEnv(appsCfg);
             apps.renderAppsPortsOverride(appsCfg);
+            if (was !== true) undo.push(() => {
+                const back = apps.loadAppsConfig();
+                back[match[1]].enabled = was;
+                apps.saveAppsConfig(back);
+                apps.writeAppsEnv(back);
+                apps.renderAppsPortsOverride(back);
+                // The node's listeners follow the enabled apps (nodeSiblings).
+                writeArgsFile(loadNodeConfig(), nodeSiblings());
+            });
         }
 
         // Two services keep their own idea of being on, in their own files, and
@@ -4083,25 +4255,54 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
         // that every screen still describes as off.
         if (match[1] === 'proxy') {
             const mgr = loadManagerConfig();
+            const was = mgr.proxy.enabled;
             mgr.proxy.enabled = true;
             saveManagerConfig(mgr);
             nginx.writeAll(loadProxies(), loadNodeConfig(), renderOptions());
+            if (was !== true) undo.push(() => {
+                const back = loadManagerConfig();
+                back.proxy.enabled = was;
+                saveManagerConfig(back);
+            });
         }
         if (match[1] === 'mining') {
             const miningCfg = bridge.loadBridgeConfig();
+            const was = miningCfg.enabled;
             miningCfg.enabled = true;
             bridge.saveBridgeConfig(miningCfg);
             bridge.writeBridgeFiles(miningCfg, loadNodeConfig());
+            if (was !== true) undo.push(() => {
+                const back = bridge.loadBridgeConfig();
+                back.enabled = was;
+                bridge.saveBridgeConfig(back);
+                bridge.writeBridgeFiles(back, loadNodeConfig());
+                writeArgsFile(loadNodeConfig(), nodeSiblings());
+            });
         }
 
         // The testnet indexer is built from K-Digital-Freedom-Indexer at KACHAT_REF; record which
         // commit, so its Updates tab can say whether it is behind.
-        const upstream =
-            match[1] === 'kachat-testnet'
-                ? await selfservice.latestCommit({ repo: apps.APPS.kachat.repo, ref: readEnvFile().KACHAT_REF || 'main' }).catch(() => null)
-                : null;
-        await lifecycle.install(match[1], onLine);
-        if (upstream) apps.writeBuildRecord('kachat-testnet', { sha: upstream.sha, ref: readEnvFile().KACHAT_REF || 'main', builtAt: new Date().toISOString() });
+        try {
+            const upstream =
+                match[1] === 'kachat-testnet'
+                    ? await selfservice.latestCommit({ repo: apps.APPS.kachat.repo, ref: readEnvFile().KACHAT_REF || 'main' }).catch(() => null)
+                    : null;
+            await lifecycle.install(match[1], onLine);
+            dockerctl.throwIfCancelled();
+            if (upstream) apps.writeBuildRecord('kachat-testnet', { sha: upstream.sha, ref: readEnvFile().KACHAT_REF || 'main', builtAt: new Date().toISOString() });
+        } catch (err) {
+            if (undo.length) {
+                onLine(`${unit.label} is not installed, so it is switched off again.`);
+                for (const step of undo) {
+                    try {
+                        step();
+                    } catch (e) {
+                        onLine(`Could not switch it off again: ${e.message}`);
+                    }
+                }
+            }
+            throw err;
+        }
     });
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
@@ -4148,6 +4349,7 @@ route('POST', /^\/api\/kachat-testnet\/update$/, async (req, res) => {
         } else {
             onLine('The testnet indexer is stopped; it runs the new build when you start it.');
         }
+        dockerctl.throwIfCancelled();
         if (upstream) apps.writeBuildRecord('kachat-testnet', { sha: upstream.sha, ref, builtAt: new Date().toISOString() });
         onLine('Done. The mainnet indexer was not touched.');
     });
@@ -4282,7 +4484,11 @@ route('GET', /^\/api\/kachat\/deleted-channels$/, async (req, res, match, url) =
 route('POST', /^\/api\/kachat\/deleted-channels$/, async (req, res, match, url) => {
     const body = await readBody(req);
     if (!Array.isArray(body.channels)) return sendJson(res, 400, { error: 'channels must be a list.' });
-    const channels = [...new Set(body.channels.map(String).filter((c) => /^[a-z0-9][a-z0-9._-]{0,35}$/.test(c)))].slice(0, 500);
+    // Refused, not dropped: a name left out quietly came back after a reload.
+    const asked = body.channels.map((c) => String(c).trim().toLowerCase());
+    const bad = asked.filter((c) => !/^[a-z0-9][a-z0-9._-]{0,35}$/.test(c));
+    if (bad.length) return fail(res, 400, 'Some channel names are not valid.', { details: [...new Set(bad)].slice(0, 20) });
+    const channels = [...new Set(asked)].slice(0, 500);
     const cfg = loadManagerConfig();
     cfg.deletedChannels[namesNet(url)] = channels;
     saveManagerConfig(cfg);
@@ -5308,6 +5514,9 @@ route('POST', /^\/api\/system\/teardown$/, async (req, res) => {
                 details: wallets.map((w) => `${w.name}: ${w.address}`),
             });
         }
+        // Asked again: a job can have started while the balances were read. Nothing awaits
+        // between here and replacePanel marking the panel, so none can slip in after.
+        if (refuseWhileQueueBusy(res, 'Removing everything')) return;
     }
     try {
         const started = await replacePanel('Remove everything', () => selfservice.teardown());
@@ -5329,23 +5538,37 @@ route('POST', /^\/api\/system\/teardown$/, async (req, res) => {
                 await new Promise((r) => setTimeout(r, 500));
             }
 
-            await new Promise((resolve) => {
-                // From its first line: it starts before this attaches, and with tail 0 the
-                // opening lines (the containers removed) were never shown.
-                const stop = dockerctl.streamLogs(started.container, onLine, { tail: 'all' });
+            const ended = await new Promise((resolve) => {
                 // Nothing here resolves in the ordinary case: this container is
                 // removed part-way through and the process ends with it. The
-                // timeout is only so a teardown that somehow fails to reach us
-                // does not leave a job running for the rest of the day.
-                setTimeout(() => {
+                // log ending first means the removal stopped (or never started)
+                // with this panel still here, and the timeout is only so one that
+                // somehow fails to reach us does not leave a job running for the
+                // rest of the day. Either way the queue is free again.
+                const timer = setTimeout(() => {
                     try {
                         stop();
                     } catch {
                         /* already gone */
                     }
-                    resolve();
-                }, 30 * 60_000).unref?.();
+                    resolve('timeout');
+                }, 30 * 60_000);
+                timer.unref?.();
+                // From its first line: it starts before this attaches, and with tail 0 the
+                // opening lines (the containers removed) were never shown.
+                const stop = dockerctl.streamLogs(started.container, onLine, {
+                    tail: 'all',
+                    onClose: () => {
+                        clearTimeout(timer);
+                        resolve('closed');
+                    },
+                });
             });
+            throw new Error(
+                ended === 'closed'
+                    ? 'The removal stopped before it reached this panel. Its log above says how far it got.'
+                    : 'The removal has not reached this panel after 30 minutes. Its log above says how far it got.',
+            );
         });
 
         sendJson(res, 202, { ...started, jobId: job.id });
@@ -5452,12 +5675,59 @@ const server = http.createServer(async (req, res) => {
 // Last line of defence: log, never exit.
 process.on('unhandledRejection', (err) => log('unhandled rejection', err));
 
+/** The host's name as Docker reports it; set at boot. */
+let machineName = '';
+
+// Names no public DNS answers for, so no web page can point one at this machine.
+// A Tailscale name (.ts.net) resolves only inside its own tailnet, so it counts the same.
+const LOCAL_NAME = /(^|\.)(local|lan|home|internal|home\.arpa|localhost|ts\.net)$/;
+
+/** Names the owner added in .env (PANEL_HOSTS, comma or space separated): a DDNS name, say. */
+const extraHosts = () =>
+    String(readEnvFile().PANEL_HOSTS || '')
+        .toLowerCase()
+        .split(/[\s,]+/)
+        .filter(Boolean);
+
+/**
+ * Whether the Host a request was sent to is one this panel answers to (audit N7). A web page
+ * that points its own name at 127.0.0.1 (DNS rebinding) reaches the panel as same-origin, with
+ * its name in Host, and could then guess passwords on the owner's own throttle. So only:
+ *   - an address, which no DNS change can make: localhost, this machine's IPs, the LAN by IP;
+ *   - a name that public DNS never serves: one with no dot, or .local, .lan and the like;
+ *   - this host's own name, and the names published through the tunnel, which nginx passes on;
+ *   - any the owner lists in PANEL_HOSTS in .env, read live so no restart is needed.
+ */
+function hostAllowed(raw) {
+    // Browsers always send one; a request without it is no web page.
+    if (!raw) return true;
+    const name = String(raw)
+        .trim()
+        .toLowerCase()
+        .replace(/:\d+$/, '')
+        .replace(/^\[|\]$/g, '')
+        .replace(/\.$/, '');
+    if (net.isIP(name) || !name.includes('.') || LOCAL_NAME.test(name)) return true;
+    if (machineName && name === machineName) return true;
+    return domainNames().includes(name) || loadProxies().some((p) => p.domain === name) || extraHosts().includes(name);
+}
+
 async function handleRequest(req, res) {
     let url;
     try {
         url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     } catch {
         return fail(res, 400, 'Bad request');
+    }
+
+    if (url.pathname !== '/healthz' && !hostAllowed(req.headers.host)) {
+        const port = Number(readEnvFile().GUI_PORT) || 8080;
+        return fail(
+            res,
+            421,
+            `This panel does not answer to that name. Open it at http://localhost:${port} on this machine, or by this machine's address. ` +
+                'To use this name too, add it to PANEL_HOSTS in the .env file in the install folder.',
+        );
     }
 
     // Same-origin guard for state changes, ahead of everything (the KaChat mounts included,
@@ -5652,6 +5922,13 @@ function enforceOwnNames() {
     const shared = proxies.filter((p) => p.target?.kind === 'manager' && proxies.some((o) => o !== p && o.domain === p.domain));
     for (const p of shared) log(`publishing: this panel is taken off ${p.domain}, which also serves something else and so could act as the panel. Give the panel a name of its own.`);
     if (shared.length || changed) saveProxies(proxies.filter((p) => !shared.includes(p)));
+    // Said on the page too (GET /api/publish, panel.movedOff): someone who opened the panel
+    // by that name only finds it stopped answering. Kept until the panel has a name again.
+    if (shared.length) {
+        const mgr = loadManagerConfig();
+        mgr.panelMovedOff = { domains: [...new Set(shared.map((p) => p.domain))], at: new Date().toISOString() };
+        saveManagerConfig(mgr);
+    }
 }
 
 /**
@@ -5669,7 +5946,7 @@ async function closeOldPorts() {
         log('publishing: the stack\'s docker-compose.yml still publishes 80 and 443; the proxy keeps them until it is updated');
         return;
     }
-    jobs.start('Close ports 80 and 443 (the tunnel replaces them)', async (onLine) => {
+    startJob('Close ports 80 and 443 (the tunnel replaces them)', async (onLine) => {
         onLine('This version publishes only through the Cloudflare Tunnel, so the reverse proxy no longer needs ports 80 and 443.');
         await dockerctl.compose(['up', '-d', '--no-deps', '--force-recreate', ...lifecycle.UNITS.proxy.services], {
             onLine,
@@ -5740,6 +6017,13 @@ async function bootstrap() {
             : 'auth           : no password yet; the panel serves only its set-password screen',
     );
 
+    // Booted by a panel update or restart whose sidecar is still finishing (an update waits for
+    // this panel to answer, and rolls back to the old one if it never does): until it is done,
+    // this panel can still be replaced, so it holds off as the one that started it did. Asked
+    // before any job below starts: one started first would be cut off half way.
+    const sidecar = await selfservice.runningSidecar().catch(() => null);
+    if (sidecar) markReplacing(selfservice.SIDECARS[sidecar], sidecar);
+
     // Self-heal the first-boot race. kaspad and this container start together,
     // and kaspad reads its arguments file the instant it boots -- so on a fresh
     // install it can start before the file exists and come up on kaspad's own
@@ -5749,12 +6033,14 @@ async function bootstrap() {
     // The check is against a hash recorded when the container was last created,
     // not the file's timestamp: bootstrap rewrites that file on every start, so
     // a timestamp comparison would recreate the node every time the manager
-    // restarted.
+    // restarted. Not while a sidecar is finishing: the next start checks again.
     try {
         const state = await dockerctl.containerState(dockerctl.KASPAD_CONTAINER);
-        if (state.running && argsDrifted()) {
+        if (state.running && argsDrifted() && replacing) {
+            log('kaspad is running with different arguments than configured - left for the next start, a panel update is finishing');
+        } else if (state.running && argsDrifted()) {
             log('kaspad is running with different arguments than configured - recreating it');
-            jobs.start('Apply kaspad arguments', (onLine) => applyNodeConfig(cfg, onLine));
+            startJob('Apply kaspad arguments', (onLine) => applyNodeConfig(cfg, onLine));
         }
     } catch (err) {
         log(`could not compare kaspad against its arguments: ${err.message}`);
@@ -5775,14 +6061,6 @@ async function bootstrap() {
     // A tunnel gRPC change that failed last time (or was saved with the proxy off) is retried
     // at every start (audit #12). In the background: it may call Cloudflare and restart the connector.
     if (mgr.proxy.enabled) cloudflare.syncGrpc(log).catch((e) => log(`The tunnel route for gRPC was not updated: ${e.message}`));
-    // Booted by a panel update or restart whose sidecar is still finishing (an update waits for
-    // this panel to answer, and rolls back to the old one if it never does): until it is done,
-    // this panel can still be replaced, so it holds off as the one that started it did.
-    selfservice
-        .runningSidecar()
-        .then((name) => name && markReplacing(selfservice.SIDECARS[name], name))
-        .catch(() => {});
-
     syncProgress.start(log);
     testnetSync.start(log);
     scheduleExternalIpWatch(log);

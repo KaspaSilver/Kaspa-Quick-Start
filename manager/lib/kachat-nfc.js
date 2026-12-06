@@ -16,9 +16,9 @@ import { github } from './github.js';
  *     page calls it at http://127.0.0.1:18421 itself. Nothing passes through this server, which
  *     matters because a secure call returns the card's new admin key.
  *   - On this server, when it is a Linux host with Docker's own engine: the helper runs in a
- *     container here, on the stack's private network with no published port, and the panel
- *     proxies the three calls the page needs. Docker Desktop (macOS, Windows) has no USB access,
- *     so this path is never offered there.
+ *     container here, on a network of its own that only the panel shares, with no published
+ *     port, and the panel proxies the three calls the page needs. Docker Desktop (macOS, Windows)
+ *     has no USB access, so this path is never offered there.
  *
  * Rules this file keeps (from the KaChat-NFC hand-off): the panel never stores or logs an admin
  * key, never starts a load or secure by itself and never retries one, and never supplies card
@@ -31,7 +31,14 @@ export const REPO = 'KaspaSilver/KaChat-NFC';
 // here. Each release gets its own image, tagged with the release.
 const IMAGE_NAME = 'kaspa-quick-start/kachat-nfc';
 export const CONTAINER = 'kaspa-node-kachat-nfc';
-const NETWORK = 'kaspa-node-net';
+// The helper takes no token, so whoever can reach it can secure a card on the reader and read
+// the new admin key. On the stack network that was every container (an app, the bot, an indexer),
+// so it gets a network of its own instead, joined only by the panel. Not --internal: what the
+// helper fetches is KaChat-NFC's business, and isolation from the other containers is the point.
+// Made here rather than in docker-compose.yml, because compose
+// refuses a network of that name it did not make itself, and the panel can join it while running.
+const NETWORK = 'kaspa-node-nfc';
+const PANEL_CONTAINER = 'kaspa-node-manager';
 const HELPER_PORT = 18421;
 // Where the server helper answers; the override is for testing the panel against a stand-in.
 const [HELPER_HOST, HELPER_HOST_PORT] = (process.env.KACHAT_NFC_HELPER || `${CONTAINER}:${HELPER_PORT}`).split(':');
@@ -112,6 +119,19 @@ export async function removeOldImages() {
     return latest ? removeImages(latest) : [];
 }
 
+/** Makes the helper's network, if it isn't there, and puts the panel on it. */
+async function ensureNetwork() {
+    const exists = (err) => /already exists/i.test(`${err.stderr || ''} ${err.message || ''}`);
+    await docker(['network', 'create', NETWORK], { timeoutMs: 30_000 }).catch((err) => {
+        if (!exists(err)) throw err;
+    });
+    // Again on every start: recreating the panel (an update) takes it off a network compose
+    // does not know about.
+    await docker(['network', 'connect', NETWORK, PANEL_CONTAINER], { timeoutMs: 30_000 }).catch((err) => {
+        if (!exists(err)) throw new Error(`Could not connect the panel to the NFC helper's network: ${err.message}`);
+    });
+}
+
 /** Builds the helper image for a release, once. */
 async function ensureImage(tag, onLine) {
     if ((await builtTags()).includes(tag)) return;
@@ -139,6 +159,7 @@ export async function startServerHelper(onLine = () => {}) {
     await docker(['rm', '-f', CONTAINER], { timeoutMs: 30_000 }).catch(() => {});
     const old = latest ? await removeImages(tag) : [];
     if (old.length) onLine(`Removed the older NFC helper image${old.length > 1 ? 's' : ''} (${old.join(', ')}).`);
+    await ensureNetwork();
     onLine(`Starting the NFC helper ${tag} with access to USB...`);
     await docker(
         [
@@ -152,7 +173,7 @@ export async function startServerHelper(onLine = () => {}) {
     );
     lastUsed = Date.now();
     scheduleIdleStop();
-    onLine('The NFC helper is running. Nothing is published outside this server.');
+    onLine('The NFC helper is running. Only the panel can reach it, and nothing is published outside this server.');
 }
 
 export async function stopServerHelper() {
@@ -166,6 +187,8 @@ export async function removeServerHelper(onLine = () => {}) {
     await stopServerHelper();
     onLine('Removing the NFC helper image...');
     await removeImages();
+    await docker(['network', 'disconnect', NETWORK, PANEL_CONTAINER], { timeoutMs: 30_000 }).catch(() => {});
+    await docker(['network', 'rm', NETWORK], { timeoutMs: 30_000 }).catch(() => {});
     onLine('Removed. Cards you loaded are not affected.');
 }
 
@@ -209,6 +232,17 @@ export function proxy(method, path, body) {
     }
     if (write) busy = true;
     return new Promise((resolve) => {
+        // Settles once, whichever way the call ends, and always frees the card lock: a helper
+        // that died after sending its headers used to leave the card "busy" until a panel restart.
+        let settled = false;
+        const settle = (answer) => {
+            if (settled) return;
+            settled = true;
+            if (write) busy = false;
+            lastUsed = Date.now();
+            resolve(answer);
+        };
+        const down = (message) => settle({ status: 502, body: JSON.stringify({ error: { code: 'helper_down', message } }), down: true });
         const req = http.request(
             {
                 host: HELPER_HOST,
@@ -221,17 +255,22 @@ export function proxy(method, path, body) {
             (res) => {
                 const chunks = [];
                 res.on('data', (c) => chunks.push(c));
-                res.on('end', () => {
-                    if (write) busy = false;
-                    lastUsed = Date.now();
-                    resolve({ status: res.statusCode || 502, body: Buffer.concat(chunks).toString('utf8') });
+                res.on('end', () => settle({ status: res.statusCode || 502, body: Buffer.concat(chunks).toString('utf8') }));
+                // Cut off partway through its answer. For a write the card may or may not have
+                // been changed, so the page is told the result is unknown rather than that it failed.
+                const cut = () =>
+                    down(
+                        write
+                            ? 'The NFC helper stopped partway through its answer, so it is not known whether the card was changed. Check the card before trying again.'
+                            : 'The NFC helper stopped partway through its answer.',
+                    );
+                res.on('aborted', cut);
+                res.on('error', cut);
+                res.on('close', () => {
+                    if (!res.complete) cut();
                 });
             },
         );
-        const down = (message) => {
-            if (write) busy = false;
-            resolve({ status: 502, body: JSON.stringify({ error: { code: 'helper_down', message } }), down: true });
-        };
         req.on('timeout', () => req.destroy(new Error('timeout')));
         req.on('error', (err) =>
             down(err.message === 'timeout' ? 'The NFC helper took too long to answer.' : 'The NFC helper on this server is not running.'),

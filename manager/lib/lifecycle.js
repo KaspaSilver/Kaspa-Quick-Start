@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { compose, docker, containerState } from './dockerctl.js';
 import { FIRMWARE_DIR, uninstall as uninstallKassigner } from './kassigner.js';
 import { renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
-import { loadTestnetNodeConfig } from './store.js';
+import { loadTestnetNodeConfig, updateEnvFile } from './store.js';
 import { loadBridgeConfig, writeTestnetBridgeFiles } from './bridge.js';
 import * as cpuminer from './cpuminer.js';
 import * as cloudflare from './cloudflare.js';
@@ -107,8 +107,12 @@ export const UNITS = {
         containers: ['kaspa-node-nextcloud', 'kaspa-node-nextcloud-db', 'kaspa-node-nextcloud-redis', 'kaspa-node-nextcloud-imaginary'],
         primary: 'kaspa-node-nextcloud',
         volumes: ['kaspa-node-nextcloud-data', 'kaspa-node-nextcloud-db-data'],
-        images: ['kaspa-one-click/nextcloud'],
+        // With the images it was built on: nextcloud:stable and each nextcloud:<major> an
+        // update stepped through (apps.nextcloudBuildTag), about 1 GB each.
+        images: ['kaspa-one-click/nextcloud', 'nextcloud'],
         buildable: ['nextcloud'],
+        // Which major the data was stepped to. With the data gone, a new install starts on stable.
+        dataEnv: { NEXTCLOUD_TAG: '' },
         data: 'every photo, video and voice message sent from it, and the contacts backups in it',
     },
     bot: {
@@ -477,11 +481,14 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
 
     for (const image of unit.images) {
         // Tagged by ref or version, so every tag of ours goes, and nothing that
-        // is not ours is touched.
+        // is not ours is touched. A base image (nextcloud) may be shared with
+        // something else on the machine: the check below and Docker's own
+        // refusal keep it then.
         const { stdout } = await docker(['images', '--format', '{{.Repository}}:{{.Tag}}', image], {
             timeoutMs: 30_000,
         }).catch(() => ({ stdout: '' }));
-        for (const tag of stdout.split('\n').map((t) => t.trim()).filter(Boolean)) {
+        // `<none>`: an old pull the tag has moved off, which has no name to remove it by.
+        for (const tag of stdout.split('\n').map((t) => t.trim()).filter((t) => t && !t.endsWith(':<none>'))) {
             // Mainnet and testnet build the same images (kaspad, kachat, bridge),
             // so a tag may still be what the other network's container runs.
             // Keep it then: removing it would leave that container unable to be
@@ -498,6 +505,8 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
                 .catch((err) => onLine(`  ${tag} was not removed: ${err.message}`));
         }
     }
+
+    if (!keepData && unit.dataEnv) updateEnvFile(unit.dataEnv);
 
     onLine(
         `${unit.label} removed: ${removed.containers.length} container(s), ${removed.volumes.length} volume(s), ` +

@@ -97,24 +97,44 @@ export function verifyPassword(password) {
     return crypto.timingSafeEqual(expected, derived);
 }
 
-// Stateless sessions: "<expiry>.<random>.<hmac>". The HMAC also covers the session epoch:
-// the stored password hash plus SESSION_EPOCH from .env. Changing the password (here or with
-// the installer) or "Sign out everywhere" changes it, and every session issued before is
+// Stateless sessions: "<issued>.<random>.<family>.<hmac>". The HMAC also covers the session
+// epoch: the stored password hash plus SESSION_EPOCH from .env. Changing the password (here or
+// with the installer) or "Sign out everywhere" changes it, and every session issued before is
 // refused at once (KQS-018). Both are read live, like the hash itself.
+//
+// The family is the sign-in a token descends from. A renewed token keeps it, so Sign out can
+// end the whole chain: before, it ended only the cookie in hand, and every token the daily
+// renewal had replaced stayed good for 30 days. Tokens from before the family have three
+// parts; their nonce is their family.
 const sessionEpoch = () => `${String(readEnvFile().SESSION_EPOCH ?? '').trim()}:${currentHash().slice(0, 40)}`;
 const sign = (payload) =>
     crypto.createHmac('sha256', SESSION_SECRET).update(`${payload}.${sessionEpoch()}`).digest('hex');
 
-export function issueSession() {
+/** A new session; `family` carries an existing sign-in over to a renewed token. */
+export function issueSession({ family } = {}) {
     const issued = Date.now();
     const nonce = crypto.randomBytes(16).toString('hex');
-    const payload = `${issued}.${nonce}`;
+    const payload = `${issued}.${nonce}.${family ?? nonce}`;
     return { token: `${payload}.${sign(payload)}` };
 }
 
-// Sign out ends that one session for good, not just this browser's copy of the cookie: its
-// nonce goes on this list, which a session is checked against. A copied cookie would
-// otherwise live on until it expires (SESSION_MAX_AGE_MS).
+/** A token's parts, legacy three-part tokens included, or null when it has neither shape. */
+function tokenParts(token) {
+    const parts = String(token ?? '').split('.');
+    if (parts.length === 3) {
+        const [issued, nonce, sig] = parts;
+        return { issued, nonce, family: nonce, sig, payload: `${issued}.${nonce}` };
+    }
+    if (parts.length === 4) {
+        const [issued, nonce, family, sig] = parts;
+        return { issued, nonce, family, sig, payload: `${issued}.${nonce}.${family}` };
+    }
+    return null;
+}
+
+// Sign out ends that sign-in for good, not just this browser's copy of the cookie: its family
+// goes on this list, which a session is checked against. A copied cookie, or an older token
+// of the same sign-in, would otherwise live on until it expires (SESSION_MAX_AGE_MS).
 const REVOKED_FILE = path.join(CONF_DIR, 'revoked-sessions.json');
 const REVOKED_MAX = 2000;
 let revoked = new Set();
@@ -131,10 +151,10 @@ function saveRevoked() {
     }
 }
 
-/** End one session (Sign out). */
+/** End one sign-in, every token renewed from it included (Sign out). */
 export function revokeSession(token) {
     if (!validateSession(token)) return;
-    revoked.add(token.split('.')[1]);
+    revoked.add(tokenParts(token).family);
     if (revoked.size > REVOKED_MAX) revoked = new Set([...revoked].slice(-REVOKED_MAX));
     saveRevoked();
 }
@@ -152,15 +172,16 @@ const issuedAt = (issued) => Math.max(Number(issued), SESSION_LEGACY_FLOOR);
 
 export function validateSession(token, now = Date.now()) {
     if (!token) return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const [issued, nonce, sig] = parts;
-    if (!/^[0-9a-f]+$/.test(sig) || revoked.has(nonce)) return false;
+    const t = tokenParts(token);
+    if (!t) return false;
+    const { issued, nonce, family, sig } = t;
+    // The nonce is checked too: lists saved before the family held nonces.
+    if (!/^[0-9a-f]+$/.test(sig) || revoked.has(family) || revoked.has(nonce)) return false;
     // The time check before the signature only saves the HMAC: `issued` is signed, so an
     // altered one fails below anyway. Sign out everywhere and a new password change the epoch
     // the signature is bound to, which ends a session before its time.
     if (!/^\d{1,15}$/.test(issued) || now - issuedAt(issued) > SESSION_MAX_AGE_MS) return false;
-    const expected = sign(`${issued}.${nonce}`);
+    const expected = sign(t.payload);
     const a = Buffer.from(sig, 'hex');
     const b = Buffer.from(expected, 'hex');
     return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -204,13 +225,15 @@ export const isAuthenticated = (req) => validateSession(requestToken(req));
 
 /**
  * The caller's session cookie sent again, or null when it has none that is valid. A token
- * past SESSION_RENEW_AFTER_MS is swapped for a new one, which is what makes the lifetime
- * slide while the panel is in use. The old token is not revoked: it simply runs out.
+ * past SESSION_RENEW_AFTER_MS is swapped for a new one of the same family, which is what makes
+ * the lifetime slide while the panel is in use. The old token is not revoked: other tabs may
+ * still send it. It runs out by itself, and Sign out ends it with the rest of its family.
  */
 export function refreshedCookie(req, { secure }, now = Date.now()) {
     const token = requestToken(req);
     if (!validateSession(token, now)) return null;
-    const fresh = now - issuedAt(token.split('.')[0]) > SESSION_RENEW_AFTER_MS ? issueSession().token : token;
+    const t = tokenParts(token);
+    const fresh = now - issuedAt(t.issued) > SESSION_RENEW_AFTER_MS ? issueSession({ family: t.family }).token : token;
     return sessionCookie(fresh, { secure });
 }
 
@@ -272,6 +295,7 @@ const THROTTLE_FILE = path.join(CONF_DIR, 'login-throttle.json');
 const failures = new Map(); // client -> { count, first, lockedUntil }
 let globalFails = { count: 0, first: 0 };
 let inFlight = 0;
+const checking = new Set(); // clients with a password check running right now
 const nextStart = new Map(); // client -> during a burst, when its next password check may begin
 const MAX_WAIT_MS = 15_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -396,15 +420,42 @@ export async function withLoginSlot(fn, key = '*') {
         if (nextStart.size > 10_000) for (const [k, t] of nextStart) if (t <= now) nextStart.delete(k);
         if (at > now) await sleep(at - now);
     }
+    // One check at a time per client as well, so what one check finds (a wrong answer, a lock)
+    // is recorded before that client's next one starts.
+    const mine = key !== '*';
     const deadline = Date.now() + 5000;
-    while (inFlight >= MAX_CONCURRENT) {
+    while (inFlight >= MAX_CONCURRENT || (mine && checking.has(key))) {
         if (Date.now() > deadline) return null;
         await sleep(50);
     }
     inFlight += 1;
+    if (mine) checking.add(key);
     try {
         return await fn();
     } finally {
         inFlight -= 1;
+        if (mine) checking.delete(key);
     }
+}
+
+/**
+ * One sign-in attempt from start to end: the lock-out, the password check and the count, in a
+ * single slot (withLoginSlot). Requests sent in parallel all passed the lock-out at the door
+ * before any of them had failed, so each one's check went ahead; checked again here, inside
+ * the slot, the sixth parallel guess is refused like the sixth in a row.
+ *
+ * Answers { ok: true }, { ok: false, hold } (ms to hold the wrong answer back), { wait } (s
+ * the client is locked out for) or { busy: true } when no slot came free in time.
+ */
+export async function attemptPassword(key, password) {
+    const out = await withLoginSlot(async () => {
+        const wait = loginBlockedFor(key);
+        if (wait) return { wait };
+        if (await verifyPasswordAsync(password)) {
+            recordLoginSuccess(key);
+            return { ok: true };
+        }
+        return { ok: false, hold: recordLoginFailure(key) };
+    }, key);
+    return out ?? { busy: true };
 }

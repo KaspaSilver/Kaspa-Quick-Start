@@ -59,6 +59,11 @@
       Repeat it
       <span class="pw-field"><input type="password" id="firstrun-repeat" autocomplete="new-password" minlength="8" required><button type="button" class="pw-eye" data-pw-toggle="firstrun-repeat" aria-label="Show password" aria-pressed="false" title="Show password"></button></span>
     </label>
+    <label id="firstrun-code-row" hidden>
+      Setup code
+      <input type="text" id="firstrun-code" autocomplete="one-time-code" spellcheck="false" maxlength="20">
+      <span class="hint">On Docker Desktop, any program in a container could reach this page the way your browser does, so the first password also needs this code. It is in <code id="firstrun-code-file"></code> on this computer.</span>
+    </label>
     <button type="submit" class="primary">Set password &amp; continue</button>
     <p class="error" id="firstrun-error" hidden></p>
     <p class="hint" id="firstrun-status" hidden></p>
@@ -1210,7 +1215,7 @@
               <strong>Index Posts</strong>
               <span class="muted">Posts, replies, quotes, reposts, votes, follows and tips. Off stops new ones being stored; what is here stays until you delete it.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-kaposts" data-feature="feature_kaposts" data-label="Posts"><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-kaposts" aria-label="Index posts" data-feature="feature_kaposts" data-label="Posts"><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -1264,7 +1269,7 @@
               <strong>Index public chats</strong>
               <span class="muted">The public rooms switched on under Channels below. Off stops new messages being stored right away; what is here stays until you delete it.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-broadcasts" data-feature="feature_broadcasts" data-label="Public chats"><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-broadcasts" aria-label="Index public chats" data-feature="feature_broadcasts" data-label="Public chats"><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -1334,7 +1339,7 @@
               <strong>Index chats</strong>
               <span class="muted">Direct and group chats, with their handshakes and payments: one switch for both. Off stops the chat indexer; what is stored stays until you delete it.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-chat" data-feature="chat_indexer" data-label="Chats"><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-chat" aria-label="Index chats" data-feature="chat_indexer" data-label="Chats"><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -1419,7 +1424,7 @@
               <strong>Index Arcade</strong>
               <span class="muted">Chess 1v1 and tournaments, games against the bots, and the Snake and 2048 scores. Off stops new games being stored; the boards keep what they have.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-kaplay" data-feature="feature_kaplay" data-label="Arcade"><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-kaplay" aria-label="Index Arcade" data-feature="feature_kaplay" data-label="Arcade"><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -1479,7 +1484,7 @@
               <strong>Index profiles</strong>
               <span class="muted">The avatar, banner, bio and links people stamp to their own address. Off stops new profile saves being stored; what is here stays.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-profiles" data-feature="feature_profiles" data-label="Profiles"><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-profiles" aria-label="Index profiles" data-feature="feature_profiles" data-label="Profiles"><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -1845,7 +1850,7 @@
               <strong>Filter words</strong>
               <span class="muted">Public chats and posts that contain a word on the list are not stored, so no app reading this indexer shows them. Off stops checking new messages; the list is kept.</span>
             </div>
-            <label class="switch"><input type="checkbox" id="kachat-tg-wordfilter" data-feature="feature_word_filter" data-label="Word filter" data-on-text="Word filter on." data-off-text="Word filter off: new messages are not checked."><span class="track"></span></label>
+            <label class="switch"><input type="checkbox" id="kachat-tg-wordfilter" aria-label="Filter words" data-feature="feature_word_filter" data-label="Word filter" data-on-text="Word filter on." data-off-text="Word filter off: new messages are not checked."><span class="track"></span></label>
           </div>
           <p class="hint feature-note" hidden></p>
         </article>
@@ -2826,6 +2831,7 @@
             whatever the service needs switched on, and the proxy configuration. Several
             services can share one name, each on its own path.
           </p>
+          <p class="notice" id="panel-moved-off" hidden></p>
           <table class="proxies publish-table">
             <thead>
               <tr><th>Service</th><th>Status</th><th>Public address</th><th></th></tr>

@@ -549,7 +549,8 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
   | while read -r i; do docker rmi -f "$i" >/dev/null 2>&1 && echo "  removed $i" || true; done
 
 echo "Removing base images (skipped where something else still uses them)"
-for i in ${BASE_IMAGES.join(' ')}; do
+# Every nextcloud:<major> a Nextcloud update stepped through too, about 1 GB each.
+for i in ${BASE_IMAGES.join(' ')} $(docker image ls --filter reference=nextcloud --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v -e ':stable$' -e ':<none>$'); do
   docker rmi "$i" >/dev/null 2>&1 && echo "  removed $i" || echo "  kept $i, something else uses it"
 done
 
@@ -566,6 +567,8 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
 
 # Only once every container is off it.
 docker network rm kaspa-node-net >/dev/null 2>&1 || true
+# The NFC helper's own network (kachat-nfc.js), when it was ever started.
+docker network rm kaspa-node-nfc >/dev/null 2>&1 || true
 # Our images are gone by now, so their build cache is dangling and this reclaims
 # it. Without -a, cache that other projects still reference is left alone.
 docker builder prune -f >/dev/null 2>&1 || true

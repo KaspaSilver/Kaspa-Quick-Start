@@ -20,7 +20,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Dir = $(if ($env:KASPA_STACK_DIR) { $env:KASPA_STACK_DIR } else { Join-Path $env:USERPROFILE '.kaspa-node' }),
+    # The install this script sits in, when it is one: the copy install.ps1 leaves in a
+    # folder chosen with -Dir then removes that folder, not the default one. Run through
+    # irm | iex there is no such folder, and the default is the usual one.
+    [string] $Dir = $(if ($env:KASPA_STACK_DIR) { $env:KASPA_STACK_DIR }
+                      elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.kqs-install'))) { $PSScriptRoot }
+                      else { Join-Path $env:USERPROFILE '.kaspa-node' }),
     [switch] $KeepData,
     [switch] $DeleteData,
     [switch] $KeepBaseImages,
@@ -45,7 +50,10 @@ function Confirm-Step {
     return ($reply -match '^(y|yes)$')
 }
 
-$StackDir = $Dir.TrimEnd('\', '/')
+# Absolute, as install.ps1 wrote it, so the folder named in the messages is the same
+# one wherever this runs from. Resolved against PowerShell's own location, which
+# .NET's current directory does not follow.
+$StackDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir).TrimEnd('\', '/')
 
 # The named volumes in docker-compose.yml's volumes: block, exactly. Keep in step.
 $StackVolumes = @('kaspa-node-data', 'kaspa-node-bridge-data', 'kaspa-node-kachat-db-data', 'kaspa-node-kachat-app-data',
@@ -129,17 +137,32 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     }
 
     Say 'Removing images'
-    $built = & docker images --format '{{.Repository}}:{{.Tag}}' 2>$null | Where-Object { $_ -like 'kaspa-one-click/*' }
+    # Images this stack built (the NFC card helper's are kaspa-quick-start/).
+    $all = @(& docker images --format '{{.Repository}}:{{.Tag}}' 2>$null | Where-Object { $_ })
+    $built = $all | Where-Object { $_ -match '^kaspa-(one-click|quick-start)/' }
     foreach ($image in $built) {
         & docker rmi -f $image 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { Ok "removed image $image" }
     }
 
     if (-not $KeepBaseImages) {
-        # These may be shared with other projects, so a refusal is expected.
-        foreach ($image in @('nginx:1.27-alpine', 'cloudflare/cloudflared:2026.10.2', 'certbot/certbot:latest', 'node:22-alpine', 'alpine:3.21',
-                             'postgres:17-alpine', 'mariadb:10.11', 'redis:7-alpine',
-                             'nextcloud/aio-imaginary:latest', 'nextcloud:stable')) {
+        # Images the stack pulled: the ones it runs as they are, and the bases its own
+        # images are built on (Nextcloud's by major version, one per update step). All
+        # of this stack's containers are gone by now, so a container still on one of
+        # these (or on an image built from it, which --filter ancestor also matches)
+        # belongs to another project, and the image stays. One that only another
+        # project's Dockerfile starts from, with none of its containers on it, goes
+        # too; that project pulls it again on its next build.
+        $pulled = @('libretranslate/libretranslate:latest', 'nextcloud:stable')
+        $pulled += @($all | Where-Object { $_ -match '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' })
+        $pulled += @('nginx:1.27-alpine', 'cloudflare/cloudflared:2026.10.2',
+                     'postgres:17-alpine', 'mariadb:10.11', 'redis:7-alpine',
+                     'node:22-alpine', 'alpine:3.21', 'rust:1.91-alpine3.23', 'python:3.12-alpine')
+        foreach ($image in $pulled) {
+            & docker image inspect $image 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { continue }
+            $users = @(& docker ps -aq --filter "ancestor=$image" 2>$null | Where-Object { $_ })
+            if ($users.Count -gt 0) { Ok "kept image $image (another project's containers use it)"; continue }
             & docker rmi $image 2>&1 | Out-Null
             if ($LASTEXITCODE -eq 0) { Ok "removed image $image" }
         }
@@ -167,8 +190,15 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Say 'Removing the network'
     & docker network rm kaspa-node-net 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-net' }
+    # The NFC helper's own network, made by the panel rather than compose.
+    & docker network rm kaspa-node-nfc 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-nfc' }
 
-    & docker builder prune -f 2>&1 | Out-Null
+    # The build cache is left alone. Docker cannot tell which of it this stack made:
+    # it carries no project label, and `docker builder prune` takes every other
+    # project's unused cache with ours. So say how to reclaim it instead.
+    Ok "kept the build cache, which Docker cannot tell apart from other projects'"
+    Write-Host '     to reclaim it for every project on this machine: docker builder prune' -ForegroundColor DarkGray
 
     # Verify: never claim success while a container is still up. This is the check
     # that would have caught "panel still running" instead of printing Done.

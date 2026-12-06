@@ -5,10 +5,10 @@
 .DESCRIPTION
     irm https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install.ps1 | iex
 
-    Installs Docker Desktop if it is missing, fetches the stack, builds a kaspad
-    image from the official rusty-kaspa release and starts the node (always with
-    --utxoindex) and the web control panel. Web addresses on a domain you own go
-    through a Cloudflare Tunnel, switched on from the panel.
+    Installs Docker Desktop if it is missing, fetches the stack, and builds and
+    starts one thing: the web control panel. The node and every other service
+    (the stratum bridge, the Cloudflare Tunnel for web addresses on a domain you
+    own, the apps) are installed from the panel, when you ask for them there.
 #>
 [CmdletBinding()]
 param(
@@ -316,7 +316,12 @@ function Initialize-Docker {
 
 # Compose and the Docker daemon both accept forward slashes on Windows, and
 # forward slashes avoid backslash escaping inside the .env file.
-$StackDir     = $Dir.TrimEnd('\', '/')
+#
+# Absolute, because it is written to .env as STACK_DIR, and compose reads a bare name
+# there (-Dir kn) as a named volume rather than a folder. Resolved against PowerShell's
+# own location, which .NET's current directory does not follow, and without needing
+# the folder to exist yet.
+$StackDir     = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir).TrimEnd('\', '/')
 $StackDirPosix = $StackDir -replace '\\', '/'
 
 function Invoke-Compose {
@@ -373,6 +378,13 @@ function Assert-StackDir {
     Die "$StackDir already has files in it and is not a Kaspa Quick Start install, so nothing was written there. Choose a new or empty folder with -Dir."
 }
 
+# The indexer's run-*.sh as they are now, to tell whether a refresh changed them.
+# Nothing when there are none yet.
+function Get-KachatScriptsStamp {
+    $files = @(Get-ChildItem -Path (Join-Path $StackDir 'kachat') -Filter 'run-*.sh' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    return (($files | ForEach-Object { "$($_.Name)=$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }) -join ';')
+}
+
 function Get-Stack {
     $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $null }
 
@@ -413,6 +425,7 @@ function Get-Stack {
     }
 
     New-Item -ItemType Directory -Path $StackDir -Force | Out-Null
+    $kachatBefore = Get-KachatScriptsStamp
     Write-TextFile (Join-Path $StackDir $StackMarker) "Kaspa Quick Start install directory. uninstall.ps1 deletes this folder only while this file is in it.`n"
     # Only these are replaced wholesale on a re-install. conf\ holds generated
     # state (node.json, proxies.json) and proxy\ holds issued certificates and
@@ -490,6 +503,21 @@ services:
     $lfScripts += @(Get-ChildItem -Path (Join-Path $StackDir 'kachat') -Filter '*.sh' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     foreach ($lf in $lfScripts) {
         if (Test-Path -LiteralPath $lf) { Write-TextFile $lf ([System.IO.File]::ReadAllText($lf)) }
+    }
+
+    # The indexers mount each run-*.sh as a single file, and a single-file bind mount
+    # holds on to the file it was started with: the copy above made new files, so a
+    # running indexer keeps the old scripts until it starts again. A restart remounts
+    # them. Only when they changed (compared after the LF fix-up, which every install
+    # applies), and only the two indexers that mount them; a stopped one picks them up
+    # whenever it is next started.
+    if ((Get-KachatScriptsStamp) -ne $kachatBefore) {
+        $running = @(Invoke-Native { & docker ps --format '{{.Names}}' 2>$null }) | Where-Object { $_ -match '^kaspa-node-kachat(-testnet)?$' }
+        foreach ($c in $running) {
+            Say "Restarting $c so it runs the updated indexer scripts"
+            Invoke-Native { & docker restart $c *> $null }
+            if ($LASTEXITCODE -ne 0) { Warn "Could not restart $c. Restart it from the panel so it picks up the new scripts." }
+        }
     }
 
     if ($tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -621,7 +649,18 @@ function Write-PasswordHash {
 if ($authState -eq 'set') {
     # Via Invoke-Native (and 2>$null): docker run emits the WSL2 stderr warning
     # here too, which would abort under 'Stop'. stdout is the hash we capture.
-    $hash = Invoke-Native { $Password | & docker run --rm -i $ManagerImage node lib/hash-password.js 2>$null }
+    # $OutputEncoding is what PowerShell encodes piped text to a native program in.
+    # Windows PowerShell 5.1 defaults it to ASCII, which turns every non-ASCII
+    # character of the password into '?', so the hash would not match what the owner
+    # types. UTF-8 without a BOM (a BOM would become part of the password), for this
+    # call only.
+    $prevOutputEncoding = $OutputEncoding
+    $OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    try {
+        $hash = Invoke-Native { $Password | & docker run --rm -i $ManagerImage node lib/hash-password.js 2>$null }
+    } finally {
+        $OutputEncoding = $prevOutputEncoding
+    }
     if ($LASTEXITCODE -ne 0 -or -not $hash) { Die 'Could not hash the admin password.' }
     Write-PasswordHash $hash
 } elseif ($authState -eq 'cleared') {
@@ -636,6 +675,13 @@ Invoke-Compose up -d manager
 
 # The node is not touched here at all. It is installed, started, stopped and
 # removed from the panel, like everything else the stack can run.
+
+# Quoted for PowerShell, the shell this runs in. uninstall.ps1 finds the install it
+# sits in by itself, but a folder other than the default is still named, so the line
+# stays right however it is run.
+$q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+$uninstallCmd = "powershell -ExecutionPolicy Bypass -File $(& $q (Join-Path $StackDir 'uninstall.ps1'))"
+if ($StackDir -ne (Join-Path $env:USERPROFILE '.kaspa-node')) { $uninstallCmd += " -Dir $(& $q $StackDir)" }
 
 Write-Host ''
 Write-Host '-------------------------------------------------' -ForegroundColor DarkGray
@@ -686,7 +732,7 @@ Write-Host @"
 
   Everything lives in $StackDir
   Remove it all with:
-      powershell -ExecutionPolicy Bypass -File "$StackDir\uninstall.ps1"
+      $uninstallCmd
 
 "@
 Write-Host '-------------------------------------------------' -ForegroundColor DarkGray

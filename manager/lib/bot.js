@@ -14,11 +14,16 @@ import { writeFileAtomic } from './store.js';
  *     which is rewritten on every unrelated toggle and read by every screen;
  *   - it never comes back out. The panel reports whether a key is set, never
  *     what it is, so a screenshot of this tab gives nothing away;
- *   - it does not go in the stack's .env, which is not 0600 and which docker
- *     compose runs `$` interpolation over.
+ *   - it does not go in the stack's .env, which holds every other setting and
+ *     is rewritten by most of the panel's saves.
  *
  * Upstream reads all of this from the environment, so the file is an env file
- * rather than JSON, referenced by the compose service.
+ * rather than JSON, referenced by the compose service. Compose reads an
+ * env_file with the same parser as .env, which turns `$NAME` and `${NAME}` in
+ * an unquoted value into another variable's value and `$$` into `$`. So every
+ * `$` is written as `$$` and read back as `$` (only the message can hold one).
+ * Being an env_file also puts every value, the key included, in the
+ * container's config, where `docker inspect` shows it.
  */
 export const BOT_DIR = path.join(CONF_DIR, 'bot');
 export const ENV_FILE = path.join(BOT_DIR, 'bot.env');
@@ -96,11 +101,15 @@ const ALIAS_RE = /^[A-Za-z0-9._-]{1,64}$/;
 // so it is 0600 like the file itself.
 const ENV_BAK = `${ENV_FILE}.bak`;
 
+// What compose would otherwise interpolate: see the top of this file.
+const escapeDollars = (text) => String(text).replace(/\$/g, '$$$$');
+const unescapeDollars = (text) => String(text).replace(/\$\$/g, '$');
+
 const parseEnv = (raw) => {
     const out = {};
     for (const line of raw.split('\n')) {
         const match = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
-        if (match) out[match[1]] = match[2];
+        if (match) out[match[1]] = unescapeDollars(match[2]);
     }
     return out;
 };
@@ -298,7 +307,7 @@ function writeEnvFile(values) {
         '# Edits here are overwritten the next time the KaChat Bot tab is saved.\n' +
         Object.entries(values)
             .filter(([, value]) => value !== undefined && value !== null)
-            .map(([name, value]) => `${name}=${value}`)
+            .map(([name, value]) => `${name}=${escapeDollars(value)}`)
             .join('\n') +
         '\n';
 

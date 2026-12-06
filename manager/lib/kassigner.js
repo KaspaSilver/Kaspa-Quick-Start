@@ -5,6 +5,8 @@ import { CONF_DIR, STACK_LOCAL, hostPath } from './paths.js';
 import { docker } from './dockerctl.js';
 import { github } from './github.js';
 import { writeFileAtomic } from './store.js';
+import { jobs } from './jobs.js';
+import { jobContext } from './jobcontext.js';
 
 /**
  * KasSigner: an air-gapped signing device, not a service.
@@ -71,11 +73,11 @@ export const BOARDS = {
         downloadMode: 'unplug it, hold its BOOT button, plug it back in and let go',
         buy: { url: 'https://www.waveshare.com/esp32-s3-touch-lcd-2.htm', label: 'Waveshare store' },
     },
-    // From v1.1.0. A different chip, which the firmware only runs on at revision 1.3, and which
-    // upstream writes without esptool's stub loader.
+    // From v1.1.0. A different chip, which the firmware only runs on at revision v1.x (flash()
+    // checks it), and which upstream writes without esptool's stub loader.
     p4: {
         label: 'Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5',
-        blurb: 'A 3.5 inch touch screen with its camera built in. Chip revision 1.3 only: on a board with a v3.x chip the firmware stops at boot.',
+        blurb: 'A 3.5 inch touch screen with its camera built in. Chip revision v1.x only: on a board with a v3.x chip the firmware stops at boot.',
         asset: 'p4',
         chip: 'esp32p4',
         noStub: true,
@@ -294,8 +296,19 @@ export async function fetchImage(release, files, boardAsset, image, onLine = () 
     return { file, sha256: actual, cached: false };
 }
 
+// When KasSigner was last switched off, in this run of the panel. See prepare().
+let switchedOffAt = 0;
+
+/** When the job running this was asked for: when it was queued, not when it started. */
+function askedTime() {
+    const id = jobContext.getStore()?.id;
+    const queued = id && jobs.current?.id === id ? Date.parse(jobs.current.queuedAt) : NaN;
+    return Number.isFinite(queued) ? queued : Date.now();
+}
+
 /** Fetches and verifies every image for every board, which is what "on" means. */
 export async function prepare(tag, onLine = () => {}) {
+    const askedAt = askedTime();
     const release = await findRelease(tag);
     onLine(`KasSigner ${release.tag}, published ${new Date(release.publishedAt).toLocaleDateString()}.`);
 
@@ -314,9 +327,13 @@ export async function prepare(tag, onLine = () => {}) {
         if (app) bootHashes[b.asset] = app;
     }
 
-    const state = { ...readState(), enabled: true, release: release.tag, verifiedAt: new Date().toISOString(), images, bootHashes };
+    // Switched off after this was asked for: the download is kept, but it must not switch
+    // KasSigner back on behind the owner's back.
+    const off = switchedOffAt >= askedAt;
+    const state = { ...readState(), enabled: !off, release: release.tag, verifiedAt: new Date().toISOString(), images, bootHashes };
     writeState(state);
-    onLine(`All ${Object.keys(images).length} images verified. A device can be set up now.`);
+    onLine(`All ${Object.keys(images).length} images verified.${off ? '' : ' A device can be set up now.'}`);
+    if (off) onLine('KasSigner was switched off after this was asked for, so it stays off. Switch it on to use these images.');
     return state;
 }
 
@@ -467,6 +484,7 @@ export async function uninstall(onLine = () => {}) {
 }
 
 export function disable() {
+    switchedOffAt = Date.now();
     writeState({ ...readState(), enabled: false });
 }
 
@@ -640,6 +658,15 @@ export async function flash({ port, board, image = 'full', onLine = () => {} }) 
             { onLine: withoutTraceback(onLine), timeoutMs: 20 * 60_000 },
         );
     } catch (err) {
+        // esptool checks the board's eFuses before it writes anything. A unit locked with the
+        // KasSigner eFuse runbook refuses here, and writing again would only refuse again.
+        if (LOCKED_RE.test(esptoolOutput(err))) {
+            throw new Error(
+                'This board has Secure Boot burned into its eFuses (the KasSigner eFuse runbook), so esptool will not ' +
+                    'write over its bootloader. A locked unit only takes firmware signed with its owner\'s key, which ' +
+                    'this panel cannot write. Nothing was written.',
+            );
+        }
         throw new Error(
             `The write stopped: ${lastLine(err.message)}. The board may be half written, which is harmless: put it in ` +
                 `download mode (${target?.downloadMode ?? 'hold its BOOT button while plugging it in'}), Scan, and write again.`,
@@ -743,6 +770,24 @@ const CONNECT_STRATEGIES = [
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// What esptool says when it refuses a locked board (Secure Boot, flash encryption, Secure
+// Download Mode), rather than failing to reach it.
+const LOCKED_RE = /Secure Boot detected|Active security features detected|not supported in Secure Download Mode/i;
+/** Everything esptool printed, from a failed docker run. */
+const esptoolOutput = (err) => `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`;
+
+/**
+ * esptool reached a chip, but not the one the chosen card is for ("This chip is ESP32-S3, not
+ * ESP32-P4. Wrong --chip argument?"). Trying again cannot change that, and "not in download
+ * mode" would send the owner after the wrong problem. Returns the message, or null.
+ */
+function wrongChip(output) {
+    if (!/Wrong --chip argument/i.test(output)) return null;
+    const m = /This chip is (ESP32[\w-]*),? not (ESP32[\w-]*)/i.exec(output);
+    const what = m ? `This board is an ${m[1]}, not the ${m[2]} the chosen card is for.` : 'This board is not the chip the chosen card is for.';
+    return `${what} Pick the card that matches the board and try again. Nothing was changed on it.`;
+}
+
 /**
  * Reaches a board with a command that changes nothing, trying each of CONNECT_STRATEGIES in
  * turn. --after no_reset leaves it in download mode for the write: reset, a released KasSigner
@@ -750,11 +795,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * board that is not there is waited for, up to a deadline, and then given the same try: moving
  * on to the next strategy instead used to skip the last one, "Connecting again after the
  * reset", whenever the board took longer than one short wait to come back.
- * Returns { port, stdout }, or null when nothing answered.
+ * Only a board that was there last time is waited for. One that has stayed off USB (a running
+ * KasSigner keeps its port closed) is not coming back, and waiting for it before every strategy
+ * made "not in download mode" take most of a minute.
+ * Returns { port, stdout }, or null when nothing answered. Throws when it reached the wrong chip.
  */
 async function reachBoard({ id, port, esptool, command, onLine }) {
+    // The caller has just seen it on USB.
+    let wasThere = true;
     for (const strategy of CONNECT_STRATEGIES) {
         let at = await findBoard(id, port);
+        if (!at && !wasThere) {
+            onLine('The board is still not on USB.');
+            continue;
+        }
         if (!at) {
             onLine('The board is not on USB right now. Waiting for it to come back...');
             for (const until = Date.now() + 15_000; !at && Date.now() < until; ) {
@@ -763,9 +817,11 @@ async function reachBoard({ id, port, esptool, command, onLine }) {
             }
             if (!at) {
                 onLine('  it did not come back within 15 seconds.');
+                wasThere = false;
                 continue;
             }
         }
+        wasThere = true;
         if (at !== port) onLine(`The board is on ${at} now.`);
         port = at;
         onLine(strategy.note);
@@ -776,6 +832,8 @@ async function reachBoard({ id, port, esptool, command, onLine }) {
             );
             return { port, stdout: String(stdout ?? '') };
         } catch (err) {
+            const wrong = wrongChip(esptoolOutput(err));
+            if (wrong) throw new Error(wrong);
             onLine(`  did not answer (${lastLine(err.message)})`);
             // A reset drops the USB port; give it a moment to come back.
             await sleep(2000);
@@ -817,7 +875,8 @@ const lastLine = (text) => {
 
 export async function restoreFactory({ port, board, onLine = () => {} }) {
     if (!PORT_RE.test(port)) throw new Error(`"${port}" is not a serial port this can write to.`);
-    const image = FACTORY[board];
+    // Own keys only: `constructor` and the like are on every object.
+    const image = Object.hasOwn(FACTORY, String(board)) ? FACTORY[board] : null;
     if (!image) throw new Error('There is no factory firmware for that board here.');
 
     const unplugged = (what, { ready = true } = {}) =>
@@ -895,7 +954,7 @@ export async function restoreFactory({ port, board, onLine = () => {} }) {
             esptool(port, ['--before', 'no_reset', '--baud', '460800', 'write_flash', '--erase-all', '0x0', `/fw/${image.file}`]),
             {
                 onLine: (line) => {
-                    if (/Active security features detected|Secure Boot detected/.test(line)) securityRefused = true;
+                    if (LOCKED_RE.test(line)) securityRefused = true;
                     print(line);
                 },
                 timeoutMs: 20 * 60_000,

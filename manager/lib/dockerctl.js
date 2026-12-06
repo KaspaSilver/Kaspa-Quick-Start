@@ -43,6 +43,18 @@ export function cancelJob(jobId) {
     return killed;
 }
 
+/**
+ * Throws when the job this runs in was cancelled. For a step that runs no command of its own,
+ * such as writing a record of what was built, which `run` would otherwise have refused.
+ */
+export function throwIfCancelled() {
+    const jobId = jobContext.getStore()?.id ?? null;
+    if (!jobId || !CANCELLED.has(jobId)) return;
+    const err = new Error('Cancelled.');
+    err.cancelled = true;
+    throw err;
+}
+
 /** Drops a finished job's cancelled mark. */
 export function forgetJob(jobId) {
     CANCELLED.delete(jobId);
@@ -271,7 +283,10 @@ export async function containerState(name) {
             image,
             restarts: Number(restarts) || 0,
         };
-    } catch {
+    } catch (err) {
+        // A cancelled job's docker call was never run, which says nothing about the container.
+        // Read as "absent" it sent a cancelled update down its "not running" path.
+        if (err?.cancelled) throw err;
         return { exists: false, status: 'absent', running: false, startedAt: null, health: null, image: null, restarts: 0 };
     }
 }
@@ -301,7 +316,8 @@ export async function logs(name, tail = 300) {
     }
 }
 
-export function streamLogs(name, onLine, { tail = 200, timestamps = false } = {}) {
+/** Follows a container's log; `onClose` runs once the stream ends (the container went, or never was). */
+export function streamLogs(name, onLine, { tail = 200, timestamps = false, onClose } = {}) {
     const args = ['logs', '--tail', String(tail), '--follow'];
     if (timestamps) args.push('--timestamps');
     const child = spawn('docker', [...args, name]);
@@ -315,6 +331,7 @@ export function streamLogs(name, onLine, { tail = 200, timestamps = false } = {}
     child.stdout.on('data', (d) => emit(d.toString()));
     child.stderr.on('data', (d) => emit(d.toString()));
     child.on('error', (err) => onLine(`[manager] log stream error: ${err.message}`));
+    if (onClose) child.on('close', (code) => onClose(code));
     return () => child.kill('SIGKILL');
 }
 
