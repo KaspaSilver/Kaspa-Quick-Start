@@ -179,13 +179,28 @@ async function occJson(args) {
     return JSON.parse(stdout.trim() || 'null');
 }
 
+/** The Nextcloud major this container's image carries, or null. */
+async function imageMajor() {
+    const r = await deps.docker(['exec', CONTAINER, 'printenv', 'NEXTCLOUD_VERSION'], { timeoutMs: 30_000 }).catch(() => null);
+    const m = /^(\d+)\./.exec(r?.stdout?.trim() ?? '');
+    return m ? m[1] : null;
+}
+
+/**
+ * Ready means upgraded too. Just after a new image starts, `occ status` runs the old code
+ * (the entrypoint has not copied the new one in yet) and looks ready, and an Update pressed
+ * then recreated the container in the middle of `occ upgrade`. So the version has to be the
+ * image's, with no database upgrade left to do.
+ */
 async function waitReady(onLine, timeoutMs = 10 * 60_000) {
     const deadline = Date.now() + timeoutMs;
+    const target = await imageMajor();
     let said = false;
     while (Date.now() < deadline) {
         try {
             const s = await occJson(['status']);
-            if (s?.installed === true && !s.maintenance) return true;
+            const current = !target || String(s?.versionstring ?? '').split('.')[0] === target;
+            if (s?.installed === true && !s.maintenance && !s.needsDbUpgrade && current) return true;
         } catch {
             /* not up yet */
         }
@@ -196,6 +211,19 @@ async function waitReady(onLine, timeoutMs = 10 * 60_000) {
         await new Promise((r) => setTimeout(r, 3000));
     }
     return false;
+}
+
+/**
+ * Whether a running Nextcloud is still part way through a version upgrade: in maintenance,
+ * a database upgrade left to do, or older than its image. False when it is not running.
+ */
+export async function upgrading() {
+    const st = await deps.docker(['inspect', '--format', '{{.State.Running}}', CONTAINER], { timeoutMs: 30_000 }).catch(() => null);
+    if (st?.stdout?.trim() !== 'true') return false;
+    const s = await occJson(['status']).catch(() => null);
+    if (!s) return true;
+    const target = await imageMajor();
+    return Boolean(s.maintenance || s.needsDbUpgrade || (target && String(s.versionstring ?? '').split('.')[0] !== target));
 }
 
 const USERNAME_RE = /^[a-z][a-z0-9._-]{1,31}$/;

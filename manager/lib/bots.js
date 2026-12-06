@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { loadAppsConfig } from './apps.js';
 import { BOT_DIR } from './bot.js';
+import { writeFileAtomic } from './store.js';
 
 /**
  * KaChat Bot v2: several bots in the one kachat-bot container, each with its own wallet
@@ -146,7 +147,8 @@ export function payoutProblem(address, network) {
 
 export function writePayout(address) {
     fs.mkdirSync(BOT_DIR, { recursive: true });
-    fs.writeFileSync(PAYOUT_FILE, `${JSON.stringify({ address: String(address || '').trim() })}\n`, { mode: 0o600 });
+    // Whole or not at all: emptied by a full disk, the alerts that read it stopped without a word.
+    writeFileAtomic(PAYOUT_FILE, `${JSON.stringify({ address: String(address || '').trim() })}\n`, { mode: 0o600 });
 }
 
 export function ensureBotsFile() {

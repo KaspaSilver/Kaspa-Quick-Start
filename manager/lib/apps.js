@@ -6,7 +6,7 @@ import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor,
 
 export { imageTagFor };
 import { docker } from './dockerctl.js';
-import { ALLOWED_PATHS as NEXTCLOUD_ALLOWED_PATHS, BROWSER_CORS as NEXTCLOUD_BROWSER_CORS } from './nextcloud.js';
+import { ALLOWED_PATHS as NEXTCLOUD_ALLOWED_PATHS, BROWSER_CORS as NEXTCLOUD_BROWSER_CORS, upgrading as nextcloudUpgrading } from './nextcloud.js';
 import { github } from './github.js';
 
 /**
@@ -666,7 +666,9 @@ export async function listRefs(name, { force = false } = {}) {
     return value;
 }
 
-const NEXTCLOUD_IMAGE = 'kaspa-one-click/nextcloud:1';
+const NEXTCLOUD_VOLUME = 'kaspa-node-nextcloud-data';
+// The panel's own image: always here, and it has a shell and cat.
+const READER_IMAGE = 'kaspa-one-click/manager:1';
 
 /** The Nextcloud major a version string starts with, or null. */
 const ncMajor = (text, re) => {
@@ -675,23 +677,37 @@ const ncMajor = (text, re) => {
 };
 
 /**
- * Which nextcloud tag an Update builds on, written to .env as NEXTCLOUD_TAG.
+ * The major version Nextcloud's data is on, read from version.php in its volume, so it is
+ * the same whether Nextcloud runs, is stopped or crash-loops. null with no data yet.
+ */
+async function nextcloudDataMajor() {
+    const exists = await docker(['volume', 'inspect', NEXTCLOUD_VOLUME], { timeoutMs: 30_000 }).then(() => true, () => false);
+    if (!exists) return null;
+    const r = await docker(
+        ['run', '--rm', '--network', 'none', '-v', `${NEXTCLOUD_VOLUME}:/d:ro`, '--entrypoint', 'sh', READER_IMAGE, '-c', 'cat /d/version.php 2>/dev/null; true'],
+        { timeoutMs: 60_000 },
+    ).catch((e) => {
+        throw new Error(`Could not read which Nextcloud version its data is on, so nothing was built: ${e.message}`);
+    });
+    return ncMajor(r.stdout, /\$OC_VersionString\s*=\s*'(\d+)\./);
+}
+
+/**
+ * Which nextcloud tag a build uses, written to .env as NEXTCLOUD_TAG. Every build of
+ * Nextcloud asks: Update, Install and switching it on.
  *
  * The official image upgrades one major version at a time: started on data two majors
  * behind, it refuses, and Nextcloud crash-loops with K's media inside it. A machine whose
  * Update was not pressed for a year is that far behind stable. So the build goes to the next
  * major instead, and each Update after it takes one more, until stable is one step away.
- * What is installed is read from the data volume when Nextcloud runs (that is what the
- * upgrade checks), else from the image last built. Returns 'stable' or the major stepped to.
+ * The version is read from the data, which is what the upgrade checks: the image last built
+ * says nothing about data it was never started on. Returns 'stable' or the major stepped to.
  */
 export async function nextcloudBuildTag(onLine = () => {}) {
-    const running = await docker(['exec', APPS.nextcloud.container, 'cat', '/var/www/html/version.php'], { timeoutMs: 30_000 })
-        .then((r) => ncMajor(r.stdout, /\$OC_VersionString\s*=\s*'(\d+)\./))
-        .catch(() => null);
-    const built = await docker(['image', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', NEXTCLOUD_IMAGE], { timeoutMs: 30_000 })
-        .then((r) => ncMajor(r.stdout, /^NEXTCLOUD_VERSION=(\d+)\./m))
-        .catch(() => null);
-    const installed = running ?? built;
+    if (await nextcloudUpgrading()) {
+        throw new Error('Nextcloud is still upgrading to the version built last. Wait until its page says it is running, then press Update again.');
+    }
+    const installed = await nextcloudDataMajor();
     let tag = 'stable';
     if (installed !== null) {
         await docker(['pull', 'nextcloud:stable'], { onLine, timeoutMs: 30 * 60_000 });

@@ -818,6 +818,7 @@ route('PUT', /^\/api\/kachat\/backup$/, async (req, res) => {
 route('POST', /^\/api\/kachat\/backup\/run$/, async (req, res) => {
     const cfg = backup.loadConfig();
     if (!cfg.dest) return fail(res, 400, 'Set and save a destination folder first.');
+    if (backup.busy()) return fail(res, 409, `${backup.status().restoring ? 'A restore' : 'A backup'} is already running.`);
     // An update or stop in the queue could take the database away mid-dump.
     if (jobs.busy || jobs.pending.length) {
         return fail(res, 409, 'The Update Queue is busy. Back up once it has finished (System, Update Queue).');
@@ -836,6 +837,7 @@ route('POST', /^\/api\/kachat\/backup\/restore$/, async (req, res) => {
         dockerctl.containerState('kaspa-node-kachat'),
     ]);
     if (!db.running || !chat.running) return fail(res, 409, 'Start KaChat first. A restore writes into its database and chat store.');
+    if (backup.busy()) return fail(res, 409, `${backup.status().restoring ? 'A restore' : 'A backup'} is already running.`);
     // A restore stops and restarts the indexer; an update or rebuild in the queue could
     // recreate its database container in the middle of it (audit #4).
     const queued = [...(jobs.busy ? [jobs.snapshot()] : []), ...jobs.pending].map((j) => j.name);
@@ -846,7 +848,8 @@ route('POST', /^\/api\/kachat\/backup\/restore$/, async (req, res) => {
         const result = await backup.restoreBackup(filePath, log);
         sendJson(res, 200, result);
     } catch (e) {
-        fail(res, 500, `Restore failed: ${e.message}`);
+        // The page says "Restore failed:" itself.
+        fail(res, 500, e.message);
     }
 });
 
@@ -1198,6 +1201,9 @@ route('GET', /^\/api\/logs\/stream-all$/, async (req, res) => {
             const state = await dockerctl.containerState(c.name);
             if (state.exists) present.push({ ...c, state });
         }
+        // The browser may have left during those awaits; onClose has already stopped the
+        // followers, and any started now would run until their container stops.
+        if (closed) return;
 
         // The browser rebuilds every tile when this arrives, losing what is in
         // them, so it is sent when the set itself changed and not on every scan.
@@ -1487,28 +1493,37 @@ route('DELETE', /^\/api\/proxies\/([a-f0-9]{12})$/, async (req, res, match) => {
     sendJson(res, 200, withWarnings({ ok: true }, warnings));
 });
 
-route('POST', /^\/api\/proxy\/enabled$/, async (req, res) => {
-    const body = await readBody(req);
-    const enabled = Boolean(body.enabled);
-    if (enabled === proxyEnabled()) return sendJson(res, 200, { ok: true, unchanged: true });
-
+/**
+ * Switches Tunnel & domains on or off: the saved flag, which says whether nginx is there to
+ * reload, and the containers. The sidebar switch (/api/services/proxy/…) comes here too: it
+ * used to start and stop the containers only, so after a Stop every host save tried to reload
+ * a stopped nginx and was rolled back.
+ */
+function queueProxyState(res, enabled) {
     // Saved now, not when the job runs, as Mining does: a Stop clicked while the Start
-    // still waits in the queue would otherwise read "already off", answer unchanged, and
-    // the Start would then turn the proxy on.
+    // still waits in the queue would otherwise read "already off" and the Start would then
+    // turn the proxy on. Never answered "unchanged": after a cancelled job the flag can
+    // differ from the containers, and asking again has to put them right.
     const setEnabled = (on) => {
         const mgr = loadManagerConfig();
         mgr.proxy.enabled = on;
         saveManagerConfig(mgr);
     };
+    const was = proxyEnabled();
     setEnabled(enabled);
     let job;
     try {
         job = startJob(enabled ? 'Start reverse proxy' : 'Stop reverse proxy', (onLine) => applyProxyState(enabled, onLine));
     } catch (err) {
-        setEnabled(!enabled);
+        setEnabled(was);
         throw err;
     }
     sendJson(res, 202, { ok: true, jobId: job.id });
+}
+
+route('POST', /^\/api\/proxy\/enabled$/, async (req, res) => {
+    const body = await readBody(req);
+    queueProxyState(res, Boolean(body.enabled));
 });
 
 /**
@@ -1527,13 +1542,14 @@ route('POST', /^\/api\/proxy\/enabled$/, async (req, res) => {
  */
 function refuseWhileQueueBusy(res, what) {
     const busy = [...(jobs.busy ? [jobs.snapshot()] : []), ...jobs.pending].map((j) => j.name);
-    if (backup.busy()) busy.push(backup.status().restoring ? 'KaChat restore' : 'KaChat backup');
-    if (!busy.length) return false;
+    const held = backupHold();
+    if (!busy.length && !held) return false;
+    const first = held && !jobs.busy ? `${held[0].toUpperCase()}${held.slice(1)} is running` : 'The Update Queue is not empty';
     fail(
         res,
         409,
-        `The Update Queue is not empty. ${what} restarts the panel, which would stop what is running and lose what is waiting, so wait for it to finish (System, Update Queue).`,
-        { details: busy },
+        `${first}. ${what} restarts the panel, which would stop what is running and lose what is waiting, so wait for it to finish (System, Update Queue).`,
+        { details: held ? [...busy, held.replace(/^a /, '')] : busy },
     );
     return true;
 }
@@ -1588,15 +1604,22 @@ async function replacePanel(what, start) {
  */
 function startJob(name, fn) {
     if (replacing) throw Object.assign(new Error(replacingMessage()), { httpStatus: 409 });
-    // A restore stops the indexer and writes its database; an Update, Stop or Uninstall
-    // queued meanwhile would recreate (or delete) those containers under it, and a backup
-    // would be cut short the same way.
-    if (backup.busy()) {
-        const what = backup.status().restoring ? 'A KaChat restore' : 'A KaChat backup';
-        throw Object.assign(new Error(`${what} is running. Try again once it has finished (K-Digital-Freedom-Indexer, Backups).`), { httpStatus: 409 });
-    }
     return jobs.start(name, fn);
 }
+
+// A restore stops the indexer and writes its database, and an Update, Stop or Uninstall run
+// meanwhile would recreate (or delete) those containers under it; a backup would be cut short
+// the same way. So jobs wait for either to finish. Refusing them instead left the setting the
+// route had just saved on disk and never applied.
+const backupHold = () => (backup.busy() ? (backup.status().restoring ? 'a KaChat restore' : 'a KaChat backup') : null);
+jobs.holdWhile = backupHold;
+backup.onIdle(() => jobs.resume());
+
+// Installing Nextcloud over data an earlier install kept builds a step at a time too
+// (apps.nextcloudBuildTag). Not on a start: that builds nothing.
+lifecycle.UNITS.nextcloud.prepare = async (onLine, { starting = false } = {}) => {
+    if (!starting) await apps.nextcloudBuildTag(onLine);
+};
 
 route('POST', /^\/api\/panel\/port$/, async (req, res) => {
     const body = await readBody(req);
@@ -1806,11 +1829,10 @@ route('POST', /^\/api\/publish\/([a-z][a-z-]*)$/, async (req, res, match) => {
  */
 async function attachDomain(service, domain, extras = null, onLine = undefined) {
     const list = loadProxies();
-    // A service published many times (something else on the network) adds a host each time.
     const index = service.multiple ? -1 : list.findIndex((p) => p.target?.kind === service.kind);
     // Where it sits on that name depends on what is already there. Throws with
     // an explanation when the service can only live at a root that is taken.
-    const { path } = publish.pathFor(service, domain, index >= 0 ? list.filter((_, i) => i !== index) : list);
+    const { path } = placeOnName(service, domain);
     const proxy =
         index >= 0
             ? { ...list[index], domain, path }
@@ -1998,6 +2020,18 @@ route('GET', /^\/api\/setup\/([a-z][a-z-]*)$/, async (req, res, match) => {
 });
 
 /**
+ * Where attachDomain will put a service on a name, worked out now. Throws (with details) when
+ * the name cannot take it: gRPC and the panel need a name of their own, and some services must
+ * answer at a root that is taken.
+ */
+function placeOnName(service, domain) {
+    const list = loadProxies();
+    // A service published many times (something else on the network) adds a host each time.
+    const index = service.multiple ? -1 : list.findIndex((p) => p.target?.kind === service.kind);
+    return publish.pathFor(service, domain, index >= 0 ? list.filter((_, i) => i !== index) : list);
+}
+
+/**
  * The whole setup, done once: the name and its DNS record into the tunnel,
  * whatever the service needs switched on, and the vhost. Every step narrates
  * itself into the job console, because "it did not work" is unanswerable when
@@ -2039,6 +2073,14 @@ route('POST', /^\/api\/setup\/([a-z][a-z-]*)$/, async (req, res, match) => {
         }
     }
     const what = target ? `${target.scheme}://${target.host}:${target.port}` : plan.service.label;
+
+    // Refused here, before anything starts: inside the job it came only after the proxy had
+    // been started and the app switched on and built, in a log the closed wizard no longer showed.
+    try {
+        placeOnName(plan.service, wanted);
+    } catch (err) {
+        return fail(res, 409, err.message, err.details ? { details: err.details } : undefined);
+    }
 
     const extras = {
         target,
@@ -2492,6 +2534,8 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
     });
 
     onLine('Building images if needed...');
+    // Over data kept from an earlier install, a step at a time like Update (apps.nextcloudBuildTag).
+    const ncTag = name === 'nextcloud' ? await apps.nextcloudBuildTag(onLine) : 'stable';
     await dockerctl.compose(['build', ...app.services.filter((sv) => BUILDABLE_SERVICES.has(sv))], {
         onLine,
         profile: app.profile,
@@ -2502,7 +2546,11 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
     await dockerctl.compose(['up', '-d', ...app.services], { onLine, profile: app.profile, timeoutMs: 20 * 60_000 });
 
     // Record what was built so "commits behind" can be answered later.
-    if (upstream) {
+    if (upstream && ncTag !== 'stable') {
+        // Not stable's digest, so the update check still offers the next step.
+        apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: settings.ref, builtAt: new Date().toISOString() });
+        onLine(`Built on Nextcloud ${ncTag}, one major version past its data. Update takes it further, a version at a time.`);
+    } else if (upstream) {
         apps.writeBuildRecord(name, { sha: upstream.latestSha, ref: settings.ref, builtAt: new Date().toISOString() });
         onLine(`Built from ${upstream.shortSha}.`);
     }
@@ -3688,7 +3736,8 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
         });
         // The new image is built either way; what was stopped stays stopped and
         // comes up on the new image whenever somebody starts it.
-        if ((await lifecycle.status(name))?.running) {
+        const wasRunning = Boolean((await lifecycle.status(name))?.running);
+        if (wasRunning) {
             await dockerctl.compose(['up', '-d', '--no-deps', '--force-recreate', ...app.services], {
                 onLine,
                 profile: app.profile,
@@ -3703,7 +3752,12 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
         if (ncTag !== 'stable') {
             // Not stable's digest, so the update check still offers the next step.
             apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: upstream.ref, builtAt: new Date().toISOString() });
-            onLine(`${app.label} is now on Nextcloud ${ncTag}. Press Update again to go on towards ${upstream.image}.`);
+            // Its data upgrades only when it starts, and the next step reads the data.
+            onLine(
+                wasRunning
+                    ? `${app.label} is now on Nextcloud ${ncTag}. Press Update again to go on towards ${upstream.image}.`
+                    : `${app.label} is built on Nextcloud ${ncTag}. Start it so it upgrades its data, then press Update again to go on towards ${upstream.image}.`,
+            );
             return;
         }
         apps.writeBuildRecord(name, { sha: upstream.latestSha, ref: upstream.ref, builtAt: new Date().toISOString() });
@@ -4107,6 +4161,7 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, 
     const running = match[2] === 'start';
     const state = await lifecycle.status(match[1]);
     if (!state.installed) return fail(res, 409, `${unit.label} is not installed yet.`);
+    if (match[1] === 'proxy') return queueProxyState(res, running);
 
     const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
         await lifecycle.setRunning(match[1], running, onLine);

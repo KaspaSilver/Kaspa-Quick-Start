@@ -67,6 +67,12 @@ export function status() {
 /** A backup or a restore is in flight (a panel restart now would cut it off). */
 export const busy = () => running || restoring;
 
+// Told when a backup or restore ends: the Update Queue holds its jobs until then.
+let idle = () => {};
+export const onIdle = (fn) => {
+    idle = fn;
+};
+
 export function saveConfig(patch) {
     const cfg = { ...loadConfig(), ...patch };
     writeJson(BACKUP_CONFIG, cfg);
@@ -110,10 +116,31 @@ export function listDrives() {
 const STEP_MS = 10 * 60_000;
 const BULK_MS = 2 * 60 * 60_000; // moving the data itself: the dump, the export, the archive
 
-/** Kills the children and rejects once `ms` has passed; returns the clear function. */
-function deadline(children, ms, what, reject) {
+let helperSeq = 0;
+
+/**
+ * Killing a `docker` client leaves its work running: the container of a `docker run`, the
+ * process behind a `docker exec`. A hung pg_dump kept its locks in the database, and every
+ * night left one more export container behind. So each helper container is named, and the
+ * deadline removes it, or ends the pg_dump or pg_restore in the database container.
+ * Returns the args to spawn and the function that stops their work.
+ */
+function stoppable(args) {
+    const quiet = (a) => spawn('docker', a, { stdio: 'ignore' }).on('error', () => {});
+    if (args[0] === 'run') {
+        const name = `kqs-backup-${process.pid}-${(helperSeq += 1)}`;
+        return { args: ['run', '--name', name, ...args.slice(1)], stop: () => quiet(['rm', '-f', name]) };
+    }
+    const prog = args[0] === 'exec' ? args[args.indexOf(DB) + 1] : null;
+    if (/^pg_(dump|restore)$/.test(prog ?? '')) return { args, stop: () => quiet(['exec', DB, 'pkill', '-x', prog]) };
+    return { args, stop: () => {} };
+}
+
+/** Kills the children, stops their work, and rejects once `ms` has passed; returns the clear function. */
+function deadline(children, stops, ms, what, reject) {
     const t = setTimeout(() => {
         for (const c of children) if (c.exitCode === null) c.kill('SIGKILL');
+        for (const stop of stops) stop();
         reject(new Error(`${what} did not finish within ${Math.round(ms / 60_000)} minutes, so it was stopped.`));
     }, ms);
     t.unref?.();
@@ -123,8 +150,9 @@ function deadline(children, ms, what, reject) {
 /** Spawn a command, capturing stderr; resolve on exit 0, reject otherwise. */
 function spawnP(cmd, args, { env, timeoutMs = STEP_MS } = {}) {
     return new Promise((resolve, reject) => {
-        const child = spawn(cmd, args, env ? { env } : {});
-        const clear = deadline([child], timeoutMs, `docker ${args.slice(0, 2).join(' ')}`, reject);
+        const work = stoppable(args);
+        const child = spawn(cmd, work.args, env ? { env } : {});
+        const clear = deadline([child], [work.stop], timeoutMs, `docker ${args.slice(0, 2).join(' ')}`, reject);
         let err = '';
         if (child.stderr) child.stderr.on('data', (d) => { if (err.length < 4000) err += d.toString(); });
         child.on('error', (e) => { clear(); reject(e); });
@@ -143,9 +171,11 @@ function spawnP(cmd, args, { env, timeoutMs = STEP_MS } = {}) {
  */
 function pipeP(fromArgs, toArgs, what, timeoutMs = BULK_MS) {
     return new Promise((resolve, reject) => {
-        const from = spawn('docker', fromArgs);
-        const to = spawn('docker', toArgs);
-        const clear = deadline([from, to], timeoutMs, what, reject);
+        const a = stoppable(fromArgs);
+        const b = stoppable(toArgs);
+        const from = spawn('docker', a.args);
+        const to = spawn('docker', b.args);
+        const clear = deadline([from, to], [a.stop, b.stop], timeoutMs, what, reject);
         let err = '';
         const codes = [];
         const keep = (d) => { if (err.length < 4000) err += d.toString(); };
@@ -174,7 +204,8 @@ function pipeP(fromArgs, toArgs, what, timeoutMs = BULK_MS) {
 /** `docker exec DB pg_dump` (local, no password) piped into a helper that writes to the HDD stage. */
 const dumpDbToStage = (mount, stage) =>
     pipeP(
-        ['exec', DB, 'pg_dump', '-U', 'kachat', '-Fc', 'kachat'],
+        // A dump waiting on a lock gives up after 10 minutes rather than hold the backup open.
+        ['exec', DB, 'pg_dump', '-U', 'kachat', '-Fc', '--lock-wait-timeout=10min', 'kachat'],
         ['run', '--rm', '-i', '-v', mount, IMG, 'sh', '-c', 'umask 077 && cat > "$1/kaposts.dump"', 'sh', stage],
         'pg_dump → stage',
     );
@@ -241,6 +272,7 @@ export async function runBackup(log = () => {}) {
     } finally {
         running = false;
         progress = null;
+        idle();
     }
 }
 
@@ -345,6 +377,7 @@ export async function restoreBackup(filePath, log = () => {}) {
         throw e;
     } finally {
         restoring = false;
+        idle();
     }
 }
 

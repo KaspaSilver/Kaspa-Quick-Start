@@ -340,7 +340,9 @@ function Write-TextFile {
     # rather than an empty .env.
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, $normalized, (New-Object System.Text.UTF8Encoding $false))
-    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, $null) }
+    # [NullString]::Value, not $null: PowerShell hands $null to a .NET string as "",
+    # and File.Replace throws on an empty backup name.
+    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) }
     else { [System.IO.File]::Move($tmp, $Path) }
 }
 

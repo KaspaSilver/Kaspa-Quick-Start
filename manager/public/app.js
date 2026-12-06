@@ -880,11 +880,15 @@ const TESTNET_UNIT_VALUES = new Set(Object.values(TESTNET_UNIT));
 // The current view. Read by the service renderers + switch handler so one set of
 // controls drives mainnet or testnet depending on it.
 let networkView = 'mainnet';
+// See viewSwitched(). Here, not with it: applyNetworkView runs at load, before that is reached.
+let viewSwitch = null;
 const effectiveService = (key) => (networkView === 'testnet' && TESTNET_UNIT[key] ? TESTNET_UNIT[key] : key);
 
 function applyNetworkView(net) {
     const testnet = net === 'testnet';
     networkView = testnet ? 'testnet' : 'mainnet';
+    // What waits on the other network's indexer stops waiting (kachat drops those answers).
+    signalViewSwitch();
     // Hides [data-mainnet-only] / shows [data-testnet-only] parts of every tab.
     document.body.classList.toggle('testnet-view', testnet);
 
@@ -961,9 +965,11 @@ function refreshKaspadForView() {
     $('kachat-update').disabled = true;
     $('kachat-update-status').className = 'update-status';
     $('kachat-update-status').textContent = 'Not checked yet.';
-    // The Indexer and Mining tabs read the viewed network's containers. An unsaved channel list
-    // and a Posts page belong to the other network's indexer.
-    channelState.dirty = false;
+    // The Indexer and Mining tabs read the viewed network's containers. A channel list, saved
+    // or not, and a Posts page belong to the other network's indexer: a read that then failed
+    // used to leave that list on screen, and Save sent it here.
+    channelState = { tracked: [], defaults: [], deleted: [], configured: false };
+    setChannelsDirty(false);
     kapostsPage = { page: 1, total: 0 };
     schedPage = { page: 1, total: 0 };
     bcastPage = { page: 1, total: 0 };
@@ -1692,13 +1698,16 @@ async function queueAction({ title, request, onEnd, noCancel = false }) {
         } else queueEnds.set(response.jobId, finish);
     });
     const ahead = updateQueue.current ? 1 + updateQueue.pending.length : 0;
+    // Jobs wait while a KaChat backup or restore runs (server.js backupHold).
+    const held = !updateQueue.current && updateQueue.held;
     if (follow && pendingAction && !pendingAction.finished) {
         if (ahead) actionAppend(`Waiting: ${ahead} ahead of it in the Update Queue.`);
+        else if (held) actionAppend(`Waiting for ${held} to finish; this starts after it.`);
         adoptActionJob(response.jobId);
     } else if (!bulkQueueing) {
         // A small log popup rather than a toast, which is easy to miss: it shows the first lines
         // and goes away on its own; the topbar badge keeps the count.
-        queuePeek.show(response.jobId, title, ahead ? `waiting, ${ahead} ahead of it` : 'starting');
+        queuePeek.show(response.jobId, title, ahead ? `waiting, ${ahead} ahead of it` : held ? `waiting for ${held} to finish` : 'starting');
     }
     loadUpdateQueue();
     return ended;
@@ -2645,8 +2654,12 @@ $('global-apps-update-all')?.addEventListener('click', async () => {
 $('check-update').addEventListener('click', async () => {
     const status = $('update-status');
     setUpdateStatus(status, 'checking', 'Checking GitHub…');
+    // The answer is about the node that was on screen when asked; after a switch it would
+    // let Update act on the other one.
+    const view = networkView;
     try {
-        const r = await api(`/api/update/check${networkView === 'testnet' ? '?net=testnet' : ''}`);
+        const r = await api(`/api/update/check${view === 'testnet' ? '?net=testnet' : ''}`);
+        if (networkView !== view) return;
         latestRelease = r;
         $('upstream-repo').textContent = r.repo;
         $('apply-update').disabled = !r.updateAvailable || !r.hasLinuxAsset;
@@ -2665,7 +2678,7 @@ $('check-update').addEventListener('click', async () => {
             $('release-notes-body').textContent = r.notes;
         }
     } catch (e) {
-        setUpdateStatus(status, 'error', e.message);
+        if (networkView === view) setUpdateStatus(status, 'error', e.message);
     }
 });
 
@@ -2771,6 +2784,8 @@ const FLAGS = [
 async function loadSettings() {
     const testnet = networkView === 'testnet';
     const r = await api(testnet ? '/api/config-testnet' : '/api/config');
+    // The other node's settings, after a switch: kept, Save would send them to this one.
+    if ((networkView === 'testnet') !== testnet) return;
     currentConfig = r.config;
     const c = r.config;
 
@@ -4578,8 +4593,12 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
         // writing there would put the answer on a page nobody is looking at.
         const notice = $(`${name}-update-status`) ?? $(`${name}-notice`);
         setUpdateStatus(notice, 'checking', 'Checking GitHub…');
+        // The mainnet indexer's answer; landing after a switch to Testnet, it would enable
+        // Update there for the testnet indexer, which was never checked.
+        const view = networkView;
         try {
             const r = await api(`/api/apps/${name}/check`);
+            if (networkView !== view) return;
             $(`${name}-update`).disabled = !r.updateAvailable;
             // An app built on somebody else's image has no commits and no
             // branch, so it is described as what it is: a tag, and the image
@@ -4606,7 +4625,7 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
                 setUpdateStatus(notice, 'current', `Up to date, running the ${version} ${source} points at now (${r.shortSha}).`);
             }
         } catch (e) {
-            setUpdateStatus(notice, 'error', e.message);
+            if (networkView === view) setUpdateStatus(notice, 'error', e.message);
         }
     });
 
@@ -5052,17 +5071,58 @@ class IndexerDown extends Error {}
 
 const kachatBase = () => (networkView === 'testnet' ? '/kachat-testnet/api/' : '/kachat/api/');
 
-async function kachat(path, { method = 'GET', body, raw = false } = {}) {
+// Settled and replaced on every network switch (signalViewSwitch, viewSwitch is declared by
+// networkView): whatever waits on the other network's answers, the indexer poll above all,
+// stops waiting.
+function viewSwitched() {
+    if (!viewSwitch) {
+        let resolve;
+        const promise = new Promise((r) => (resolve = r));
+        viewSwitch = { promise, resolve };
+    }
+    return viewSwitch.promise;
+}
+function signalViewSwitch() {
+    viewSwitch?.resolve();
+    viewSwitch = null;
+}
+
+/**
+ * The indexer on screen. A read whose answer (or error) arrives after the network was switched
+ * is dropped, never settling, so no loader draws the other network's data on this one or
+ * keeps it to save there (a late channel list, Saved to the wrong indexer). Writes settle
+ * as usual: whoever clicked is told how it went.
+ */
+async function kachat(path, opts = {}) {
+    const base = kachatBase();
+    const read = (opts.method ?? 'GET') === 'GET';
+    const dropped = () => read && kachatBase() !== base;
+    try {
+        const out = await kachatAt(base, path, opts);
+        return dropped() ? new Promise(() => {}) : out;
+    } catch (e) {
+        if (dropped()) return new Promise(() => {});
+        throw e;
+    }
+}
+
+async function kachatAt(base, path, { method = 'GET', body, raw = false } = {}) {
     // When the container is not there, the proxy still spends five seconds
     // failing to resolve its hostname before giving up. We already know the
     // answer, so do not make anyone wait for it.
     if (appsState && !kachatRunning()) throw new IndexerDown('The indexer is not running.');
 
-    // The Testnet view talks only to the testnet indexer's admin API.
-    const res = await fetch(`${kachatBase()}${path}`, {
+    // The Testnet view talks only to the testnet indexer's admin API. A read that hangs gives up:
+    // the poll waits for its reads, and with none ever ending it would stop, while each one
+    // held one of the browser's six connections to this panel. Writes and downloads may
+    // take as long as they take.
+    const res = await fetch(`${base}${path}`, {
         method,
         headers: body ? { 'Content-Type': 'application/json' } : {},
         body: body ? JSON.stringify(body) : undefined,
+        signal: method === 'GET' && !raw ? AbortSignal.timeout(30_000) : undefined,
+    }).catch((e) => {
+        throw e?.name === 'TimeoutError' ? new Error('The indexer did not answer within 30 seconds.') : e;
     });
     if (res.status === 502) throw new IndexerDown('The indexer is not answering yet.');
     if (raw) {
@@ -5205,6 +5265,8 @@ async function loadTestnetIndexerUpdate() {
     setUpdateStatus(status, 'checking', 'Checking K-Digital-Freedom-Indexer…');
     try {
         const r = await api('/api/kachat-testnet/update');
+        // Switched to mainnet meanwhile: this answer would enable Update for the mainnet indexer.
+        if (networkView !== 'testnet') return;
         testnetIndexerUpdate = r;
         renderTestnetIndexerState();
         $('kachat-update').disabled = !r.updateAvailable || !r.state?.installed;
@@ -5213,7 +5275,7 @@ async function loadTestnetIndexerUpdate() {
             setUpdateStatus(status, 'available', `${r.repo}@${r.ref} has ${r.latest.shortSha}: ${r.latest.message}`);
         } else setUpdateStatus(status, 'current', `Up to date with ${r.repo}@${r.ref} (${r.latest?.shortSha ?? '?'}).`);
     } catch (e) {
-        setUpdateStatus(status, 'error', e.message);
+        if (networkView === 'testnet') setUpdateStatus(status, 'error', e.message);
     }
 }
 
@@ -5587,7 +5649,7 @@ async function loadChannelState() {
         // all. It still tracks the set it was built with, in code, so reporting
         // "none tracked" would be the opposite of the truth.
         if (!Array.isArray(settings.available_broadcast_channels)) {
-            channelState = { tracked: [], defaults: [], configured: false, unsupported: true, counts, total };
+            channelState = { tracked: [], defaults: [], deleted: [], configured: false, unsupported: true, counts, total };
             return true;
         }
         channelState.unsupported = false;
@@ -5611,8 +5673,10 @@ async function loadChannelState() {
     // Rooms deleted from the cards are kept by the panel, not the indexer. Unreadable, nothing is
     // hidden, which only shows a deleted room again.
     if (!channelState.dirty) {
+        const view = networkView;
         try {
-            channelState.deleted = (await api(`/api/kachat/deleted-channels?net=${networkView}`)).channels ?? [];
+            const deleted = (await api(`/api/kachat/deleted-channels?net=${view}`)).channels ?? [];
+            if (networkView === view) channelState.deleted = deleted;
         } catch {
             /* keeps the last list read */
         }
@@ -6124,46 +6188,48 @@ function renderKachatOffline() {
 }
 
 /** Loads whichever KaChat panel is on screen, and only that one. */
+/**
+ * Resolves once every load it started has settled, so the 8-second poll (noOverlap) skips a
+ * tick while a slow indexer is still answering the last one instead of piling more on.
+ */
 function refreshKachatPanel() {
     $('kachat-hero-net').textContent = networkView === 'testnet' ? 'Testnet-10' : 'Mainnet';
-    if (!kachatRunning()) return renderKachatOffline();
-    loadKachatHealth();
-    loadKachatFeatures();
+    if (!kachatRunning()) return Promise.resolve(renderKachatOffline());
+    const loads = [loadKachatHealth(), loadKachatFeatures()];
     switch (activeSubtab('kachat')) {
         case 'kachat-overview':
-            loadKachatOverview();
+            loads.push(loadKachatOverview());
             break;
         case 'kachat-kaposts':
-            loadKachatKaposts();
-            loadKachatScheduled();
+            loads.push(loadKachatKaposts(), loadKachatScheduled());
             break;
         case 'kachat-broadcasts':
-            loadKachatBroadcasts();
+            loads.push(loadKachatBroadcasts());
             break;
         case 'kachat-chats':
-            loadKachatChat('chat');
-            loadKachatChat('group');
+            loads.push(loadKachatChat('chat'), loadKachatChat('group'));
             break;
         case 'kachat-translate':
-            loadTranslate();
+            loads.push(loadTranslate());
             break;
         case 'kachat-block':
-            loadKachatBlocklist();
-            loadTimeouts();
+            loads.push(loadKachatBlocklist(), loadTimeouts());
             break;
         case 'kachat-wordfilter':
-            loadWordFilter();
+            loads.push(loadWordFilter());
             break;
         case 'kachat-kaplay':
-            loadKaplayRooms();
+            loads.push(loadKaplayRooms());
             break;
         case 'kachat-delete':
             // Its public-chat purge needs the tracked channels for its picker.
-            loadKachatBroadcasts();
+            loads.push(loadKachatBroadcasts());
             break;
         default:
             break;
     }
+    // A switch drops the reads still out (kachat), which then never settle.
+    return Promise.race([Promise.allSettled(loads), viewSwitched()]);
 }
 
 // ------------------------------------------------------------- translation ---
@@ -9260,8 +9326,10 @@ async function loadNames() {
     const blank = () => {
         for (const id of ['names-network', 'names-covenant', 'names-genesis', 'names-daa', 'names-synced']) setText(id, '–');
     };
+    const view = networkView;
     try {
-        const s = await api(`/api/names/status?net=${networkView}`);
+        const s = await api(`/api/names/status?net=${view}`);
+        if (networkView !== view) return;
         loadKachatDomains(s).catch(() => {});
         loadNamesStats().catch(() => {});
         if (!s || s.available === false) {
@@ -9588,26 +9656,39 @@ function renderDomainChoices() {
             const mine = service?.multiple ? null : (d.hosts ?? []).find((h) => h.kind === service?.kind);
 
             // A name can carry several services, so "in use" is information
-            // rather than a refusal. The one arrangement that cannot work is a
-            // service that must own the root joining a name whose root is taken.
-            const blocked = service?.rootOnly && !d.rootFree && !mine;
+            // rather than a refusal. What cannot work, the server's own rules
+            // (publish.pathFor): gRPC or the panel sharing a name, either way
+            // round, and a service that must own the root joining a name whose
+            // root is taken.
+            const loner = !others.length
+                ? null
+                : service?.ownName
+                  ? service
+                  : publishState.services.find((sv) => sv.ownName && others.some((h) => h.kind === sv.kind));
+            const rootTaken = service?.rootOnly && !d.rootFree;
+            const blocked = !mine && Boolean(loner || rootTaken);
             const sharing = others.map(hostWords).join(', ');
 
-            const note = blocked
-                ? `${serviceLabel(d.usedBy)} is at the root, so give this one a name of its own instead`
-                : mine
-                  ? `already serving this${mine.path === '/' ? '' : ` at ${mine.path}`}`
-                  : others.length
-                    ? `shared with ${sharing}, so this joins at ${escapeHtml(service?.sharedPath ?? '/' + setupState.key)}`
-                    : d.tunnel === 'on'
-                      ? 'free, and on the tunnel'
-                      : 'free, not on the tunnel yet';
+            // Plain text, escaped once below: host words and labels come from saved hosts.
+            const note = blocked && loner
+                ? loner === service
+                    ? `${service.label} needs a name of its own, and this one has ${sharing}`
+                    : `${loner.label} is on this name and needs it to itself, so give this one a name of its own instead`
+                : blocked
+                  ? `${serviceLabel(d.usedBy)} is at the root, so give this one a name of its own instead`
+                  : mine
+                    ? `already serving this${mine.path === '/' ? '' : ` at ${mine.path}`}`
+                    : others.length
+                      ? `shared with ${sharing}, so this joins at ${service?.sharedPath ?? '/' + setupState.key}`
+                      : d.tunnel === 'on'
+                        ? 'free, and on the tunnel'
+                        : 'free, not on the tunnel yet';
 
             return `<label class="domain-choice${blocked ? ' taken' : ''}">
         <input type="radio" name="setup-domain" value="${escapeHtml(d.domain)}"${blocked ? ' disabled' : ''}>
         <span>
           <strong>${escapeHtml(d.domain)}</strong>
-          <small>${note}</small>
+          <small>${escapeHtml(note)}</small>
         </span>
       </label>`;
         })
@@ -10524,7 +10605,7 @@ function renderUpdateQueueCount() {
         badge.hidden = count === 0;
         badge.textContent = String(count);
     }
-    setNavHealth('queue', updateQueue.current ? 'warn' : 'none');
+    setNavHealth('queue', updateQueue.current || (updateQueue.held && updateQueue.pending.length) ? 'warn' : 'none');
 }
 
 function renderUpdateQueue() {
@@ -10532,7 +10613,12 @@ function renderUpdateQueue() {
     if (!$('tab-queue')?.classList.contains('active')) return;
 
     const cur = updateQueue.current;
-    $('queue-current-empty').hidden = Boolean(cur);
+    const empty = $('queue-current-empty');
+    empty.dataset.idle ??= empty.textContent;
+    empty.textContent = updateQueue.held
+        ? `Waiting for ${updateQueue.held} to finish. What is lined up below starts after it.`
+        : empty.dataset.idle;
+    empty.hidden = Boolean(cur);
     $('queue-current').hidden = !cur;
     if (cur) {
         const card = $('queue-current');

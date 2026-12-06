@@ -29,6 +29,13 @@ class JobRunner extends EventEmitter {
     queue = [];
     history = [];
     #seq = 0;
+    /**
+     * What jobs must wait for besides each other: a name ('a KaChat backup') or null. Set by
+     * the server. A job asked for meanwhile is queued rather than refused, because routes save
+     * a setting before they queue the job that applies it; refusing left it saved and never
+     * applied. Whoever ends the hold calls resume().
+     */
+    holdWhile = () => null;
 
     get busy() {
         return this.current !== null && this.current.status === 'running';
@@ -84,7 +91,8 @@ class JobRunner extends EventEmitter {
         };
 
         this.queue.push({ job, fn });
-        this.emit('queued', { ...job, ahead: this.queue.length - 1, running: this.current?.name ?? null });
+        const held = this.busy ? null : this.holdWhile();
+        this.emit('queued', { ...job, ahead: this.queue.length - 1, running: this.current?.name ?? null, held });
         this.#drain();
         return job;
     }
@@ -94,7 +102,7 @@ class JobRunner extends EventEmitter {
      * again when one finishes, so the queue empties itself.
      */
     #drain() {
-        if (this.busy) return;
+        if (this.busy || this.holdWhile()) return;
         const next = this.queue.shift();
         if (!next) return;
 
@@ -146,6 +154,11 @@ class JobRunner extends EventEmitter {
                 // Whatever is next starts now, not when somebody asks again.
                 this.#drain();
             });
+    }
+
+    /** Starts what waited on holdWhile, once that has ended. */
+    resume() {
+        this.#drain();
     }
 
     /**
@@ -205,6 +218,7 @@ class JobRunner extends EventEmitter {
         const current = this.busy ? this.snapshot() : null;
         return {
             current,
+            held: current ? null : this.holdWhile(),
             pending: this.pending,
             history: this.history.map(({ id, name, status, queued, queuedAt, startedAt, finishedAt, error, lines }) => ({
                 id,
