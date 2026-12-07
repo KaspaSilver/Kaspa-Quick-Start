@@ -19,9 +19,17 @@ import { writeFileAtomic } from './store.js';
  *
  * Upstream reads all of this from the environment, so the file is an env file
  * rather than JSON, referenced by the compose service. Compose reads an
- * env_file with the same parser as .env, which turns `$NAME` and `${NAME}` in
- * an unquoted value into another variable's value and `$$` into `$`. So every
- * `$` is written as `$$` and read back as `$` (only the message can hold one).
+ * env_file with the same parser as .env, and an unquoted value is not safe in
+ * it: the value is cut at ` #` (so "Block #123" arrived as "Block"), and one
+ * that starts with a quote is read as quoted and can fail the whole file, which
+ * compose reads even with the bot switched off. So every value is written in
+ * double quotes, where compose reads `\\` as `\` and `\"` as `"`. Every
+ * backslash and quote is written that way, so compose's other escapes (`\n`,
+ * which the message uses for a line break) never come up. Inside double quotes
+ * compose still turns `$NAME` and `${NAME}` into another variable's value and
+ * `$$` into `$`, so every `$` is written as `$$` too (only the message can hold
+ * one). Files written before this are unquoted and are still read the way they
+ * were written.
  * Being an env_file also puts every value, the key included, in the
  * container's config, where `docker inspect` shows it.
  */
@@ -101,15 +109,23 @@ const ALIAS_RE = /^[A-Za-z0-9._-]{1,64}$/;
 // so it is 0600 like the file itself.
 const ENV_BAK = `${ENV_FILE}.bak`;
 
-// What compose would otherwise interpolate: see the top of this file.
-const escapeDollars = (text) => String(text).replace(/\$/g, '$$$$');
+// How a value is written and read back: see the top of this file. Double quotes, with a
+// backslash before each backslash and quote, and `$` doubled so compose does not interpolate it.
+const quoteValue = (text) => `"${String(text).replace(/[\\"]/g, '\\$&').replace(/\$/g, '$$$$')}"`;
+const unquoteValue = (text) => text.replace(/\\(.)|\$\$/g, (whole, c) => (c === undefined ? '$' : '\\"$'.includes(c) ? c : whole));
+// Unquoted values, as files written before the quoting have them.
 const unescapeDollars = (text) => String(text).replace(/\$\$/g, '$');
 
 const parseEnv = (raw) => {
     const out = {};
     for (const line of raw.split('\n')) {
         const match = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
-        if (match) out[match[1]] = unescapeDollars(match[2]);
+        if (!match) continue;
+        const value = match[2];
+        if (/^"(.*)"$/.test(value)) out[match[1]] = unquoteValue(value.slice(1, -1));
+        // Single quotes are literal to compose; the panel never writes them, but a hand edit might.
+        else if (/^'(.*)'$/.test(value)) out[match[1]] = value.slice(1, -1);
+        else out[match[1]] = unescapeDollars(value);
     }
     return out;
 };
@@ -236,6 +252,11 @@ export function messageProblems(message) {
     if (text.replace(/\{[^{}]*\}/g, '').match(/[{}]/)) {
         problems.push('There is a { or } on its own. Braces are only for placeholders.');
     }
+    // Line breaks are stored as \n, and a tab is kept as it is, but any other control
+    // character would not survive the settings file the bot reads it from.
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+        problems.push('The message has an invisible control character in it. Type it again without pasting.');
+    }
 
     return problems;
 }
@@ -302,14 +323,19 @@ export function writeConfig(input) {
 
 /** Writes the env file, 0600, from a plain object. The one place that does it. */
 function writeEnvFile(values) {
+    const entries = Object.entries(values).filter(([, value]) => value !== undefined && value !== null);
     const body =
         '# Written by the Kaspa Quick Start panel. Contains a wallet key.\n' +
         '# Edits here are overwritten the next time the KaChat Bot tab is saved.\n' +
-        Object.entries(values)
-            .filter(([, value]) => value !== undefined && value !== null)
-            .map(([name, value]) => `${name}=${escapeDollars(value)}`)
-            .join('\n') +
+        entries.map(([name, value]) => `${name}=${quoteValue(value)}`).join('\n') +
         '\n';
+    // Every value must read back as it was given. One that does not (a line break that got
+    // past the checks, say) would reach the bot changed or break the file for compose, so
+    // nothing is written and the old file stays.
+    const back = parseEnv(body);
+    for (const [name, value] of entries) {
+        if (back[name] !== String(value)) throw new Error(`The bot setting ${name} has characters the settings file cannot hold. Nothing was saved.`);
+    }
 
     // Replaced whole by temp file + rename, never emptied in place: a full disk
     // would otherwise leave it empty and the wallet key gone (audit #3). Safe

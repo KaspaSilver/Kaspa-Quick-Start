@@ -15,6 +15,8 @@
  * port is never published on the host.
  */
 
+import { once } from 'node:events';
+
 import { readEnvFile } from './store.js';
 
 const ADMIN_ORIGIN = process.env.KACHAT_ADMIN_ORIGIN || 'http://kachat-app:3081';
@@ -52,6 +54,15 @@ const SAFE_HEADERS = {
 /** Ours instead of the indexer's, or never passed on: the indexer has no cookie to set here. */
 const REPLACED = new Set(['content-type', 'content-security-policy', 'x-content-type-options', 'set-cookie', 'set-cookie2']);
 
+// How long to wait for the indexer to start answering. Not for the whole answer: a large chat
+// export streams for longer than that, and was cut off half way (audit S8). These few answer
+// only once the work is done (an import read in full, a purge or reindex), so they get longer.
+const HEADERS_MS = 120_000;
+const SLOW_HEADERS_MS = 30 * 60_000;
+const SLOW = /^\/api\/(chat-export|chat-import|chat\/purge|word-filter\/purge|kaposts\/reindex)(\/|$)/;
+// Once it is answering, only an indexer that sends nothing at all for this long is given up on.
+const IDLE_MS = 5 * 60_000;
+
 const adminToken = () => String(readEnvFile().KACHAT_ADMIN_TOKEN || '').trim();
 
 export const handle = (req, res, url) => proxy(req, res, url, MOUNT, ADMIN_ORIGIN);
@@ -77,6 +88,8 @@ async function proxy(req, res, url, mount, origin) {
         body = Buffer.concat(chunks);
     }
 
+    const abort = new AbortController();
+    let timer = setTimeout(() => abort.abort(new Error('timed out')), SLOW.test(target) ? SLOW_HEADERS_MS : HEADERS_MS);
     let response;
     try {
         response = await fetch(upstream, {
@@ -91,15 +104,17 @@ async function proxy(req, res, url, mount, origin) {
             },
             body,
             redirect: 'manual',
-            signal: AbortSignal.timeout(120_000),
+            signal: abort.signal,
         });
     } catch (err) {
+        clearTimeout(timer);
         // A shape the panel can read, so every KaChat screen can say "not
         // running yet" rather than failing to parse an error page.
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', ...SAFE_HEADERS });
         res.end(JSON.stringify({ error: `The K-Digital-Freedom-Indexer is not answering: ${err.message}`, unreachable: true }));
         return;
     }
+    clearTimeout(timer);
 
     const headers = {};
     for (const [key, value] of response.headers) {
@@ -114,11 +129,25 @@ async function proxy(req, res, url, mount, origin) {
 
     res.writeHead(response.status, headers);
     if (response.body) {
+        // The browser gone (a download cancelled): stop reading, so the indexer stops sending.
+        res.on('close', () => !res.writableFinished && abort.abort(new Error('the browser went away')));
         const reader = response.body.getReader();
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            res.write(Buffer.from(value));
+        try {
+            for (;;) {
+                timer = setTimeout(() => abort.abort(new Error('the indexer stopped sending')), IDLE_MS);
+                const { done, value } = await reader.read();
+                clearTimeout(timer);
+                if (done) break;
+                // Waits for the browser to take it, so a large export is not held in memory.
+                if (!res.write(Buffer.from(value))) await Promise.race([once(res, 'drain'), once(res, 'close')]);
+            }
+        } catch {
+            clearTimeout(timer);
+            // Cut, not ended: the headers are gone, and an answer ended normally here would
+            // hand the browser half an export as if it were the whole file. A cut connection
+            // is what makes the download fail, and say so.
+            res.destroy();
+            return;
         }
     }
     res.end();

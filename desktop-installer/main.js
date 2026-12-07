@@ -36,7 +36,26 @@ function send(channel, payload) {
   }
 }
 
-app.whenReady().then(() => {
+// One copy of the app at a time. A second one could start a second install over the first
+// (whose window may already be closed), and its sweep of old output folders could delete
+// the first one's result before the first had read it. Opening the app again brings the
+// running one forward instead.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    } else if (app.isReady()) {
+      createWindow();
+    }
+  });
+  app.whenReady().then(start);
+}
+
+function start() {
   createWindow();
 
   const stream = {
@@ -61,7 +80,7 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
-});
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

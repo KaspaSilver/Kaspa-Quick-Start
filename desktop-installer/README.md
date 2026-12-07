@@ -20,6 +20,15 @@ Docker is installed automatically if missing, via the script's own logic
 (winget / Docker Desktop dmg / apt). Docker's own installer dialogs still appear;
 on Windows a first-time WSL2 setup may need a reboot.
 
+## Requirements
+
+- **To run the app:** macOS 12 (Monterey) or later, since Electron 45 supports
+  nothing older; Windows 10 or 11; a Debian or Ubuntu family Linux for the .deb.
+- **To build it:** Node 22.12 or later (Electron 45's npm packages require it;
+  `engines` in `package.json` says so). Electron 45 has not been built with
+  electron-builder 25.1.8 yet, so check the first build's artifacts on each
+  system before a release.
+
 ## Develop
 
 ```bash
@@ -81,10 +90,21 @@ The elevation path is the one part that must be verified on real machines:
   doesn't yet have Docker Desktop.
 - **Windows:** `Start-Process -Verb RunAs` (UAC) runs `install.ps1 -Yes -Dir <the
   user's folder>`, so someone else's admin password still installs into this
-  user's profile.
+  user's profile. The elevated command is kept short (about 1,250 characters;
+  `node scripts/windows-launch.mjs` checks it), because ShellExecuteEx may cut
+  what it passes on at about 2,048: making the output folder and leaving the
+  result are done by the scripts' own `-OutDir` / `-ExitCode` parameters. The
+  scripts refuse a stack folder with a junction or symbolic link anywhere in it
+  (an administrator would write or delete through it), and delete folders
+  without entering links.
 
 On every system the elevated side writes its output to a log file the app tails,
-never to a pipe, so closing the window does not stop an install. The log and the
+never to a pipe, so closing the window does not stop an install. Only one copy of
+the app runs at a time, and it will not start a second install while one it
+started earlier is still running (its output folder is still root's, or the
+administrators' with no result in it, and its log has moved in the last half
+hour). The scripts also lock the stack folder (`.kqs-lock`), so a terminal run
+and an app run cannot overlap either. The log and the
 result file live in a folder the elevated side makes for itself (`/tmp/kqs-out-*`,
 or `%ProgramData%\kqs-out-*` on Windows), which only this user can read. The app
 deletes it after a clean run; after a failure it stays until the next run, and

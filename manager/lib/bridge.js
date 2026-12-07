@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONF_DIR } from './paths.js';
+import { BRIDGE_MOUNT_DIR, CONF_DIR } from './paths.js';
 import { ports } from './kaspad-args.js';
 import { readJson, writeJson, loadTestnetNodeConfig, readEnvFile, writeFileAtomic } from './store.js';
 import { reservedHostPorts, loadAppsConfig } from './apps.js';
@@ -206,7 +206,32 @@ export function writeBridgeFiles(bridgeCfg, nodeCfg) {
     // not all of them are guaranteed to run after ensureDirs().
     fs.mkdirSync(CONF_DIR, { recursive: true });
     writeFileAtomic(BRIDGE_CONFIG_FILE, renderBridgeYaml(bridgeCfg, nodeCfg));
+    mirrorBridgeFiles();
     return renderBridgePortsOverride(bridgeCfg);
+}
+
+/**
+ * Copies both bridges' config files into conf/bridge/, the only part of conf/ the bridge
+ * containers mount (paths.js BRIDGE_MOUNT_DIR). Both on every write, so a copy that predates
+ * this is there too; mainnet's is written at every panel start. Only a changed copy is rewritten.
+ */
+export function mirrorBridgeFiles() {
+    for (const source of [BRIDGE_CONFIG_FILE, BRIDGE_TESTNET_CONFIG_FILE]) {
+        let body;
+        try {
+            body = fs.readFileSync(source);
+        } catch {
+            continue; // not written yet
+        }
+        const copy = path.join(BRIDGE_MOUNT_DIR, path.basename(source));
+        let current = null;
+        try {
+            current = fs.readFileSync(copy);
+        } catch {
+            /* first copy */
+        }
+        if (!current || !current.equals(body)) writeFileAtomic(copy, body);
+    }
 }
 
 /**
@@ -222,6 +247,7 @@ export function writeTestnetBridgeFiles(bridgeCfg) {
         BRIDGE_TESTNET_CONFIG_FILE,
         renderBridgeYaml(bridgeCfg, nodeCfg, { nodeHost: 'kaspad-testnet', stratumOffset: TESTNET_STRATUM_OFFSET }),
     );
+    mirrorBridgeFiles();
     const published = bridgeCfg.instances
         .filter((i) => i.publish)
         .map((i) => i.stratumPort + TESTNET_STRATUM_OFFSET);

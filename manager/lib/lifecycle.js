@@ -4,6 +4,7 @@ import { FIRMWARE_DIR, uninstall as uninstallKassigner } from './kassigner.js';
 import { renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
 import { loadTestnetNodeConfig, updateEnvFile } from './store.js';
 import { loadBridgeConfig, writeTestnetBridgeFiles } from './bridge.js';
+import { forgetNextcloudBaseImages, nextcloudBaseImages } from './apps.js';
 import * as cpuminer from './cpuminer.js';
 import * as cloudflare from './cloudflare.js';
 
@@ -108,8 +109,12 @@ export const UNITS = {
         primary: 'kaspa-node-nextcloud',
         volumes: ['kaspa-node-nextcloud-data', 'kaspa-node-nextcloud-db-data'],
         // With the images it was built on: nextcloud:stable and each nextcloud:<major> an
-        // update stepped through (apps.nextcloudBuildTag), about 1 GB each.
-        images: ['kaspa-one-click/nextcloud', 'nextcloud'],
+        // update stepped through (apps.nextcloudBuildTag), about 1 GB each. Those by name,
+        // not every nextcloud image on the machine: another project may use one (audit S4).
+        get images() {
+            return ['kaspa-one-click/nextcloud', ...nextcloudBaseImages()];
+        },
+        imagesRemoved: (removed) => forgetNextcloudBaseImages(removed),
         buildable: ['nextcloud'],
         // Which major the data was stepped to. With the data gone, a new install starts on stable.
         dataEnv: { NEXTCLOUD_TAG: '' },
@@ -481,7 +486,8 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
 
     for (const image of unit.images) {
         // Tagged by ref or version, so every tag of ours goes, and nothing that
-        // is not ours is touched. A base image (nextcloud) may be shared with
+        // is not ours is touched. A base image (nextcloud:stable, a step tag) is
+        // named with its tag, so only that one is listed; it may be shared with
         // something else on the machine: the check below and Docker's own
         // refusal keep it then.
         const { stdout } = await docker(['images', '--format', '{{.Repository}}:{{.Tag}}', image], {
@@ -506,6 +512,7 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
         }
     }
 
+    unit.imagesRemoved?.(removed.images);
     if (!keepData && unit.dataEnv) updateEnvFile(unit.dataEnv);
 
     onLine(

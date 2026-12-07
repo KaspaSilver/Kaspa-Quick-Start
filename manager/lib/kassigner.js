@@ -773,6 +773,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // What esptool says when it refuses a locked board (Secure Boot, flash encryption, Secure
 // Download Mode), rather than failing to reach it.
 const LOCKED_RE = /Secure Boot detected|Active security features detected|not supported in Secure Download Mode/i;
+const LOCKED_BOARD =
+    'This board is locked: esptool reports Secure Download Mode or Secure Boot, burned into its eFuses ' +
+    '(the KasSigner eFuse runbook). eFuses cannot be undone, and a locked board only takes firmware signed ' +
+    "with its owner's key, which this panel cannot write. Nothing was changed on it.";
 /** Everything esptool printed, from a failed docker run. */
 const esptoolOutput = (err) => `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`;
 
@@ -832,8 +836,13 @@ async function reachBoard({ id, port, esptool, command, onLine }) {
             );
             return { port, stdout: String(stdout ?? '') };
         } catch (err) {
-            const wrong = wrongChip(esptoolOutput(err));
+            const output = esptoolOutput(err);
+            const wrong = wrongChip(output);
             if (wrong) throw new Error(wrong);
+            // A board in Secure Download Mode answers, but refuses read_mac and most other
+            // commands. That is a locked board, not one out of download mode, and trying
+            // again with a reset cannot change it (audit M1).
+            if (LOCKED_RE.test(output)) throw new Error(LOCKED_BOARD);
             onLine(`  did not answer (${lastLine(err.message)})`);
             // A reset drops the USB port; give it a moment to come back.
             await sleep(2000);

@@ -310,11 +310,36 @@ $('logout').addEventListener('click', async () => {
 
 // --- first run: set the admin password on the panel, not in the terminal ---
 
-function showFirstRun() {
+// Where the one-time setup code is (Docker Desktop only), from the last /api/session read.
+let setupCodeFile = '';
+
+function applySetupCode(file) {
+    setupCodeFile = file || '';
+    $('firstrun-code-row').hidden = !setupCodeFile;
+    $('firstrun-code').required = Boolean(setupCodeFile);
+    $('firstrun-code-file').textContent = setupCodeFile;
+}
+
+// `known`: the caller has just read /api/session, so where the code is is already set.
+function showFirstRun(known = false) {
+    const arriving = $('firstrun').classList.contains('hidden');
     $('firstrun').classList.remove('hidden');
     $('login').classList.add('hidden');
     $('app').classList.add('hidden');
     stopPolling();
+    applySetupCode(setupCodeFile);
+    // Reached from the sign-in form too (no password set since the page loaded), when the
+    // session read at load said nothing about a code: asked again, or the code field was
+    // missing and the server refused the password without it. Plain fetch: api() sends a 401
+    // back here.
+    if (arriving && !known) {
+        fetch('/api/session')
+            .then((res) => (res.ok ? res.json() : null))
+            .then((s) => {
+                if (s?.needsSetup) applySetupCode(s.setupCodeFile);
+            })
+            .catch(() => {});
+    }
 }
 
 $('firstrun-form').addEventListener('submit', async (event) => {
@@ -750,7 +775,7 @@ const SVC_LOGS = {
         testnet: [['kachat-names-testnet', 'Usernames'], ['kachat-names-db-testnet', 'postgres']],
     },
     desktop: { mainnet: [['kachat-desktop', 'K-Desktop']] },
-    bot: { mainnet: [['kachat-bot', 'kachat bot']] },
+    bot: { mainnet: [['kachat-bot', 'KaChat Bot']] },
     push: { mainnet: [['kachat-push', 'push service']], testnet: [['kachat-push-testnet', 'push service']] },
     nextcloud: {
         mainnet: [
@@ -881,8 +906,8 @@ const TESTNET_UNIT_VALUES = new Set(Object.values(TESTNET_UNIT));
 // The current view. Read by the service renderers + switch handler so one set of
 // controls drives mainnet or testnet depending on it.
 let networkView = 'mainnet';
-// See viewSwitched(). Here, not with it: applyNetworkView runs at load, before that is reached.
-let viewSwitch = null;
+// See untilViewSwitch(). Here, not with it: applyNetworkView runs at load, before that is reached.
+const viewWaiters = new Set();
 const effectiveService = (key) => (networkView === 'testnet' && TESTNET_UNIT[key] ? TESTNET_UNIT[key] : key);
 
 function applyNetworkView(net) {
@@ -942,6 +967,9 @@ function applyNetworkView(net) {
 
 for (const tabBtn of document.querySelectorAll('.net-tab')) {
     tabBtn.addEventListener('click', () => {
+        // The network already on screen: a switch would throw away unsaved channel edits, a
+        // Word filter scan and update results for nothing.
+        if ((tabBtn.dataset.net === 'testnet' ? 'testnet' : 'mainnet') === networkView) return;
         applyNetworkView(tabBtn.dataset.net);
         refreshKaspadForView();
     });
@@ -977,6 +1005,10 @@ function refreshKaspadForView() {
     // A Word filter scan lists what the other indexer holds, and "Delete these" goes to the one
     // on screen: hide it, so nothing is deleted that was never shown.
     resetWordFilterScan();
+    resetTransferForView();
+    // An unsaved address or group-id list was typed for the other indexer.
+    chatsDirty.addrs = false;
+    chatsDirty.groups = false;
     if (activeSubtab('kachat')) refreshKachatPanel();
     if (activeSubtab('kachat') === 'kachat-kaplay') loadKaplay();
     if (activeSubtab('kachat') === 'kachat-profiles') loadProfiles().catch(() => {});
@@ -1644,6 +1676,14 @@ function settleQueueJob(job) {
 let queueActionsInFlight = 0;
 // How many requests have come back with a job: what Update all counts as queued.
 let queueActionJobs = 0;
+// What each job queued from here was told by the server's 'queued' event: how many are ahead
+// of it, what runs and what it is held for (a KaChat backup or restore). Fresher than the
+// queue snapshot, which can be from before a backup started or after it ended. Kept until
+// queueAction reads it, or the job starts or ends.
+const queuedSaid = new Map();
+// Jobs whose wait for a backup has been said in the overlay, so a late 'queued' event does
+// not say it twice.
+const heldSaid = new Set();
 
 async function queueAction({ title, request, onEnd, noCancel = false }) {
     const headers = { 'X-KQS-Queue': '1', 'X-KQS-Queue-Title': encodeURIComponent(title) };
@@ -1698,12 +1738,17 @@ async function queueAction({ title, request, onEnd, noCancel = false }) {
             finish(early);
         } else queueEnds.set(response.jobId, finish);
     });
-    const ahead = updateQueue.current ? 1 + updateQueue.pending.length : 0;
+    const said = queuedSaid.get(response.jobId);
+    queuedSaid.delete(response.jobId);
+    const ahead = said ? (said.running ? 1 + said.ahead : 0) : updateQueue.current ? 1 + updateQueue.pending.length : 0;
     // Jobs wait while a KaChat backup or restore runs (server.js backupHold).
-    const held = !updateQueue.current && updateQueue.held;
+    const held = said ? !said.running && said.held : !updateQueue.current && updateQueue.held;
     if (follow && pendingAction && !pendingAction.finished) {
         if (ahead) actionAppend(`Waiting: ${ahead} ahead of it in the Update Queue.`);
-        else if (held) actionAppend(`Waiting for ${held} to finish; this starts after it.`);
+        else if (held) {
+            actionAppend(`Waiting for ${held} to finish; this starts after it.`);
+            heldSaid.add(response.jobId);
+        }
         adoptActionJob(response.jobId);
     } else if (!bulkQueueing) {
         // A small log popup rather than a toast, which is easy to miss: it shows the first lines
@@ -2330,7 +2375,7 @@ function renderPorts(s) {
 
     const sw = (p, axis, on, enabled, title) =>
         `<label class="switch" title="${escapeHtml(title)}">
-           <input type="checkbox" data-port="${p.key}" data-axis="${axis}" ${on ? 'checked' : ''} ${enabled ? '' : 'disabled'}>
+           <input type="checkbox" data-port="${p.key}" data-axis="${axis}" aria-label="${escapeHtml(`${p.name}, ${axis}`)}" ${on ? 'checked' : ''} ${enabled ? '' : 'disabled'}>
            <span class="track"></span>
          </label>`;
 
@@ -3963,7 +4008,9 @@ async function refreshHost() {
     // days of a crash-looping processor behind a green tile proved. Best effort: no indexer,
     // no rows.
     try {
-        indexerServices = kachatRunning() ? ((await kachat('services')) ?? []) : [];
+        // Rejected, not dropped, on a switch: a read that never settled kept noOverlap from
+        // ever running this again, and the whole Overview stopped updating.
+        indexerServices = kachatRunning() ? ((await kachat('services', { onSwitch: 'reject' })) ?? []) : [];
     } catch {
         indexerServices = [];
     }
@@ -4595,11 +4642,14 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
         const notice = $(`${name}-update-status`) ?? $(`${name}-notice`);
         setUpdateStatus(notice, 'checking', 'Checking GitHub…');
         // The mainnet indexer's answer; landing after a switch to Testnet, it would enable
-        // Update there for the testnet indexer, which was never checked.
+        // Update there for the testnet indexer, which was never checked. Only the indexer:
+        // K-Desktop and K Nextcloud are the same app on both networks, and a switch there left
+        // "Checking GitHub…" for good.
         const view = networkView;
+        const switched = () => name === 'kachat' && networkView !== view;
         try {
             const r = await api(`/api/apps/${name}/check`);
-            if (networkView !== view) return;
+            if (switched()) return;
             $(`${name}-update`).disabled = !r.updateAvailable;
             // An app built on somebody else's image has no commits and no
             // branch, so it is described as what it is: a tag, and the image
@@ -4626,7 +4676,7 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
                 setUpdateStatus(notice, 'current', `Up to date, running the ${version} ${source} points at now (${r.shortSha}).`);
             }
         } catch (e) {
-            if (networkView === view) setUpdateStatus(notice, 'error', e.message);
+            if (!switched()) setUpdateStatus(notice, 'error', e.message);
         }
     });
 
@@ -5072,37 +5122,47 @@ class IndexerDown extends Error {}
 
 const kachatBase = () => (networkView === 'testnet' ? '/kachat-testnet/api/' : '/kachat/api/');
 
-// Settled and replaced on every network switch (signalViewSwitch, viewSwitch is declared by
-// networkView): whatever waits on the other network's answers, the indexer poll above all,
-// stops waiting.
-function viewSwitched() {
-    if (!viewSwitch) {
-        let resolve;
-        const promise = new Promise((r) => (resolve = r));
-        viewSwitch = { promise, resolve };
-    }
-    return viewSwitch.promise;
+// What a dropped read rejects with, for a caller that asked for it ({ onSwitch: 'reject' }).
+class ViewSwitched extends Error {}
+
+/**
+ * `work`, or the next network switch, whichever comes first: whatever waits on the other
+ * network's answers, the indexer poll above all, stops waiting. Each call waits on a promise
+ * of its own, dropped once it settles. One shared promise gained a reaction from every
+ * 8-second poll and kept them all until the next switch, about 6 MB over a day.
+ * (viewWaiters is declared by networkView.)
+ */
+function untilViewSwitch(work) {
+    let resolve;
+    const switched = new Promise((r) => (resolve = r));
+    viewWaiters.add(resolve);
+    return Promise.race([work, switched]).finally(() => viewWaiters.delete(resolve));
 }
 function signalViewSwitch() {
-    viewSwitch?.resolve();
-    viewSwitch = null;
+    for (const resolve of viewWaiters) resolve();
+    viewWaiters.clear();
 }
 
 /**
  * The indexer on screen. A read whose answer (or error) arrives after the network was switched
  * is dropped, never settling, so no loader draws the other network's data on this one or
- * keeps it to save there (a late channel list, Saved to the wrong indexer). Writes settle
- * as usual: whoever clicked is told how it went.
+ * keeps it to save there (a late channel list, Saved to the wrong indexer). A caller that
+ * must go on afterwards (a poller under noOverlap, which would otherwise never tick again)
+ * passes { onSwitch: 'reject' } and gets a ViewSwitched error instead. Writes settle as
+ * usual: whoever clicked is told how it went. So do downloads: an export was asked for one
+ * network and finishes for it, or its bar would spin for good.
  */
 async function kachat(path, opts = {}) {
     const base = kachatBase();
-    const read = (opts.method ?? 'GET') === 'GET';
+    const read = (opts.method ?? 'GET') === 'GET' && !opts.raw;
     const dropped = () => read && kachatBase() !== base;
+    const drop = () =>
+        opts.onSwitch === 'reject' ? Promise.reject(new ViewSwitched('The network was switched.')) : new Promise(() => {});
     try {
         const out = await kachatAt(base, path, opts);
-        return dropped() ? new Promise(() => {}) : out;
+        return dropped() ? drop() : out;
     } catch (e) {
-        if (dropped()) return new Promise(() => {});
+        if (dropped()) return drop();
         throw e;
     }
 }
@@ -5133,8 +5193,11 @@ async function kachatAt(base, path, { method = 'GET', body, raw = false } = {}) 
     let data = {};
     try {
         data = await res.json();
-    } catch {
-        /* empty body */
+    } catch (e) {
+        // An empty body is no answer. A body cut off by the 30-second limit is a failure: read
+        // as {}, it was a success saying "Nobody is blocked".
+        if (e?.name === 'TimeoutError') throw new Error('The indexer did not answer within 30 seconds.');
+        if (e?.name === 'AbortError') throw e;
     }
     if (!res.ok) {
         const err = new Error(data.error || res.statusText);
@@ -5661,18 +5724,25 @@ const GAME_CHANNELS = {
  * Arcade's Game rooms. False when the indexer did not answer.
  */
 async function loadChannelState() {
+    // Every write below goes to channelState, which a switch replaces with the new network's.
+    // A read answered after one is the old network's, and so is anything it would write: null
+    // tells the caller to draw nothing.
+    const view = networkView;
     let counts = {};
     let total = 0;
     try {
         const stats = await kachat('stats');
+        if (networkView !== view) return null;
         counts = Object.fromEntries((stats.bcast_by_channel || []).map((c) => [c.channel, c.count]));
         total = stats.bcast_total ?? 0;
     } catch {
         /* the list still renders; the counts are the part that is missing */
     }
+    if (networkView !== view) return null;
 
     try {
         const settings = await kachat('settings');
+        if (networkView !== view) return null;
 
         // An indexer built before this feature answers without these fields at
         // all. It still tracks the set it was built with, in code, so reporting
@@ -5697,12 +5767,11 @@ async function loadChannelState() {
                 : [...channelState.defaults];
         }
     } catch {
-        return false;
+        return networkView === view ? false : null;
     }
     // Rooms deleted from the cards are kept by the panel, not the indexer. Unreadable, nothing is
     // hidden, which only shows a deleted room again.
     if (!channelState.dirty) {
-        const view = networkView;
         try {
             const deleted = (await api(`/api/kachat/deleted-channels?net=${view}`)).channels ?? [];
             if (networkView === view) channelState.deleted = deleted;
@@ -5710,13 +5779,16 @@ async function loadChannelState() {
             /* keeps the last list read */
         }
     }
+    if (networkView !== view) return null;
     channelState.counts = counts;
     channelState.total = total;
     return true;
 }
 
 async function loadKachatBroadcasts() {
-    if (!(await loadChannelState())) {
+    const loaded = await loadChannelState();
+    if (loaded === null) return;
+    if (!loaded) {
         $('kachat-channels').innerHTML = '<p class="muted">The indexer is not answering.</p>';
         return;
     }
@@ -5741,7 +5813,9 @@ async function loadKachatBroadcasts() {
 
 /** Arcade's poll: only the channel state its Game rooms card needs. */
 async function loadKaplayRooms() {
-    if (!(await loadChannelState())) {
+    const loaded = await loadChannelState();
+    if (loaded === null) return;
+    if (!loaded) {
         $('kaplay-rooms').innerHTML = '<p class="muted">The indexer is not answering.</p>';
         for (const id of ['kaplay-rooms-off', 'kaplay-rooms-save-row', 'kaplay-rooms-note']) $(id).hidden = true;
         return;
@@ -5875,20 +5949,31 @@ function setChannelsDirty(dirty) {
 
 /** Sends the list as it now stands. No restart; the indexer picks it up. */
 async function saveChannels() {
+    // Taken before the first wait: a switch during it replaces channelState with the new
+    // network's, whose deleted rooms (often none) would then be saved there and this network's
+    // never.
+    const net = networkView;
+    const tracked = [...channelState.tracked];
+    const deleted = [...channelState.deleted];
     try {
-        await kachat('settings', { method: 'POST', body: { broadcast_channels: channelState.tracked.join('\n') } });
-        await api(`/api/kachat/deleted-channels?net=${networkView}`, { method: 'POST', body: { channels: channelState.deleted } });
+        await kachat('settings', { method: 'POST', body: { broadcast_channels: tracked.join('\n') } });
+        await api(`/api/kachat/deleted-channels?net=${net}`, { method: 'POST', body: { channels: deleted } });
+        // Saved where it was asked. The page now shows the other network, so nothing on it changes.
+        if (networkView !== net) {
+            toast(`Channels saved on ${net === 'testnet' ? 'Testnet-10' : 'Mainnet'}.`);
+            return;
+        }
         channelState.configured = true;
         setChannelsDirty(false);
         // Counted the way the page counts them: public channels on their own, the Arcade's
         // game rooms apart, so the toast matches the "N channels indexed" tag. An indexer with
         // its own Arcade switch follows every game room by that switch, whatever the list says.
-        const chats = channelState.tracked.filter((c) => !GAME_CHANNELS[c]).length;
+        const chats = tracked.filter((c) => !GAME_CHANNELS[c]).length;
         const games = channelState.kaplaySwitch
             ? $('kachat-tg-kaplay').checked
                 ? Object.keys(GAME_CHANNELS).length
                 : 0
-            : channelState.tracked.filter((c) => GAME_CHANNELS[c]).length;
+            : tracked.filter((c) => GAME_CHANNELS[c]).length;
         const parts = [];
         if (chats) parts.push(`${chats} channel${chats === 1 ? '' : 's'}`);
         if (games) parts.push(`${games} game room${games === 1 ? '' : 's'}`);
@@ -6092,13 +6177,25 @@ async function loadKachatChat(kind) {
  * The personal-indexing card, which lives on the Chats panel rather than in
  * Settings: it decides whose chats get stored, so it belongs next to them.
  */
+// Set by typing in a box, cleared by saving it (or by putting back what the indexer has): the
+// poll leaves an edited box alone after it loses focus too, or an unsaved list was reverted
+// the moment someone clicked elsewhere.
+const chatsDirty = { addrs: false, groups: false };
+$('kachat-personal-addrs').addEventListener('input', () => (chatsDirty.addrs = true));
+$('kachat-group-ids').addEventListener('input', () => (chatsDirty.groups = true));
+
+/** Fills a Chats box from the indexer unless it is being typed in or holds an unsaved edit. */
+function fillChatsBox(box, key, value) {
+    if (chatsDirty[key] && box.value.trim() === value.trim()) chatsDirty[key] = false;
+    if (document.activeElement !== box && !chatsDirty[key]) box.value = value;
+}
+
 async function loadKachatPersonal() {
     try {
         const s = await kachat('settings');
-        const box = $('kachat-personal-addrs');
         // This panel re-reads every few seconds; do not overwrite an address
-        // somebody is halfway through typing.
-        if (document.activeElement !== box) box.value = s.personal_addresses || '';
+        // somebody is halfway through typing, or has typed and not saved.
+        fillChatsBox($('kachat-personal-addrs'), 'addrs', s.personal_addresses || '');
 
         const tag = $('kachat-personal-tag');
         tag.textContent = s.personal_mode ? 'only your chats' : 'indexing everything';
@@ -6115,8 +6212,7 @@ async function loadKachatPersonal() {
 async function loadKachatGroupPersonal() {
     try {
         const s = await kachat('settings');
-        const box = $('kachat-group-ids');
-        if (document.activeElement !== box) box.value = s.personal_group_ids || '';
+        fillChatsBox($('kachat-group-ids'), 'groups', s.personal_group_ids || '');
 
         const tag = $('kachat-group-personal-tag');
         const count = (s.personal_group_ids || '').split(/\s+/).filter(Boolean).length;
@@ -6162,17 +6258,21 @@ async function loadKachatFeatures() {
     }
 }
 
-/** Settings take a partial document, so only the changed field is sent. */
-async function saveKachatSettings(patch, message) {
+/** Settings take a partial document, so only the changed field is sent. True once saved. */
+async function saveKachatSettings(patch, message, onSaved) {
     try {
         await kachat('settings', { method: 'POST', body: patch });
+        // Before the reload below, so it fills the box with what was just saved.
+        onSaved?.();
         toast(message);
         // Reload whichever panel is open: these settings are spread across
         // Chats and Settings, so refreshing one by name would miss the other.
         refreshKachatPanel();
+        return true;
     } catch (e) {
         toast(e instanceof IndexerDown ? 'The indexer is not running.' : e.message, 'bad');
         refreshKachatPanel();
+        return false;
     }
 }
 
@@ -6221,6 +6321,7 @@ function renderKachatOffline() {
         'kachat-newest-tx',
         'kachat-newest-content',
         'kachat-hour',
+        'kachat-day',
         'kachat-5m',
         'kachat-messages',
         'kachat-blocks',
@@ -6230,6 +6331,11 @@ function renderKachatOffline() {
     ]) {
         $(id).textContent = '–';
     }
+    // Back to what the page starts with: these were the other network's, or the last read
+    // before the indexer stopped.
+    $('kachat-day-detail').textContent = '';
+    $('kachat-jump-chats-sub').textContent = 'direct and group messages';
+    for (const id of ['kachat-recent-pager', 'kachat-sched-pager', 'kachat-bcast-pager']) $(id).innerHTML = '';
 }
 
 /** Loads whichever KaChat panel is on screen, and only that one. */
@@ -6274,7 +6380,7 @@ function refreshKachatPanel() {
             break;
     }
     // A switch drops the reads still out (kachat), which then never settle.
-    return Promise.race([Promise.allSettled(loads), viewSwitched()]);
+    return untilViewSwitch(Promise.allSettled(loads));
 }
 
 // ------------------------------------------------------------- translation ---
@@ -6454,6 +6560,10 @@ function setBlockTag(text, cls = '') {
     tag.className = `tag ${cls}`;
 }
 
+// Set while Block's own request runs, as timeoutAdding is for Time out: the poll's
+// loadKachatBlocklist must not re-enable the button under it.
+let blockAdding = false;
+
 async function loadKachatBlocklist() {
     const rows = $('kachat-block-rows');
     let list;
@@ -6462,11 +6572,11 @@ async function loadKachatBlocklist() {
     } catch (e) {
         const old = e.status === 404;
         setBlockTag(old ? 'needs an update' : 'unavailable', old ? 'warn' : 'off');
-        $('kachat-block-add').disabled = old;
+        $('kachat-block-add').disabled = old || blockAdding;
         rows.innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(old ? BLOCK_OLD_BUILD : e.message)}</td></tr>`;
         return;
     }
-    $('kachat-block-add').disabled = false;
+    $('kachat-block-add').disabled = blockAdding;
     setBlockTag(list.length ? `${fmtNum(list.length)} blocked` : 'none blocked', list.length ? 'warn' : '');
     rows.innerHTML = list.length
         ? list
@@ -6497,6 +6607,7 @@ $('kachat-block-add').addEventListener('click', async () => {
     }
     if (!await askConfirm(`Block ${kasShort(address)}?\n\nEverything the indexer has from this address is deleted now, and nothing it sends is indexed again until you unblock it. Deleted data does not come back when you unblock.`)) return;
     const button = $('kachat-block-add');
+    blockAdding = true;
     button.disabled = true;
     try {
         const r = await kachat('blocklist/add', { method: 'POST', body: note ? { address, note } : { address } });
@@ -6514,6 +6625,7 @@ $('kachat-block-add').addEventListener('click', async () => {
         error.textContent = e.status === 404 ? BLOCK_OLD_BUILD : e instanceof IndexerDown ? 'The indexer is not running.' : e.message;
         error.hidden = false;
     } finally {
+        blockAdding = false;
         button.disabled = false;
         loadKachatBlocklist();
     }
@@ -6886,6 +6998,7 @@ $('kachat-personal-save').addEventListener('click', () =>
     saveKachatSettings(
         { personal_addresses: $('kachat-personal-addrs').value.trim() },
         'Saved. The chat indexer is restarting.',
+        () => (chatsDirty.addrs = false),
     ),
 );
 
@@ -6905,13 +7018,21 @@ $('kachat-group-save').addEventListener('click', () => {
         entries.length
             ? `Keeping ${entries.length} group${entries.length === 1 ? '' : 's'}. The chat indexer is restarting.`
             : 'Keeping every group. The chat indexer is restarting.',
+        () => (chatsDirty.groups = false),
     );
 });
 
 // --- export and import ---
 
+// Set while an export downloads: a network switch hides this card's results, but not the one
+// still coming in.
+let kachatExporting = false;
+
 $('kachat-export').addEventListener('click', async () => {
     const bar = $('kachat-export-progress');
+    // kachat lets a download finish after a switch, so the result says which indexer it is from.
+    const net = networkView === 'testnet' ? 'Testnet-10' : 'Mainnet';
+    kachatExporting = true;
     // Phase 1: the server assembles the whole store in memory before it sends a byte, so show an
     // indeterminate bar (no value) until the response starts arriving.
     if (bar) { bar.hidden = false; bar.removeAttribute('value'); }
@@ -6940,16 +7061,17 @@ $('kachat-export').addEventListener('click', async () => {
             }
             downloadBlob(new Blob(chunks), 'kachat-chat-store.bin');
             if (bar) bar.value = 100;
-            kResult('kachat-file-result', `Exported ${kBytes(received)}.`);
+            kResult('kachat-file-result', `Exported ${kBytes(received)} from the ${net} indexer.`);
         } else {
             // Streaming unsupported: fall back to a single blob read.
             const blob = await res.blob();
             downloadBlob(blob, 'kachat-chat-store.bin');
-            kResult('kachat-file-result', `Exported ${kBytes(blob.size)}.`);
+            kResult('kachat-file-result', `Exported ${kBytes(blob.size)} from the ${net} indexer.`);
         }
     } catch (e) {
-        kResult('kachat-file-result', e instanceof IndexerDown ? 'The indexer is not running.' : e.message, true);
+        kResult('kachat-file-result', `The ${net} export failed. ${e instanceof IndexerDown ? 'The indexer is not running.' : e.message}`, true);
     } finally {
+        kachatExporting = false;
         if (bar) setTimeout(() => { bar.hidden = true; bar.removeAttribute('value'); }, 2000);
     }
 });
@@ -8853,11 +8975,17 @@ $('arcade-period').addEventListener('change', loadKaplay);
 async function loadProfiles() {
     const err = $('profiles-error');
     err.hidden = true;
+    // An answer that lands after a network switch is the other network's: the switch has
+    // already asked again for this one.
+    const view = networkView;
     try {
-        renderProfiles(await api(`/api/profiles${networkView === 'testnet' ? '?net=testnet' : ''}`));
+        const data = await api(`/api/profiles${view === 'testnet' ? '?net=testnet' : ''}`);
+        if (networkView !== view) return;
+        renderProfiles(data);
         // Keep the page on a refresh; start over when the network changed.
         await loadProfilesHistory(profilesHistory.net === networkView ? profilesHistory.page : 1);
     } catch (e) {
+        if (networkView !== view) return;
         err.textContent = e.message;
         err.hidden = false;
     }
@@ -8939,12 +9067,22 @@ let profilesHistory = { page: 1, total: 0, limit: 25, net: null };
 
 async function loadProfilesHistory(page = 1) {
     const box = $('profiles-recent');
+    const view = networkView;
     const qs = new URLSearchParams({ page: String(page) });
-    if (networkView === 'testnet') qs.set('net', 'testnet');
+    if (view === 'testnet') qs.set('net', 'testnet');
     const address = $('profiles-history-address').value.trim();
     if (address) qs.set('address', address);
-    const r = await api(`/api/profiles/history?${qs}`);
-    profilesHistory = { page: r.page || page, total: r.total || 0, limit: r.limit || 25, net: networkView };
+    let r;
+    try {
+        r = await api(`/api/profiles/history?${qs}`);
+    } catch (e) {
+        // The other network's failure is not this one's.
+        if (networkView !== view) return;
+        throw e;
+    }
+    // Drawn late, it put the other network's saves, and its page, on this one.
+    if (networkView !== view) return;
+    profilesHistory = { page: r.page || page, total: r.total || 0, limit: r.limit || 25, net: view };
     const empty = (what) => `<p class="muted">${escapeHtml(what)}</p>`;
     if (r.error) {
         box.innerHTML = empty(r.error);
@@ -9019,13 +9157,29 @@ $('profiles-refresh').addEventListener('click', () => loadProfiles().catch(() =>
 
 // ---------------------------------------------------------- automatic backup ---
 let backupPoll = null;
+// Set while this page's own Back up now or Restore request is out: the poll must not free the
+// buttons under it.
+const backupClicked = { run: false, restore: false };
+
+// Both are off while either runs: the server takes one at a time.
+function setBackupButtons(busy) {
+    if ($('backup-run')) $('backup-run').disabled = busy || backupClicked.run || backupClicked.restore;
+    if ($('backup-restore')) $('backup-restore').disabled = busy || backupClicked.run || backupClicked.restore;
+}
+
 function renderBackupStatus(s) {
     const el = $('backup-status');
     const bar = $('backup-progress');
     if (!el) return;
+    // A restore under way, started here or anywhere else, is as busy as a backup.
+    const busy = Boolean(s && (s.running || s.restoring));
+    setBackupButtons(busy);
     // Progress bar: advance through the backup's stages (step/of); indeterminate if unknown.
     if (bar) {
-        if (s && s.running) {
+        if (s && s.restoring) {
+            bar.hidden = false;
+            bar.removeAttribute('value');
+        } else if (s && s.running) {
             bar.hidden = false;
             if (s.progress && s.progress.of) bar.value = Math.floor((s.progress.step / s.progress.of) * 100);
             else bar.removeAttribute('value');
@@ -9035,7 +9189,8 @@ function renderBackupStatus(s) {
         }
     }
     let msg;
-    if (s && s.running)
+    if (s && s.restoring) msg = 'A restore is running. Backups and other changes wait until it has finished.';
+    else if (s && s.running)
         msg = s.progress ? `${s.progress.label} (step ${s.progress.step} of ${s.progress.of})` : 'Backup running…';
     else if (s && s.last && s.last.ok)
         msg = `Last backup ✓ ${new Date(s.last.at).toLocaleString()}: ${s.last.file}`;
@@ -9045,13 +9200,24 @@ function renderBackupStatus(s) {
     el.textContent = msg;
     el.hidden = false;
     // Poll while a run is in progress so the bar advances and the status settles on its own.
-    if (s && s.running && !backupPoll) {
+    // The Update Queue holds its jobs meanwhile, so it is re-read when one starts and ends: its
+    // "waiting for a KaChat backup" line would otherwise outlive the backup.
+    if (busy && !backupPoll) {
+        loadUpdateQueue();
         backupPoll = setInterval(async () => {
             try {
                 const cur = await api('/api/kachat/backup');
-                if (!cur.running) { clearInterval(backupPoll); backupPoll = null; }
+                if (!cur.running && !cur.restoring) {
+                    clearInterval(backupPoll);
+                    backupPoll = null;
+                    loadUpdateQueue();
+                }
                 renderBackupStatus(cur);
-            } catch { clearInterval(backupPoll); backupPoll = null; }
+            } catch {
+                clearInterval(backupPoll);
+                backupPoll = null;
+                setBackupButtons(false);
+            }
         }, 2500);
     }
 }
@@ -9109,14 +9275,39 @@ async function loadReindex() {
     const call = ++reindexCall;
     if (!reindexOnScreen()) return;
     try {
-        const running = renderReindex(await kachat('kaposts/reindex'));
+        // Rejected on a switch rather than dropped, which ended this 3-second poll for good;
+        // resetTransferForView starts it again for the network now on screen.
+        const status = await kachat('kaposts/reindex', { onSwitch: 'reject' });
+        if (call !== reindexCall) return;
+        const running = renderReindex(status);
         // Checked again after the wait: the sub-tab may have been left while it was out.
-        if (running && call === reindexCall && reindexOnScreen()) {
+        if (running && reindexOnScreen()) {
             reindexTimer = setTimeout(() => loadReindex().catch(() => {}), 3000);
         }
     } catch (e) {
+        if (e instanceof ViewSwitched || call !== reindexCall) return;
         $('kachat-reindex-state').textContent = e instanceof IndexerDown ? 'The indexer is not running.' : e.message;
     }
+}
+
+/**
+ * A network switch: the reindex state and the Move-store and Backfill results belong to the
+ * other indexer. Cleared, and the reindex re-read for this one if its card is on screen. An
+ * export still downloading keeps its result: it says which network it is from.
+ */
+function resetTransferForView() {
+    clearTimeout(reindexTimer);
+    reindexTimer = null;
+    // A poll still out for the other indexer neither draws nor re-arms.
+    reindexCall += 1;
+    reindexSeen = { key: '', at: 0 };
+    $('kachat-reindex').disabled = false;
+    $('kachat-reindex-retry').hidden = true;
+    $('kachat-reindex-state').textContent = '';
+    $('kachat-reindex-result').hidden = true;
+    if (!kachatExporting) $('kachat-file-result').hidden = true;
+    $('kachat-import-result').hidden = true;
+    loadReindex().catch(() => {});
 }
 
 $('kachat-reindex-retry')?.addEventListener('click', async () => {
@@ -9194,16 +9385,21 @@ $('backup-save')?.addEventListener('click', async () => {
 $('backup-run')?.addEventListener('click', async () => {
     const el = $('backup-status'); el.hidden = false;
     // Held while the request runs, so a second click cannot start a second backup.
-    const button = $('backup-run');
-    button.disabled = true;
+    backupClicked.run = true;
+    setBackupButtons(true);
+    let started = false;
     try {
         await api('/api/kachat/backup/run', { method: 'POST' });
-        el.textContent = 'Backup started… (a full run can take a while)';
-        renderBackupStatus({ running: true });
+        started = true;
     } catch (e) {
         el.textContent = `Could not start backup: ${e.message}`;
     } finally {
-        button.disabled = false;
+        backupClicked.run = false;
+        setBackupButtons(Boolean(backupPoll));
+    }
+    if (started) {
+        renderBackupStatus({ running: true });
+        el.textContent = 'Backup started… (a full run can take a while)';
     }
 });
 $('backup-restore')?.addEventListener('click', async () => {
@@ -9211,9 +9407,12 @@ $('backup-restore')?.addEventListener('click', async () => {
     if (!p) return;
     if (!await askConfirm(`Restore OVERWRITES the current Posts database and re-imports the chat store from:\n${p}\n\nContinue?`)) return;
     const el = $('backup-status'); el.hidden = false; el.textContent = 'Restoring… do not close this page.';
-    // A restore runs for as long as the request does; a second click would start another over it.
-    const button = $('backup-restore');
-    button.disabled = true;
+    // A restore runs for as long as the request does; a second click, or Back up now, would
+    // start another over it.
+    backupClicked.restore = true;
+    setBackupButtons(true);
+    // The Update Queue holds its jobs while it runs.
+    loadUpdateQueue();
     try {
         await api('/api/kachat/backup/restore', { method: 'POST', body: { path: p } });
         el.textContent = 'Restore complete.';
@@ -9221,7 +9420,9 @@ $('backup-restore')?.addEventListener('click', async () => {
         // The server may already say "Restore failed"; it is not said twice.
         el.textContent = /^restore failed/i.test(e.message) ? e.message : `Restore failed: ${e.message}`;
     } finally {
-        button.disabled = false;
+        backupClicked.restore = false;
+        setBackupButtons(Boolean(backupPoll));
+        loadUpdateQueue();
     }
 });
 
@@ -9478,6 +9679,8 @@ async function loadNames() {
                   : '',
         );
     } catch {
+        // The other network's failure: the switch has already asked again for this one.
+        if (networkView !== view) return;
         if (tag) {
             tag.textContent = 'not running';
             tag.className = 'tag off';
@@ -10510,6 +10713,8 @@ function connectJobs() {
     });
     jobStream.addEventListener('start', (event) => {
         const job = JSON.parse(event.data);
+        queuedSaid.delete(job.id);
+        heldSaid.delete(job.id);
         loadUpdateQueue();
         pushJobLine(`\n> ${job.name}`);
         if (job.queued) {
@@ -10535,9 +10740,24 @@ function connectJobs() {
     // between a queue and a click that appeared to do nothing.
     jobStream.addEventListener('queued', (event) => {
         const job = JSON.parse(event.data);
+        // The server's word on the hold, as of now; the queue read below follows.
+        updateQueue.held = job.held ?? null;
         loadUpdateQueue();
-        // queueAction has already said where it went.
-        if (job.queued) return;
+        if (job.queued) {
+            queuedSaid.set(job.id, { ahead: job.ahead ?? 0, running: job.running ?? null, held: job.held ?? null });
+            // Usually ahead of the answer to the request, so queueAction reads it. Behind it,
+            // queueAction went by the snapshot: put the popup or overlay right.
+            if (job.held && !job.running) {
+                const waiting = `waiting for ${job.held} to finish`;
+                if (queuePeek.is(job.id)) queuePeek.state(waiting);
+                if (pendingAction?.jobId === job.id && !heldSaid.has(job.id)) {
+                    actionAppend(`Waiting for ${job.held} to finish; this starts after it.`);
+                    heldSaid.add(job.id);
+                }
+            }
+            // queueAction has already said where it went.
+            return;
+        }
         if (job.ahead === 0 && !job.running) return;
         const waiting = `Waiting for ${job.running ?? 'the job running now'} to finish first.`;
         // If this is the overlay's own job, it belongs in its log rather than
@@ -10559,6 +10779,8 @@ function connectJobs() {
     });
     jobStream.addEventListener('end', (event) => {
         const job = JSON.parse(event.data);
+        queuedSaid.delete(job.id);
+        heldSaid.delete(job.id);
         loadUpdateQueue();
         queuePeek.ended(job);
         settleQueueJob(job);
@@ -10901,10 +11123,8 @@ api('/api/session')
         needsSetup = Boolean(s.needsSetup);
         if (s.needsSetup) {
             // Docker Desktop: the first password also takes the one-time code from the stack folder.
-            $('firstrun-code-row').hidden = !s.setupCodeFile;
-            $('firstrun-code').required = Boolean(s.setupCodeFile);
-            $('firstrun-code-file').textContent = s.setupCodeFile || '';
-            showFirstRun();
+            applySetupCode(s.setupCodeFile);
+            showFirstRun(true);
         } else if (s.authenticated) {
             showApp();
             loadServices().catch(() => {});
@@ -11388,11 +11608,20 @@ function showPanelUpdateOverlay(repo, ref, baseAt) {
 // the node, its chain data and the panel in one go.
 const TEARDOWN_PHRASE = 'DELETE EVERYTHING';
 
-$('global-teardown-confirm').addEventListener('input', (event) => {
-    $('global-teardown-btn').disabled = event.target.value.trim() !== TEARDOWN_PHRASE;
+// The phrase and the password: a session alone (a browser left signed in) is not enough.
+function syncTeardownButton() {
+    $('global-teardown-btn').disabled =
+        $('global-teardown-confirm').value.trim() !== TEARDOWN_PHRASE || !$('global-teardown-password').value;
+}
+$('global-teardown-confirm').addEventListener('input', syncTeardownButton);
+$('global-teardown-password').addEventListener('input', () => {
+    $('global-teardown-error').hidden = true;
+    syncTeardownButton();
 });
 
 $('global-teardown-btn').addEventListener('click', async () => {
+    const error = $('global-teardown-error');
+    error.hidden = true;
     let wallets = [];
     try {
         ({ wallets } = await api('/api/system/teardown/wallets'));
@@ -11410,6 +11639,7 @@ $('global-teardown-btn').addEventListener('click', async () => {
     if (!await askConfirm(`Remove the node, all its data and this panel?\n\nThis cannot be undone. Docker itself stays installed.${walletNote}`)) return;
 
     $('global-teardown-btn').disabled = true;
+    const password = $('global-teardown-password').value;
     const job = await runAction({
         key: null,
         title: 'Removing everything',
@@ -11418,11 +11648,19 @@ $('global-teardown-btn').addEventListener('click', async () => {
             'It cannot be cancelled: half a teardown leaves a stack with nothing left to finish taking it apart.',
         cancellable: false,
         terminal: true,
-        request: () => api('/api/system/teardown', { method: 'POST', body: { confirm: TEARDOWN_PHRASE, walletsOk: true } }),
+        request: () =>
+            api('/api/system/teardown', { method: 'POST', body: { confirm: TEARDOWN_PHRASE, walletsOk: true, password } }).catch(
+                (e) => {
+                    // Said beside the box too, where it is retyped: a wrong password, say.
+                    error.textContent = e.message;
+                    error.hidden = false;
+                    throw e;
+                },
+            ),
     });
-    // Only reached when it never started -- the phrase was wrong, or docker
+    // Only reached when it never started -- the phrase or the password was wrong, or docker
     // refused to launch the container that does the removing.
-    if (!job?.ok) $('global-teardown-btn').disabled = false;
+    if (!job?.ok) syncTeardownButton();
 });
 
 // --- installable web app ---------------------------------------------------

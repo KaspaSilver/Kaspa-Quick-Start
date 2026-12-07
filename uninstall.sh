@@ -137,6 +137,48 @@ is_kqs_dir() {
         && grep -qE 'kaspa-node|kaspa-one-click' "$1/docker-compose.yml" 2>/dev/null
 }
 
+# One install or uninstall at a time in a folder, as install.sh does it (see its
+# lock_stack_dir): the same lock, so neither runs while the other is still going.
+STACK_LOCK=.kqs-lock
+LOCK_HELD=""
+
+lock_owner_alive() {
+    case "$1" in "" | *[!0-9]*) return 1 ;; esac
+    if [ -n "$2" ]; then
+        [ "$(ps -p "$1" -o lstart= 2>/dev/null || true)" = "$2" ]
+        return
+    fi
+    kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+}
+
+lock_stack_dir() {
+    local lock="$STACK_DIR/$STACK_LOCK" pid started
+    if ! mkdir "$lock" 2>/dev/null; then
+        pid="$(sed -n 1p "$lock/pid" 2>/dev/null || true)"
+        started="$(sed -n 2p "$lock/pid" 2>/dev/null || true)"
+        if lock_owner_alive "$pid" "$started" \
+           || { [ -z "$pid" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin -2 2>/dev/null)" ]; }; then
+            warn "Another install or uninstall is still running in $STACK_DIR. Wait for it to finish, then run this again."
+            exit 1
+        fi
+        warn "Clearing a lock left by an earlier run that stopped ($lock)."
+        rm -rf "$lock" 2>/dev/null || { [ -n "$SUDO" ] && $SUDO rm -rf "$lock"; } || true
+        if ! mkdir "$lock" 2>/dev/null; then
+            warn "Could not take the lock $lock. If no other install or uninstall is running, delete it and run this again."
+            exit 1
+        fi
+    fi
+    LOCK_HELD="$lock"
+    trap release_lock EXIT
+    { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$lock/pid" 2>/dev/null || true
+}
+
+release_lock() {
+    [ -n "$LOCK_HELD" ] || return 0
+    case "$(sed -n 1p "$LOCK_HELD/pid" 2>/dev/null || true)" in "$$" | "") rm -rf "$LOCK_HELD" 2>/dev/null || true ;; esac
+    LOCK_HELD=""
+}
+
 # ------------------------------------------------------------------- main ----
 
 # Everything that acts is in main, called from the script's last line, so a
@@ -155,6 +197,10 @@ else
 fi
 
 confirm "Proceed?" || { echo "Nothing was removed."; exit 0; }
+
+# Only in an install's own folder: --dir can name any folder, and nothing is made in one
+# that is not an install. Deleting the folder below takes the lock with it.
+if [ -d "$STACK_DIR" ] && is_kqs_dir "$STACK_DIR"; then lock_stack_dir; fi
 
 # ------------------------------------------------------------- containers ----
 
@@ -210,14 +256,17 @@ else
     done < <(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^kaspa-(one-click|quick-start)/' || true)
 
     if [ "$KEEP_BASE_IMAGES" = "0" ]; then
-        # Images the stack pulled: the ones it runs as they are, and the bases its own
-        # images are built on (Nextcloud's by major version, one per update step). All
-        # of this stack's containers are gone by now, so a container still on one of
-        # these (or on an image built from it, which --filter ancestor also matches)
-        # belongs to another project, and the image stays. One that only another
-        # project's Dockerfile starts from, with none of its containers on it, goes
-        # too; that project pulls it again on its next build.
+        # Images the stack pulled: the ones it runs as they are, the bases its own
+        # images are built on (Nextcloud's by major version, one per update step), and
+        # two that older installs pulled (certbot, Nextcloud's imaginary). All of this
+        # stack's containers are gone by now, so a container still on one of these
+        # belongs to another project, and the image stays. --filter ancestor does not
+        # see containers of an image built FROM one of these, since BuildKit and the
+        # containerd store record no parent. Removing the base then takes nothing
+        # from that image (the layers it shares stay with it), and that project pulls
+        # the base again on its next build.
         for image in libretranslate/libretranslate:latest nextcloud:stable \
+                     certbot/certbot:latest nextcloud/aio-imaginary:latest \
                      $(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
                          | grep -E '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' || true) \
                      nginx:1.27-alpine cloudflare/cloudflared:2026.10.2 \
@@ -252,6 +301,8 @@ else
     d network rm kaspa-node-net >/dev/null 2>&1 && ok "removed network kaspa-node-net" || true
     # The NFC helper's own network, made by the panel rather than compose.
     d network rm kaspa-node-nfc >/dev/null 2>&1 && ok "removed network kaspa-node-nfc" || true
+    # Tunnel & domains' own network between nginx and the tunnel connector.
+    d network rm kaspa-node-tunnel >/dev/null 2>&1 && ok "removed network kaspa-node-tunnel" || true
 
     # The build cache is left alone. Docker cannot tell which of it this stack made:
     # it carries no project label, and `docker builder prune` takes every other

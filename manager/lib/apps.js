@@ -677,19 +677,55 @@ const ncMajor = (text, re) => {
 };
 
 /**
- * The major version Nextcloud's data is on, read from version.php in its volume, so it is
- * the same whether Nextcloud runs, is stopped or crash-loops. null with no data yet.
+ * The major version Nextcloud's data is on, read from its volume, so it is the same whether
+ * Nextcloud runs, is stopped or crash-loops. null with no data yet.
+ *
+ * config.php's 'version' first: it is what `occ upgrade` moves forward once it has finished,
+ * and what Nextcloud compares the new code against. version.php is the code's own version, and
+ * the entrypoint copies the new one in before the upgrade runs, so after a failed upgrade it
+ * claimed a major the data never reached and the next step skipped one (audit M2). version.php
+ * only when config.php has no version (an install that never finished setting up).
  */
 async function nextcloudDataMajor() {
     const exists = await docker(['volume', 'inspect', NEXTCLOUD_VOLUME], { timeoutMs: 30_000 }).then(() => true, () => false);
     if (!exists) return null;
     const r = await docker(
-        ['run', '--rm', '--network', 'none', '-v', `${NEXTCLOUD_VOLUME}:/d:ro`, '--entrypoint', 'sh', READER_IMAGE, '-c', 'cat /d/version.php 2>/dev/null; true'],
+        [
+            'run', '--rm', '--network', 'none', '-v', `${NEXTCLOUD_VOLUME}:/d:ro`, '--entrypoint', 'sh', READER_IMAGE, '-c',
+            'cat /d/config/config.php 2>/dev/null; echo; echo ==KQS-VERSION-PHP==; cat /d/version.php 2>/dev/null; true',
+        ],
         { timeoutMs: 60_000 },
     ).catch((e) => {
         throw new Error(`Could not read which Nextcloud version its data is on, so nothing was built: ${e.message}`);
     });
-    return ncMajor(r.stdout, /\$OC_VersionString\s*=\s*'(\d+)\./);
+    const [config = '', code = ''] = String(r.stdout ?? '').split('==KQS-VERSION-PHP==');
+    return ncMajor(config, /['"]version['"]\s*=>\s*['"](\d+)\./) ?? ncMajor(code, /\$OC_VersionString\s*=\s*'(\d+)\./);
+}
+
+/**
+ * The nextcloud:<major> images a build here stepped through (nextcloudBuildTag), kept in .env so
+ * that uninstalling removes those and nextcloud:stable, and not every nextcloud image on the
+ * machine (audit S4): another project may use one. The tag the data is on now is included, for
+ * an install that stepped before this list was kept.
+ */
+const NC_STEP_TAGS_KEY = 'NEXTCLOUD_STEP_TAGS';
+const NC_STEP_RE = /^\d{1,3}$/;
+function nextcloudStepTags() {
+    const env = readEnvFile();
+    const tags = String(env[NC_STEP_TAGS_KEY] ?? '').split(',').map((t) => t.trim());
+    tags.push(String(env.NEXTCLOUD_TAG ?? '').trim());
+    return [...new Set(tags.filter((t) => NC_STEP_RE.test(t)))];
+}
+
+/** The base images this stack's Nextcloud was built on: what uninstall may remove. */
+export const nextcloudBaseImages = () => ['nextcloud:stable', ...nextcloudStepTags().map((t) => `nextcloud:${t}`)];
+
+/** Forgets the step tags whose images were removed (lifecycle's uninstall, by image name). */
+export function forgetNextcloudBaseImages(removed) {
+    const gone = new Set(removed.filter((i) => i.startsWith('nextcloud:')).map((i) => i.slice('nextcloud:'.length)));
+    if (!gone.size) return;
+    const keep = String(readEnvFile()[NC_STEP_TAGS_KEY] ?? '').split(',').map((t) => t.trim()).filter((t) => NC_STEP_RE.test(t) && !gone.has(t));
+    updateEnvFile({ [NC_STEP_TAGS_KEY]: keep.join(',') });
 }
 
 /**
@@ -719,7 +755,8 @@ export async function nextcloudBuildTag(onLine = () => {}) {
             onLine(`Nextcloud ${installed} cannot go straight to ${stable}: it upgrades one major version at a time. This update takes it to ${tag}; press Update again afterwards for the next one.`);
         }
     }
-    updateEnvFile({ NEXTCLOUD_TAG: tag === 'stable' ? '' : tag });
+    const steps = tag === 'stable' ? {} : { [NC_STEP_TAGS_KEY]: [...new Set([...nextcloudStepTags(), tag])].join(',') };
+    updateEnvFile({ NEXTCLOUD_TAG: tag === 'stable' ? '' : tag, ...steps });
     return tag;
 }
 

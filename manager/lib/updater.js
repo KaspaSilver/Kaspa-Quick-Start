@@ -1,4 +1,4 @@
-import { compose, containerState, imageVersion, KASPAD_CONTAINER, BRIDGE_CONTAINER } from './dockerctl.js';
+import { compose, containerState, docker, imageVersion, KASPAD_CONTAINER, BRIDGE_CONTAINER } from './dockerctl.js';
 import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig } from './store.js';
 import { rpc, rpcTestnet } from './rpc.js';
 import { loadBridgeConfig } from './bridge.js';
@@ -183,6 +183,25 @@ async function nodeState(container) {
     return state;
 }
 
+/**
+ * Whether a recreate that was cancelled or failed partway still left the node on the old image.
+ * `compose up --force-recreate` removes the old container and creates the new one from the new
+ * image before it is done, so a cancel or a failure after that leaves the node on the new
+ * version. Putting the old pin back then made the next recreate quietly downgrade it (audit S2).
+ * Only a container that is still there and was created from another tag is the old node. One
+ * that is gone was removed by the recreate, and the new image it would come back from is built.
+ * Read outside the job: after a cancel, the job's own docker calls are refused.
+ */
+async function stillOnOldImage(container, version) {
+    try {
+        const { stdout } = await jobContext.exit(() => docker(['inspect', '--format', '{{.Config.Image}}', container], { timeoutMs: 30_000 }));
+        return !stdout.trim().endsWith(`:${version}`);
+    } catch (err) {
+        if (/no such (object|container)/i.test(`${err.stderr || ''} ${err.message || ''}`)) return false;
+        return true; // Docker did not answer: put back the pin the node was last started with, as before
+    }
+}
+
 export async function applyUpdate(version, onLine = () => {}, { testnet = false } = {}) {
     if (!TAG_RE.test(version)) throw new Error(`Refusing to install "${version}": not a release tag.`);
     if (testnet) return applyTestnetUpdate(version, onLine);
@@ -193,8 +212,9 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
     updateEnvFile({ KASPAD_VERSION: version });
 
     // Once the node runs the new image, or is stopped and will boot from it, the new pin is
-    // right whatever happens after.
+    // right whatever happens after. `recreating` is the stretch in between: see stillOnOldImage.
     let applied = false;
+    let recreating = false;
     try {
         onLine('Building the kaspad image...');
         await compose(['build', '--pull', 'kaspad'], { onLine, timeoutMs: 90 * 60_000 });
@@ -203,6 +223,7 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
         // new image is simply what it boots from whenever that happens.
         if ((await nodeState(KASPAD_CONTAINER)).running) {
             onLine('Restarting the node...');
+            recreating = true;
             await compose(['up', '-d', '--force-recreate', 'kaspad'], { onLine, timeoutMs: 10 * 60_000 });
             applied = true;
             onLine(`kaspad is now running ${version}.`);
@@ -242,6 +263,11 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
         return { ok: true, version, previous };
     } catch (err) {
         if (applied) throw err;
+        if (recreating && !(await stillOnOldImage(KASPAD_CONTAINER, version))) {
+            onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
+            onLine(`The node had already been recreated on ${version}, so that stays the configured version.`);
+            throw err;
+        }
         // Put the pin back so a failed or cancelled build does not leave the stack
         // claiming a version the running node is not on. Empty when .env had none:
         // compose then uses its default, as before.
@@ -262,11 +288,13 @@ async function applyTestnetUpdate(version, onLine) {
     onLine(`Updating the testnet kaspad ${previous ?? env.KASPAD_VERSION ?? '(unknown)'} -> ${version}`);
     updateEnvFile({ KASPAD_TESTNET_VERSION: version });
     let applied = false;
+    let recreating = false;
     try {
         onLine('Building the testnet kaspad image...');
         await compose(['build', '--pull', 'kaspad-testnet'], { onLine, profile: 'testnet', timeoutMs: 90 * 60_000 });
         if ((await nodeState(KASPAD_TESTNET_CONTAINER)).running) {
             onLine('Restarting the testnet node...');
+            recreating = true;
             await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
                 onLine,
                 profile: 'testnet',
@@ -297,6 +325,11 @@ async function applyTestnetUpdate(version, onLine) {
         return { ok: true, version, previous, testnet: true };
     } catch (err) {
         if (applied) throw err;
+        if (recreating && !(await stillOnOldImage(KASPAD_TESTNET_CONTAINER, version))) {
+            onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
+            onLine(`The testnet node had already been recreated on ${version}, so that stays its configured version.`);
+            throw err;
+        }
         updateEnvFile({ KASPAD_TESTNET_VERSION: previous ?? '' });
         onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
         onLine(previous ? `Reverted the testnet version to ${previous}.` : 'The testnet node stays on the mainnet version.');

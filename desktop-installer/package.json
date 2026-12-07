@@ -7,6 +7,7 @@
   "author": { "name": "KaspaSilver", "email": "noreply@kachat.app" },
   "homepage": "https://github.com/KaspaSilver/Kaspa-Quick-Start",
   "main": "main.js",
+  "engines": { "node": ">=22.12" },
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder"

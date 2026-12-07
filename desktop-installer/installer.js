@@ -82,6 +82,14 @@ function posixBootstrap(scriptFile, args, logFile, doneFile) {
   // still targets the real user's home; chown so anything left behind stays theirs,
   // except conf/bot, which the panel hands to the bot's own user (uid 10001) on
   // purpose: given back to us, the bot falls back to running as root.
+  //
+  // The chown runs as root in a folder the user controls, so it must not be steerable.
+  // The folder itself must be a real folder (not a link), the user's or root's (root made
+  // it on a first install). find never follows a link (-P, the start folder included),
+  // and -execdir runs chown inside each folder find has already opened, on the bare name:
+  // renaming a parent folder while it runs cannot point the chown at a system folder, as
+  // it could with -exec and a full path. -h changes a link rather than what it points to.
+  // A PATH of our own, because GNU find refuses -execdir when PATH has a relative entry.
   // The leading echo proves capture is live. At the end the exit code is written, then
   // the folder is handed to the user (0700) and the done file moved into place, so by
   // the time the app sees a result it can delete the folder. The done file is written
@@ -91,7 +99,8 @@ function posixBootstrap(scriptFile, args, logFile, doneFile) {
     `export KASPA_YES=1 KASPA_STACK_DIR=${sh(dir)}; ${pathline}` +
     `echo "[installer] starting, running as $(id -un)"; ` +
     `${runline}; ` +
-    `[ -d ${sh(dir)} ] && find ${sh(dir)} -path ${sh(path.join(dir, 'conf', 'bot'))} -prune -o ! -uid ${uid} -exec chown -h ${uid}:${gid} {} + 2>/dev/null; ` +
+    `if [ -d ${sh(dir)} ] && [ ! -L ${sh(dir)} ] && [ -n "$(find ${sh(dir)} -maxdepth 0 \\( -uid ${uid} -o -uid 0 \\) 2>/dev/null)" ]; then ` +
+    `PATH=/usr/bin:/bin:/usr/sbin:/sbin find ${sh(dir)} -path ${sh(path.join(dir, 'conf', 'bot'))} -prune -o ! -uid ${uid} -execdir chown -h ${uid}:${gid} {} + 2>/dev/null; fi; ` +
     `printf '%s' "$code" > ${sh(`${doneFile}.tmp`)}; ` +
     `chown -R ${uid}:${gid} ${sh(outDir)}; chmod 700 ${sh(outDir)}; ` +
     `mv -f ${sh(`${doneFile}.tmp`)} ${sh(doneFile)}; ` +
@@ -127,61 +136,51 @@ function windowsUser() {
   return `${process.env.USERDOMAIN || os.hostname()}\\${os.userInfo().username}`;
 }
 
-function launchWindows(scriptFile, args, logFile, doneFile, cap) {
+// The elevated command must stay short. Start-Process -Verb RunAs hands it to the elevated
+// process through ShellExecuteEx, which on some Windows versions cuts its parameters at
+// about 2,048 characters, and -EncodedCommand makes each character of the script about
+// 2.7 (UTF-16, then base64). The version before this one was 5,000. So the work of making
+// the output folder and leaving the result is in install.ps1 and uninstall.ps1 themselves
+// (their -OutDir block), and this fetches the script once, into memory, and runs it three
+// times in the one elevated process:
+//   1. with -OutDir and -OutUser: it makes the folder for the log and the result, readable
+//      by this user and writable only by administrators and SYSTEM, and refuses one that is
+//      already there by ending the process before anything runs;
+//   2. the install or uninstall itself, every stream sent to the log in that folder;
+//   3. with -ExitCode: it writes the result, hands the folder to this user (Modify) so the
+//      app can delete it, and only then moves the result to where the app looks.
+// Fetched by the elevated process and run from memory, so there is no file on disk for
+// anything running as the user to swap before it runs. Under Windows PowerShell `*>`
+// writes UTF-16, which the app decodes to match, and `>>` appends in the same. $c=0 only
+// when the script reaches its end: $LASTEXITCODE is no guide, since a stray native command
+// inside can leave it non-zero on success. The script's own `exit 1` skips the catch but
+// not the finally, so a failed run still leaves its code. The name is random and other
+// accounts can't read this process's command line, so the app takes the result on trust.
+// The longest the arguments passed through ShellExecuteEx may be. scripts/windows-launch.mjs
+// checks, in CI, that ordinary values stay well under it.
+const WIN_ELEVATED_MAX = 1800;
+
+function windowsCommand(scriptFile, args, outDir, who) {
+  const base = path.basename(scriptFile, '.ps1');
   // Switches as they are, values (the folder, the port) as quoted strings.
   const argline = args.map((a) => (/^-[A-Za-z]+$/.test(a) ? a : psq(a))).join(' ');
-  const outDir = path.dirname(doneFile);
-  const who = windowsUser();
-  // The elevated side makes its own folder for the log and the done file, readable by
-  // this user and writable only by administrators and SYSTEM, and refuses one that is
-  // already there. CreateDirectory with the ACL leaves no moment when the folder carries
-  // ProgramData's own rules (every user may create files there); the owner check catches
-  // a folder someone made between Test-Path and CreateDirectory, which CreateDirectory
-  // would otherwise reuse. The name is random, and other accounts can't read this
-  // process's command line, so the app takes the done file from it on trust.
-  //
-  // The script is fetched by the elevated process and run from memory, so there is
-  // no file on disk for anything running as the user to swap before it runs.
-  // `*> file` streams every stream to the log live (the redirect flushes as the
-  // script runs, so the app tails it in real time). Under Windows PowerShell it
-  // writes UTF-16 -- the app decodes the log as UTF-16 on Windows to match (a
-  // plain UTF-8 read showed spaced-out gibberish with a leading "??" BOM). $c=0
-  // on a clean run: the install signals success by REACHING THE END, not via
-  // $LASTEXITCODE, which stray native subcommands inside the script can leave
-  // non-zero even on success. The script's own `exit 1` skips the catch but not
-  // the finally, so a failed install still leaves its code, and the folder is
-  // handed to the user (Modify) before the done file appears, so the app can
-  // delete it.
-  const sid = 'System.Security.Principal.SecurityIdentifier';
   const inner =
-    `$ErrorActionPreference='Continue'; ` +
-    `$o=${psq(outDir)}; $log=${psq(logFile)}; $done=${psq(doneFile)}; $who=${psq(who)}; ` +
-    `function Rule($id, $r) { New-Object System.Security.AccessControl.FileSystemAccessRule($id, $r, 'ContainerInherit,ObjectInherit', 'None', 'Allow') }; ` +
-    `try { ` +
-    `$u = if ($who -like 'S-1-*') { New-Object ${sid} $who } else { (New-Object System.Security.Principal.NTAccount $who).Translate([${sid}]) }; ` +
-    `$acl = New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false); ` +
-    `$acl.AddAccessRule((Rule (New-Object ${sid} 'S-1-5-18') 'FullControl')); ` +
-    `$acl.AddAccessRule((Rule (New-Object ${sid} 'S-1-5-32-544') 'FullControl')); ` +
-    `$acl.AddAccessRule((Rule $u 'ReadAndExecute')); ` +
-    `if (Test-Path -LiteralPath $o) { throw 'exists' }; ` +
-    `$null = [System.IO.Directory]::CreateDirectory($o, $acl); ` +
-    `$own = (Get-Acl -LiteralPath $o).GetOwner([${sid}]).Value; ` +
-    `if ($own -ne 'S-1-5-32-544' -and $own -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'not ours' } ` +
-    `} catch { exit 1 }; ` +
-    `$c = 1; ` +
-    `try { & ([scriptblock]::Create((irm ${RAW}/${scriptFile}))) ${argline} *> $log; $c = 0 } ` +
-    `catch { $_ | Out-File -Append -Encoding utf8 -LiteralPath $log } ` +
-    `finally { ` +
-    `Set-Content -Encoding ascii -LiteralPath "$done.tmp" -Value $c; ` +
-    `$a = Get-Acl -LiteralPath $o; $a.AddAccessRule((Rule $u 'Modify')); Set-Acl -LiteralPath $o -AclObject $a; ` +
-    `Move-Item -LiteralPath "$done.tmp" -Destination $done -Force }`;
-  const b64 = Buffer.from(inner, 'utf16le').toString('base64');
-  // -Wait is the fix for the false "cancelled": without it, Start-Process returns
-  // the instant the elevated process is launched (not when it finishes), so the
-  // app saw its child exit within a second and, finding no done-file yet, declared
-  // the install cancelled while it was in fact still running. -Wait blocks until
-  // the elevated install actually finishes and has written the done-file.
-  const outer = `Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${b64}'`;
+    `$s=[scriptblock]::Create((irm ${RAW}/${scriptFile}));` +
+    `$o=${psq(outDir)};$w=${psq(who)};$l="$o\\kaspa-quick-start-${base}.log";` +
+    `& $s -OutDir $o -OutUser $w;$c=1;` +
+    `try{& $s ${argline} *> $l;$c=0}catch{$_ >> $l}finally{& $s -OutDir $o -OutUser $w -ExitCode $c}`;
+  const params = `-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${Buffer.from(inner, 'utf16le').toString('base64')}`;
+  if (params.length > WIN_ELEVATED_MAX) {
+    throw new Error(`the administrator command would be ${params.length} characters, more than Windows reliably passes on (${WIN_ELEVATED_MAX}). A shorter user folder path would fit.`);
+  }
+  // -Wait: without it Start-Process returns the moment the elevated process starts, and the
+  // app, finding no result yet, called a running install cancelled.
+  const outer = `Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '${params}'`;
+  return { inner, params, outer };
+}
+
+function launchWindows(scriptFile, args, doneFile, cap) {
+  const { outer } = windowsCommand(scriptFile, args, path.dirname(doneFile), windowsUser());
   return cp.spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', outer], {
     ...(cap || {}),
     windowsHide: true,
@@ -243,7 +242,7 @@ function launch(base, posixArgs, winArgs, logFile, doneFile) {
     return cp.spawn('osascript', ['-e', script], CAP);
   }
   if (process.platform === 'win32') {
-    return launchWindows(`${base}.ps1`, winArgs, logFile, doneFile, CAP);
+    return launchWindows(`${base}.ps1`, winArgs, doneFile, CAP);
   }
   return null;
 }
@@ -265,10 +264,45 @@ function sweepOldOutDirs(parent) {
   }
 }
 
+// A run started earlier that has not finished, if there is one: 'install' or 'uninstall'.
+// The app may have been closed and opened again while it runs, and two runs at once would
+// work on the same folders. Running means its folder is still root's (macOS, Linux) or
+// still has no result in it (Windows, where this user may list it but not delete it, so
+// the sweep left it), and its log belongs to this user. A log untouched for half an hour
+// is taken for a run that was killed, and not waited on.
+const RUN_STALE_MS = 30 * 60 * 1000;
+
+function runInProgress(parent) {
+  const posix = process.platform !== 'win32';
+  const me = process.getuid ? process.getuid() : null;
+  let names = [];
+  try { names = fs.readdirSync(parent).filter((n) => /^kqs-out-[0-9a-f]{16}$/.test(n)); } catch { return null; }
+  for (const n of names) {
+    const p = path.join(parent, n);
+    try {
+      const st = fs.lstatSync(p);
+      if (!st.isDirectory() || (posix && st.uid !== 0)) continue;
+      for (const base of ['install', 'uninstall']) {
+        if (fs.existsSync(path.join(p, `kaspa-quick-start-${base}.done`))) break;
+        let log;
+        try { log = fs.statSync(path.join(p, `kaspa-quick-start-${base}.log`)); } catch { continue; }
+        if (me !== null && log.uid !== me) break;
+        if (Date.now() - Math.max(log.mtimeMs, st.mtimeMs) < RUN_STALE_MS) return base;
+      }
+    } catch { /* another account's, or gone */ }
+  }
+  return null;
+}
+
 function run(base, posixArgs, winArgs, { onLine = () => {}, onDone = () => {} } = {}) {
   const posix = process.platform !== 'win32';
   const dir = posix ? rootOutDir() : winOutDir();
   sweepOldOutDirs(path.dirname(dir));
+  const busy = runInProgress(path.dirname(dir));
+  if (busy) {
+    return onDone({ ok: false, error: `An ${busy} is still running, started earlier from this app. Wait for it to finish, then try again.` });
+  }
+  // install.ps1 and uninstall.ps1 write the done file under this same name (their -OutDir block).
   const logFile = path.join(dir, `kaspa-quick-start-${base}.log`);
   const doneFile = path.join(dir, `kaspa-quick-start-${base}.done`);
   // A done file counts only from a folder root made (root's while it runs, ours once root
@@ -386,4 +420,5 @@ const runUninstall = ({ deleteData = false, ...handlers } = {}) =>
   run('uninstall', [deleteData ? '--delete-data' : '--keep-data'],
     ['-Yes', deleteData ? '-DeleteData' : '-KeepData', '-Dir', stackDir()], handlers);
 
-module.exports = { runInstall, runUninstall };
+// windowsCommand is for scripts/windows-launch.js, which CI uses to check the PowerShell it builds.
+module.exports = { runInstall, runUninstall, windowsCommand };

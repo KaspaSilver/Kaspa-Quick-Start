@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { CONF_DIR } from './paths.js';
-import { readEnvFile, updateEnvFile } from './store.js';
+import { readEnvFile, updateEnvFile, writeFileAtomic } from './store.js';
 
 // A sign-in lasts SESSION_MAX_AGE_MS from when its token was issued, and opening the panel
 // swaps an older token for a fresh one (refreshedCookie), so a panel in use never signs out
@@ -138,18 +138,55 @@ function tokenParts(token) {
 const REVOKED_FILE = path.join(CONF_DIR, 'revoked-sessions.json');
 const REVOKED_MAX = 2000;
 let revoked = new Set();
-try {
-    revoked = new Set(JSON.parse(fs.readFileSync(REVOKED_FILE, 'utf8')).nonces ?? []);
-} catch {
-    /* none yet */
+// Every session issued before this moment is refused (0: none). Set when the list could not be
+// read: which sign-ins it ended is then unknown, and reading it as empty brought every one of
+// them back (audit X4). Each of them was issued before the file was last written, so refusing
+// those is the smallest step that is sure to cover them; everyone signs in again once. Kept in
+// the file, so it outlasts the restart that writes a good list over the bad one.
+let revokedBefore = 0;
+function loadRevoked() {
+    let text;
+    try {
+        text = fs.readFileSync(REVOKED_FILE, 'utf8');
+    } catch (err) {
+        if (err.code === 'ENOENT') return; // none yet
+        revokedBefore = Date.now();
+        console.error(new Date().toISOString(), `[auth] WARNING: ${REVOKED_FILE} could not be read (${err.code}), so every earlier sign-in has to sign in again.`);
+        return;
+    }
+    try {
+        const saved = JSON.parse(text);
+        if (!Array.isArray(saved.nonces ?? [])) throw new Error('no list');
+        revoked = new Set((saved.nonces ?? []).map(String));
+        revokedBefore = Number(saved.before) || 0;
+        return;
+    } catch {
+        /* unreadable: below */
+    }
+    let written = Date.now();
+    try {
+        written = Math.min(written, fs.statSync(REVOKED_FILE).mtimeMs);
+    } catch {
+        /* now, then */
+    }
+    revokedBefore = written;
+    console.error(new Date().toISOString(), `[auth] WARNING: ${REVOKED_FILE} is damaged; kept as ${REVOKED_FILE}.bad. Every sign-in from before it was last written has to sign in again.`);
+    try {
+        fs.renameSync(REVOKED_FILE, `${REVOKED_FILE}.bad`);
+    } catch {
+        /* saveRevoked writes over it */
+    }
+    saveRevoked();
 }
 function saveRevoked() {
     try {
-        fs.writeFileSync(REVOKED_FILE, `${JSON.stringify({ nonces: [...revoked].slice(-REVOKED_MAX) })}\n`, { mode: 0o600 });
+        const saved = { nonces: [...revoked].slice(-REVOKED_MAX), ...(revokedBefore ? { before: revokedBefore } : {}) };
+        writeFileAtomic(REVOKED_FILE, `${JSON.stringify(saved)}\n`, { mode: 0o600 });
     } catch {
         /* best effort: the cookie is still cleared */
     }
 }
+loadRevoked();
 
 /** End one sign-in, every token renewed from it included (Sign out). */
 export function revokeSession(token) {
@@ -164,6 +201,7 @@ export function revokeAllSessions() {
     updateEnvFile({ SESSION_EPOCH: crypto.randomBytes(8).toString('hex') });
     // The new epoch ends every earlier session by itself, so the list starts over.
     revoked = new Set();
+    revokedBefore = 0;
     saveRevoked();
 }
 
@@ -181,6 +219,7 @@ export function validateSession(token, now = Date.now()) {
     // altered one fails below anyway. Sign out everywhere and a new password change the epoch
     // the signature is bound to, which ends a session before its time.
     if (!/^\d{1,15}$/.test(issued) || now - issuedAt(issued) > SESSION_MAX_AGE_MS) return false;
+    if (Number(issued) < revokedBefore) return false;
     const expected = sign(t.payload);
     const a = Buffer.from(sig, 'hex');
     const b = Buffer.from(expected, 'hex');
@@ -356,7 +395,7 @@ function saveLocks(now = Date.now()) {
     const locks = {};
     for (const [k, f] of failures) if (f.lockedUntil > now) locks[k] = f.lockedUntil;
     try {
-        fs.writeFileSync(THROTTLE_FILE, `${JSON.stringify({ locks })}\n`, { mode: 0o600 });
+        writeFileAtomic(THROTTLE_FILE, `${JSON.stringify({ locks })}\n`, { mode: 0o600 });
     } catch {
         /* best effort */
     }
@@ -447,11 +486,20 @@ export async function withLoginSlot(fn, key = '*') {
  * Answers { ok: true }, { ok: false, hold } (ms to hold the wrong answer back), { wait } (s
  * the client is locked out for) or { busy: true } when no slot came free in time.
  */
-export async function attemptPassword(key, password) {
+export function attemptPassword(key, password) {
+    return attemptSecret(key, () => verifyPasswordAsync(password));
+}
+
+/**
+ * attemptPassword for any secret: `check` answers whether it is right. The setup code for the
+ * first password goes through here (audit X3), so guessing it is as slow as guessing a password
+ * and counts against the same lock-out.
+ */
+export async function attemptSecret(key, check) {
     const out = await withLoginSlot(async () => {
         const wait = loginBlockedFor(key);
         if (wait) return { wait };
-        if (await verifyPasswordAsync(password)) {
+        if (await check()) {
             recordLoginSuccess(key);
             return { ok: true };
         }

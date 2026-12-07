@@ -32,7 +32,11 @@ services:
     stop_grace_period: 180s
     volumes:
       - kaspad-data:/data
-      - ${STACK_DIR}/conf:/conf:ro
+      # Only conf/kaspad, where the panel keeps a copy of the args files: all of conf/
+      # also holds the first-password code and the tunnel, push and bot secrets, which
+      # the node has no business reading (lib/paths.js KASPAD_MOUNT_DIR). A folder, not
+      # the file: the panel replaces it by rename, which a single-file mount misses.
+      - ${STACK_DIR}/conf/kaspad:/conf:ro
     networks:
       - kaspa
     logging:
@@ -62,7 +66,8 @@ services:
     stop_grace_period: 30s
     volumes:
       - bridge-data:/data
-      - ${STACK_DIR}/conf:/conf:ro
+      # Only conf/bridge, the copy of its config file, for the same reason as kaspad's.
+      - ${STACK_DIR}/conf/bridge:/conf:ro
     networks:
       - kaspa
     # No depends_on: kaspad. It reads like documentation of what the bridge
@@ -336,7 +341,7 @@ services:
   #
   # Watches this node for block rewards landing on a mining address and sends
   # each one to a phone as an encrypted KaChat message. Built from
-  # KaspaSilver/Kaspa-Block-Notifier, the same way the indexer is built from its
+  # KaspaSilver/KaChat-Bot, the same way the indexer is built from its
   # own repository, so the panel's update button moves it forward.
   #
   # Upstream reaches the node through host-gateway, because it assumes a node
@@ -371,8 +376,10 @@ services:
       BRIDGE_STATS_URL: http://${BOT_BRIDGE_HOST:-bridge}:3030/api/stats
       PYTHONUNBUFFERED: "1"
     # Everything that identifies a wallet lives here, written 0600 by the panel
-    # (and in the container's config once loaded, see above). Compose runs `$`
-    # interpolation over it, so the panel writes a `$` as `$$`. `required: false`
+    # (and in the container's config once loaded, see above). Every value is
+    # double-quoted, so a ` #` or a leading quote in a message survives, and
+    # compose runs `$` interpolation inside the quotes, so the panel writes a
+    # `$` as `$$` (lib/bot.js). `required: false`
     # so a stack that has never set the bot up can still run every other compose
     # command.
     env_file:
@@ -495,11 +502,19 @@ services:
       - ${STACK_DIR}/proxy/conf.d:/etc/nginx/conf.d:ro
       - ${STACK_DIR}/proxy/snippets:/etc/nginx/snippets:ro
     # No ports, on purpose. Everything public arrives through the Cloudflare
-    # Tunnel on 8081, inside the stack network, and publishing that port would
-    # undo the reason nginx can trust the visitor address in CF-Connecting-IP
-    # there: only cloudflared can reach it.
+    # Tunnel on 8081, and publishing that port would undo the reason nginx can
+    # trust the visitor address in CF-Connecting-IP there.
+    #
+    # Every container on the stack network can reach 8081 too, so that header is
+    # only believed from the tunnel network below, which only the proxy and
+    # cloudflared are on (lib/nginx.js, tunnel-trust.conf). Without that, any
+    # app could send its own CF-Connecting-IP and pose as any number of visitors
+    # to the sign-in throttle (audit X6). The proxy's address on it is fixed, so
+    # cloudflared can be pointed at exactly that address.
     networks:
-      - kaspa
+      kaspa:
+      tunnel:
+        ipv4_address: ${KQS_TUNNEL_PROXY_IP:-10.213.47.2}
     logging:
       driver: json-file
       options:
@@ -530,8 +545,15 @@ services:
       # http2 while a name carries Kaspad gRPC (experimental), auto (QUIC first) otherwise.
       # The panel sets it (lib/cloudflare.js syncGrpc) and recreates the connector.
       TUNNEL_TRANSPORT_PROTOCOL: ${KQS_TUNNEL_PROTOCOL:-auto}
+    # The stack network for the internet and the panel's /ready reads; the
+    # tunnel network for the proxy. Its routes say http://proxy:8081, and DNS
+    # would answer "proxy" with its stack-network address, so that name is
+    # pinned to the proxy's tunnel-network address here.
     networks:
       - kaspa
+      - tunnel
+    extra_hosts:
+      - "proxy:${KQS_TUNNEL_PROXY_IP:-10.213.47.2}"
     logging:
       driver: json-file
       options:
@@ -569,7 +591,8 @@ services:
       KASPAD_ARGS_FILE: /conf/kaspad-testnet.args
     volumes:
       - kaspad-testnet-data:/data
-      - ${STACK_DIR}/conf:/conf:ro
+      # conf/kaspad, as for mainnet: it holds both nodes' args files.
+      - ${STACK_DIR}/conf/kaspad:/conf:ro
     networks:
       - kaspa
     logging:
@@ -594,7 +617,8 @@ services:
     command: ["--config", "/conf/bridge-testnet.yaml", "--node-mode", "external"]
     volumes:
       - bridge-testnet-data:/data
-      - ${STACK_DIR}/conf:/conf:ro
+      # conf/bridge, as for mainnet: it holds both bridges' config files.
+      - ${STACK_DIR}/conf/bridge:/conf:ro
     networks:
       - kaspa
     logging:
@@ -880,6 +904,22 @@ services:
 networks:
   kaspa:
     name: kaspa-node-net
+  # Shared only by the proxy and cloudflared: see the proxy service. Internal,
+  # since cloudflared reaches the internet over the stack network. Created on
+  # the first `up` of Tunnel & domains.
+  #
+  # Its subnet is fixed, so nginx can be told whose CF-Connecting-IP to
+  # believe. 10.213.47.0/28 is a small, unusual private range, outside Docker's
+  # default pools (172.17-31.x, 192.168.x). If it clashes with a network on
+  # this machine, Tunnel & domains will not start ("Pool overlaps"): set
+  # KQS_TUNNEL_SUBNET and KQS_TUNNEL_PROXY_IP (an address inside it, not its
+  # first) in .env, then remove the old network with Tunnel & domains off.
+  tunnel:
+    name: kaspa-node-tunnel
+    internal: true
+    ipam:
+      config:
+        - subnet: ${KQS_TUNNEL_SUBNET:-10.213.47.0/28}
 
 volumes:
   kaspad-data:

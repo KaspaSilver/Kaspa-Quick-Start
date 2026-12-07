@@ -649,7 +649,7 @@
                   <p class="muted">This is port <code id="howto-port">16111</code>, the door other nodes use to reach you. Turning this on publishes it on 0.0.0.0, so it is reachable from the network and your router can point at it. It is the Public switch for P2P under Kaspad, Ports.</p>
                 </div>
                 <span class="tag howto-status" id="howto-status-p2p">off</span>
-                <label class="switch" title="Publish P2P to the network"><input type="checkbox" id="howto-p2p"><span class="track"></span></label>
+                <label class="switch" title="Publish P2P to the network"><input type="checkbox" id="howto-p2p" aria-label="Publish P2P to the network"><span class="track"></span></label>
               </div>
             </li>
 
@@ -1680,7 +1680,7 @@
               </div>
               <button class="primary" id="translate-install" data-install="translate" hidden>Install engine</button>
               <label class="switch" id="translate-switch-label" hidden title="Start or stop the translation engine">
-                <input type="checkbox" data-service="translate"><span class="track"></span>
+                <input type="checkbox" data-service="translate" aria-label="Translation engine"><span class="track"></span>
               </label>
             </div>
             <div id="translate-notice" class="verdict" hidden></div>
@@ -3676,11 +3676,15 @@
               appears on screen and runs until this panel is removed.</li>
           </ul>
           <label class="stack">Type <code>DELETE EVERYTHING</code> to confirm
+            <input id="global-teardown-confirm" placeholder="DELETE EVERYTHING" size="24" autocomplete="off">
+          </label>
+          <label class="stack">Your panel password
             <span class="row">
-              <input id="global-teardown-confirm" placeholder="DELETE EVERYTHING" size="24" autocomplete="off">
+              <span class="pw-field"><input id="global-teardown-password" type="password" size="20" autocomplete="current-password"><button type="button" class="pw-eye" data-pw-toggle="global-teardown-password" aria-label="Show password" aria-pressed="false" title="Show password"></button></span>
               <button type="button" id="global-teardown-btn" class="danger" disabled>Remove everything</button>
             </span>
           </label>
+          <p class="error" id="global-teardown-error" hidden></p>
         </article>
         </div>
       </div>

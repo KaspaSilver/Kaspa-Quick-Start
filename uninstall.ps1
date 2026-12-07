@@ -29,8 +29,59 @@ param(
     [switch] $KeepData,
     [switch] $DeleteData,
     [switch] $KeepBaseImages,
-    [switch] $Yes
+    [switch] $Yes,
+    # For the desktop app's elevated run only; see the block below.
+    [string] $OutDir,
+    [string] $OutUser,
+    [int]    $ExitCode
 )
+
+# The desktop app's elevated run (desktop-installer/installer.js) calls this script three
+# times in one Windows PowerShell process: with -OutDir and -OutUser, to make the folder its
+# log and result go in; then for the uninstall itself, its output sent to the log there; and
+# last with -ExitCode, to leave the result. This is here rather than in the app's elevated
+# command, which has to stay short: Windows may cut the command line it passes to an
+# elevated process at about 2,048 characters.
+#
+# The folder is readable by the app's user (-OutUser, a SID) and writable only by
+# administrators and SYSTEM, and one that already exists is refused. CreateDirectory with
+# the ACL leaves no moment when it carries ProgramData's own rules (every user may create
+# files there); the owner check catches a folder someone made between Test-Path and
+# CreateDirectory, which CreateDirectory would otherwise reuse. Failing that, the process
+# ends without running anything. At the end the result is written while the folder is still
+# the administrators', then the user gets Modify, so the app can delete the folder, and only
+# then is the result moved to where the app looks for it.
+if ($OutDir) {
+    $ErrorActionPreference = 'Continue'
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    function New-OutRule { param($Id, $Right) New-Object System.Security.AccessControl.FileSystemAccessRule($Id, $Right, 'ContainerInherit,ObjectInherit', 'None', 'Allow') }
+    function Get-OutUser { if ($OutUser -like 'S-1-*') { New-Object $sid $OutUser } else { (New-Object System.Security.Principal.NTAccount $OutUser).Translate($sid) } }
+    if ($PSBoundParameters.ContainsKey('ExitCode')) {
+        $done = Join-Path $OutDir 'kaspa-quick-start-uninstall.done'
+        Set-Content -Encoding ascii -LiteralPath "$done.tmp" -Value $ExitCode
+        try {
+            $a = Get-Acl -LiteralPath $OutDir
+            $a.AddAccessRule((New-OutRule (Get-OutUser) 'Modify'))
+            Set-Acl -LiteralPath $OutDir -AclObject $a
+        } catch { }
+        Move-Item -LiteralPath "$done.tmp" -Destination $done -Force
+        return
+    }
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-OutRule (New-Object $sid 'S-1-5-18') 'FullControl'))
+        $acl.AddAccessRule((New-OutRule (New-Object $sid 'S-1-5-32-544') 'FullControl'))
+        $acl.AddAccessRule((New-OutRule (Get-OutUser) 'ReadAndExecute'))
+        if (Test-Path -LiteralPath $OutDir) { throw 'exists' }
+        $null = [System.IO.Directory]::CreateDirectory($OutDir, $acl)
+        $owner = (Get-Acl -LiteralPath $OutDir).GetOwner($sid).Value
+        if ($owner -ne 'S-1-5-32-544' -and $owner -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'not ours' }
+    } catch {
+        exit 1
+    }
+    return
+}
 
 $ErrorActionPreference = 'Continue'
 
@@ -61,6 +112,69 @@ $StackVolumes = @('kaspa-node-data', 'kaspa-node-bridge-data', 'kaspa-node-kacha
                   'kaspa-node-testnet-data', 'kaspa-node-bridge-testnet-data', 'kaspa-node-kachat-db-testnet-data',
                   'kaspa-node-kachat-app-testnet-data', 'kaspa-node-kachat-names-db-data', 'kaspa-node-kachat-names-db-testnet-data')
 
+# One install or uninstall at a time in a folder, the same lock install.ps1 takes (see its
+# Lock-StackDir): a file held open with no sharing while this runs, deleted on close.
+$StackLock = '.kqs-lock'
+
+function Lock-StackDir {
+    Unlock-StackDir
+    $path = Join-Path $StackDir $StackLock
+    try {
+        $script:KqsLock = New-Object System.IO.FileStream($path, [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose)
+    } catch {
+        $e = $_.Exception
+        if ($e.InnerException) { $e = $e.InnerException }
+        if ($e -is [System.IO.IOException]) { Warn "Another install or uninstall is still running in $StackDir. Wait for it to finish, then run this again." }
+        else { Warn "Could not take the lock $($path): $($e.Message)" }
+        exit 1
+    }
+}
+
+function Unlock-StackDir {
+    $held = Get-Variable -Name KqsLock -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($held) { $held.Dispose(); $script:KqsLock = $null }
+}
+
+# Whatever stops this script, its lock goes with it. Run with & from a prompt, an open file
+# would otherwise stay locked until .NET got round to collecting it.
+trap { Unlock-StackDir; break }
+
+# Run elevated by the desktop app, this works in a folder its user controls. A junction or
+# symbolic link planted there would have an administrator delete wherever it points (Windows
+# PowerShell 5.1's Remove-Item -Recurse follows junctions). The installer never makes one,
+# so refuse before doing anything.
+function Assert-NoReparsePoint {
+    if (-not (Test-Path -LiteralPath $StackDir)) { return }
+    $link = [System.IO.FileAttributes]::ReparsePoint
+    $hit = Get-Item -LiteralPath $StackDir -Force
+    if (-not ($hit.Attributes -band $link)) {
+        $hit = Get-ChildItem -LiteralPath $StackDir -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if ($hit) {
+        Warn "$($hit.FullName) is a junction or symbolic link, which the installer never makes, so nothing was removed."
+        Warn 'Remove it (the link only, not what it points to) and run the uninstall again.'
+        Unlock-StackDir
+        exit 1
+    }
+}
+
+# Deletes a folder, and never anything a junction or symbolic link in it points to: a link
+# is removed as itself, and its target is not entered. Carries on past what it cannot
+# delete, as Remove-Item did; the caller checks what is left.
+function Remove-TreeItem {
+    param([System.IO.FileSystemInfo] $Item)
+    $attrs = $Item.Attributes
+    if (-not ($attrs -band [System.IO.FileAttributes]::ReparsePoint)) {
+        if ($attrs -band [System.IO.FileAttributes]::ReadOnly) { $Item.Attributes = $attrs -bxor [System.IO.FileAttributes]::ReadOnly }
+        if ($Item -is [System.IO.DirectoryInfo]) {
+            foreach ($child in $Item.GetFileSystemInfos()) { try { Remove-TreeItem $child } catch { } }
+        }
+    }
+    # On a junction or a link to a folder this removes the link (RemoveDirectory), not the folder.
+    $Item.Delete()
+}
+
 # A folder install.ps1 made: it writes .kqs-install into every install. Older
 # installs, from before that marker, are known by their compose file and the
 # panel's source beside it. Anything else is never deleted, whatever -Dir says.
@@ -88,6 +202,13 @@ Write-Host ''
 
 if (-not (Confirm-Step 'Proceed?')) { Write-Host 'Nothing was removed.'; exit 0 }
 
+# Only in an install's own folder: -Dir can name any folder, and nothing in one that is not
+# an install is deleted or made.
+if ((Test-Path -LiteralPath $StackDir -PathType Container) -and (Test-KqsDir $StackDir)) {
+    Assert-NoReparsePoint
+    Lock-StackDir
+}
+
 $dockerUsable = $false
 if (Get-Command docker -ErrorAction SilentlyContinue) {
     docker info 2>&1 | Out-Null
@@ -101,6 +222,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     # how a "panel still running after uninstall" happens.
     Warn 'Docker is installed but not reachable (Docker Desktop may be stopped, or it needs elevated access).'
     Warn 'Start Docker Desktop, or open an elevated PowerShell, then re-run the uninstall.'
+    Unlock-StackDir
     exit 1
 } else {
     # Graceful path: compose down with EVERY profile (kachat-desktop / bot /
@@ -146,14 +268,17 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     }
 
     if (-not $KeepBaseImages) {
-        # Images the stack pulled: the ones it runs as they are, and the bases its own
-        # images are built on (Nextcloud's by major version, one per update step). All
-        # of this stack's containers are gone by now, so a container still on one of
-        # these (or on an image built from it, which --filter ancestor also matches)
-        # belongs to another project, and the image stays. One that only another
-        # project's Dockerfile starts from, with none of its containers on it, goes
-        # too; that project pulls it again on its next build.
-        $pulled = @('libretranslate/libretranslate:latest', 'nextcloud:stable')
+        # Images the stack pulled: the ones it runs as they are, the bases its own
+        # images are built on (Nextcloud's by major version, one per update step), and
+        # two that older installs pulled (certbot, Nextcloud's imaginary). All of this
+        # stack's containers are gone by now, so a container still on one of these
+        # belongs to another project, and the image stays. --filter ancestor does not
+        # see containers of an image built FROM one of these, since BuildKit and the
+        # containerd store record no parent. Removing the base then takes nothing
+        # from that image (the layers it shares stay with it), and that project pulls
+        # the base again on its next build.
+        $pulled = @('libretranslate/libretranslate:latest', 'nextcloud:stable',
+                    'certbot/certbot:latest', 'nextcloud/aio-imaginary:latest')
         $pulled += @($all | Where-Object { $_ -match '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' })
         $pulled += @('nginx:1.27-alpine', 'cloudflare/cloudflared:2026.10.2',
                      'postgres:17-alpine', 'mariadb:10.11', 'redis:7-alpine',
@@ -193,6 +318,9 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     # The NFC helper's own network, made by the panel rather than compose.
     & docker network rm kaspa-node-nfc 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-nfc' }
+    # Tunnel & domains' own network between nginx and the tunnel connector.
+    & docker network rm kaspa-node-tunnel 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-tunnel' }
 
     # The build cache is left alone. Docker cannot tell which of it this stack made:
     # it carries no project label, and `docker builder prune` takes every other
@@ -208,6 +336,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         & docker ps -a --filter 'name=^kaspa-node-' --format '       {{.Names}}  ({{.Status}})' 2>$null | ForEach-Object { Write-Host $_ }
         Warn 'Remove them by hand with:'
         Warn '    docker rm -f $(docker ps -aq --filter name=kaspa-node-)'
+        Unlock-StackDir
         exit 1
     }
     Ok 'verified: no Kaspa Quick Start containers remain'
@@ -224,7 +353,9 @@ if (Test-Path $StackDir) {
         # -Dir can name a shared folder, and this deletes it whole.
         if (Test-KqsDir $StackDir) {
             Say "Removing $StackDir"
-            Remove-Item $StackDir -Recurse -Force -ErrorAction SilentlyContinue
+            # The lock file is in the folder, and open files cannot be deleted.
+            Unlock-StackDir
+            try { Remove-TreeItem (Get-Item -LiteralPath $StackDir -Force) } catch { }
             if (-not (Test-Path $StackDir)) { Ok "removed $StackDir" }
             else { Warn "Could not fully remove $StackDir - delete it by hand." }
         } else {
@@ -233,6 +364,8 @@ if (Test-Path $StackDir) {
         }
     }
 }
+
+Unlock-StackDir
 
 Write-Host ''
 if ($Keep) {

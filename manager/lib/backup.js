@@ -9,6 +9,7 @@
 // (with --post-file), tar, pg_dump and pg_restore, and it is already present on the box.
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { CONF_DIR } from './paths.js';
 import { readEnvFile, readJson, writeJson } from './store.js';
@@ -128,7 +129,9 @@ let helperSeq = 0;
 function stoppable(args) {
     const quiet = (a) => spawn('docker', a, { stdio: 'ignore' }).on('error', () => {});
     if (args[0] === 'run') {
-        const name = `kqs-backup-${process.pid}-${(helperSeq += 1)}`;
+        // Random as well: under tini the panel is pid 1 after every restart and the count starts
+        // over, so a helper left from before a restart held the next backup's name (audit S3).
+        const name = `kqs-backup-${process.pid}-${(helperSeq += 1)}-${crypto.randomBytes(4).toString('hex')}`;
         return { args: ['run', '--name', name, ...args.slice(1)], stop: () => quiet(['rm', '-f', name]) };
     }
     const prog = args[0] === 'exec' ? args[args.indexOf(DB) + 1] : null;

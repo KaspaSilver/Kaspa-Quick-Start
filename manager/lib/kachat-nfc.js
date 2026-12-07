@@ -37,6 +37,10 @@ export const CONTAINER = 'kaspa-node-kachat-nfc';
 // helper fetches is KaChat-NFC's business, and isolation from the other containers is the point.
 // Made here rather than in docker-compose.yml, because compose
 // refuses a network of that name it did not make itself, and the panel can join it while running.
+// What this cannot close: a Docker bridge network is reachable from the Linux host itself, so
+// any program or user on this server can call the helper while it runs. Only a token on the
+// helper closes that, and that is a change in KaChat-NFC. Keeping it running only while the
+// page is open (the idle stop below, and stopLeftoverHelper at boot) keeps that window short.
 const NETWORK = 'kaspa-node-nfc';
 const PANEL_CONTAINER = 'kaspa-node-manager';
 const HELPER_PORT = 18421;
@@ -205,6 +209,27 @@ function scheduleIdleStop() {
         await docker(['rm', '-f', CONTAINER], { timeoutMs: 30_000 }).catch(() => {});
     }, IDLE_MS);
     idleTimer.unref?.();
+}
+
+/**
+ * At panel boot: a helper still running was started by a panel that is gone, so no idle timer
+ * here will ever stop it, and it would keep USB and an open, token-less API until the next
+ * start or a reboot (audit X5). Stops it, unless this panel has already started one itself.
+ */
+export async function stopLeftoverHelper(log = () => {}) {
+    if (idleTimer) return false;
+    const st = await docker(['inspect', '--format', '{{.State.Running}}', CONTAINER], { timeoutMs: 15_000 }).catch(() => null);
+    if (st?.stdout?.trim() !== 'true') return false;
+    // Checked again: a start could have begun while the inspect ran.
+    if (idleTimer) return false;
+    try {
+        await docker(['rm', '-f', CONTAINER], { timeoutMs: 30_000 });
+    } catch (err) {
+        log(`nfc: could not stop the NFC helper left running by the previous panel: ${err.message}`);
+        return false;
+    }
+    log('nfc: stopped the NFC helper left running by the previous panel; the page starts it again when it is opened');
+    return true;
 }
 
 // The three calls the page may make, and how long each may take (a load is about 20 seconds).

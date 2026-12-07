@@ -78,6 +78,7 @@ import {
     clientKey,
     loginBlockedFor,
     attemptPassword,
+    attemptSecret,
 } from './lib/auth.js';
 
 // Identifies this manager process, and nothing more. The panel reads it on
@@ -102,6 +103,11 @@ const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'publ
 const KASPAD_SERVICE = process.env.KASPAD_SERVICE || 'kaspad';
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
+
+// The stack folder as its own computer writes it. install.ps1 sets STACK_DIR with forward
+// slashes (C:/Users/...), which Windows people do not recognise or paste into Explorer (I5).
+const WINDOWS_STACK = /^[A-Za-z]:[\\/]/.test(STACK_HOST) || STACK_HOST.includes('\\');
+const STACK_HOST_SHOWN = WINDOWS_STACK ? STACK_HOST.replace(/\//g, '\\') : STACK_HOST;
 
 // ------------------------------------------------------------- http helpers --
 
@@ -466,7 +472,15 @@ const routes = [];
 const route = (method, pattern, handler, { auth = true } = {}) =>
     routes.push({ method, pattern, handler, auth });
 
-route('GET', /^\/healthz$/, async (req, res) => sendJson(res, 200, { ok: true }), { auth: false });
+route(
+    'GET',
+    /^\/healthz$/,
+    async (req, res) => {
+        sendJson(res, 200, { ok: true });
+        healthzAnswered(req);
+    },
+    { auth: false },
+);
 
 // True when this request reached the panel through a reverse proxy rather than
 // on the panel's own port. Our nginx vhost sets X-Forwarded-* headers on the way
@@ -548,13 +562,22 @@ route(
  * returns false when it is not the password.
  */
 async function confirmPassword(req, res, password) {
+    return confirmSecret(req, res, (key) => attemptPassword(key, String(password ?? '')), 'That is not the current password.');
+}
+
+/**
+ * confirmPassword for any secret: `attempt(key)` is auth's attemptPassword or attemptSecret
+ * for it, `wrong` is what a wrong one is told (with 403). The first password's setup code
+ * comes here too (audit X3).
+ */
+async function confirmSecret(req, res, attempt, wrong) {
     const key = clientKey(req);
     const wait = loginBlockedFor(key);
     if (wait) {
         fail(res, 429, `Too many wrong passwords. Try again in ${wait} s.`);
         return false;
     }
-    const r = await attemptPassword(key, String(password ?? ''));
+    const r = await attempt(key);
     if (r.busy) {
         fail(res, 429, 'Busy checking other sign-ins. Try again in a moment.');
         return false;
@@ -566,7 +589,7 @@ async function confirmPassword(req, res, password) {
     if (!r.ok) {
         await new Promise((done) => setTimeout(done, r.hold));
         // 403, not 401: 401 means "signed out" to the page, and this session is still good.
-        fail(res, 403, 'That is not the current password.');
+        fail(res, 403, wrong);
         return false;
     }
     return true;
@@ -1357,7 +1380,7 @@ route('GET', /^\/api\/proxies$/, async (req, res) => {
  * failure there is returned as a warning: in the job log through onLine, and for the caller
  * to put in its answer (audit #12). It used to reach the server log only.
  */
-async function saveProxyList(list, cfg, onLine) {
+async function saveProxyList(list, cfg, onLine, later) {
     const say = onLine ?? log;
     const warnings = [];
     const warn = (line) => {
@@ -1369,7 +1392,9 @@ async function saveProxyList(list, cfg, onLine) {
     nginx.writeAll(list, cfg, renderOptions());
     // With the proxy off the files are still written, so switching it on later
     // brings up everything that was configured meanwhile (applyProxyState syncs the tunnel).
-    if (proxyEnabled()) {
+    // Whether there is an nginx to reload is asked of Docker, not the flag: on with nginx
+    // stopped (an install, a crash), every save failed its reload and was rolled back (audit #4).
+    if (await proxyRunning()) {
         await nginx.reload();
         onLine?.('Reverse proxy reloaded.');
         // A name taking on or giving up Kaspad gRPC changes its tunnel route, after nginx serves it.
@@ -1389,8 +1414,13 @@ async function saveProxyList(list, cfg, onLine) {
         }
     }
     // Kaspad's gRPC listener follows the published gRPC hosts (nodeSiblings). Only the setup
-    // wizard used to turn it on, so a gRPC host added here answered 502 (audit #13).
-    if (nginx.grpcNames(list).sort().join(',') !== grpcBefore) await followGrpcListener(onLine, warn);
+    // wizard used to turn it on, so a gRPC host added here answered 502 (audit #13). Given
+    // `later`, it is left there for the caller to run once the proxy-list lock is let go: in
+    // a job it can recreate the node, minutes in which every other name change waited (S5).
+    if (nginx.grpcNames(list).sort().join(',') !== grpcBefore) {
+        if (later) later.push(() => followGrpcListener(onLine, warn));
+        else await followGrpcListener(onLine, warn);
+    }
     return warnings;
 }
 
@@ -1507,6 +1537,8 @@ async function changeProxy(req, res, match, body) {
     if (errors.length) return fail(res, 400, 'The proxy host has problems.', { details: errors });
 
     nginx.storeBasicAuth(proxy);
+    // Switched back on, and checked again above: why it was switched off no longer applies.
+    if (proxy.enabled !== false) delete proxy.disabledReason;
     list[index] = proxy;
 
     let warnings;
@@ -1610,17 +1642,55 @@ function refuseWhileQueueBusy(res, what) {
  */
 let replacing = null;
 
-function markReplacing(what, container) {
-    replacing = { what, container };
+// How long a sidecar found at boot is waited for at most. It has already replaced this panel;
+// what it has left is a minute or two of checks and tidying, so one still running after this
+// has hung, and it was holding every change, the backup and Nextcloud's cron for good (audit #3).
+const BOOT_SIDECAR_MAX_MS = 15 * 60_000;
+
+/**
+ * `booted`: found running when this panel started, so it is the sidecar that put this panel
+ * here (bootstrap), not one this panel started.
+ */
+function markReplacing(what, container, { booted = false } = {}) {
+    replacing = { what, container, booted };
     if (!container) return;
     const watch = setInterval(async () => {
         const state = await dockerctl.containerState(container).catch(() => null);
+        if (replacing?.container !== container) return clearInterval(watch);
         if (!state || state.running) return;
         clearInterval(watch);
-        if (replacing?.container === container) replacing = null;
-        log(`${container} finished; this panel is still the one running`);
+        doneReplacing(`${container} finished; this panel is still the one running`);
     }, 3_000);
     watch.unref?.();
+    if (booted && container !== 'kaspa-node-teardown') {
+        setTimeout(() => {
+            if (replacing?.container === container) doneReplacing(`${container} is still running after ${BOOT_SIDECAR_MAX_MS / 60_000} minutes; this panel carries on without waiting for it`);
+        }, BOOT_SIDECAR_MAX_MS).unref?.();
+    }
+}
+
+/** The sidecar is no longer a danger: changes are taken again, and what boot held back runs. */
+function doneReplacing(why) {
+    replacing = null;
+    log(why);
+    if (bootJobsOwed) runBootJobs().catch((err) => log(`the start-up jobs did not run: ${err.message}`));
+}
+
+/**
+ * The update sidecar's last step that can replace this panel is waiting for /healthz to
+ * answer it: once it has (selfservice's update script, a `docker exec ... curl` from inside
+ * this container), it only tidies up, so this panel is the one that stays (audit #3). Told
+ * apart from the image's own health check, which asks with node's fetch.
+ */
+function healthzAnswered(req) {
+    if (!replacing?.booted || replacing.container !== 'kaspa-node-panel-update') return;
+    const peer = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/, '');
+    if (!isLoopbackIp(peer) || !/^curl\//.test(String(req.headers['user-agent'] ?? ''))) return;
+    const container = replacing.container;
+    // A moment later, so the sidecar has read the answer and left its wait.
+    setTimeout(() => {
+        if (replacing?.container === container) doneReplacing(`${container} has seen this panel answer; it no longer holds changes back`);
+    }, 5_000).unref?.();
 }
 
 const replacingMessage = () =>
@@ -1808,28 +1878,32 @@ route('GET', /^\/api\/publish$/, async (req, res) => {
  * A name that a service still answers on is refused, so a vhost never points at
  * a name the panel no longer knows about.
  */
-route('DELETE', /^\/api\/domains\/([a-f0-9]{12})$/, async (req, res, match) => {
-    const list = loadDomains();
-    const record = list.find((d) => d.id === match[1]);
-    if (!record) return fail(res, 404, 'No such domain.');
+// Inside the proxy-list lock, all of it: checked outside, a host saved on the name meanwhile
+// (a publish waiting on the lock) was left pointing at a name that is gone (audit S5).
+route('DELETE', /^\/api\/domains\/([a-f0-9]{12})$/, (req, res, match) =>
+    withProxyList(async () => {
+        const list = loadDomains();
+        const record = list.find((d) => d.id === match[1]);
+        if (!record) return fail(res, 404, 'No such domain.');
 
-    const inUse = loadProxies().find((p) => p.domain === record.domain);
-    if (inUse) {
-        const service = publish.SERVICES.find((sv) => sv.kind === inUse.target?.kind);
-        return fail(res, 409, `${record.domain} is still publishing ${service?.label ?? 'a proxy host'}.`, {
-            details: ['Set that service back to "not published" first, then remove the name.'],
-        });
-    }
+        const inUse = loadProxies().find((p) => p.domain === record.domain);
+        if (inUse) {
+            const service = publish.SERVICES.find((sv) => sv.kind === inUse.target?.kind);
+            return fail(res, 409, `${record.domain} is still publishing ${service?.label ?? 'a proxy host'}.`, {
+                details: ['Set that service back to "not published" first, then remove the name.'],
+            });
+        }
 
-    const notes = [];
-    try {
-        await cloudflare.removeName(record, (line) => notes.push(line));
-    } catch (err) {
-        return fail(res, err.status ?? 502, `Cloudflare did not take ${record.domain} off the tunnel: ${err.message}`);
-    }
-    saveDomains(loadDomains().filter((d) => d.id !== record.id));
-    sendJson(res, 200, { ok: true, notes });
-});
+        const notes = [];
+        try {
+            await cloudflare.removeName(record, (line) => notes.push(line));
+        } catch (err) {
+            return fail(res, err.status ?? 502, `Cloudflare did not take ${record.domain} off the tunnel: ${err.message}`);
+        }
+        saveDomains(loadDomains().filter((d) => d.id !== record.id));
+        sendJson(res, 200, { ok: true, notes });
+    }),
+);
 
 /** Tries a name that could not go on the tunnel again, once whatever was in the way is gone. */
 route('POST', /^\/api\/domains\/([a-f0-9]{12})\/retry$/, async (req, res, match) => {
@@ -1886,11 +1960,15 @@ route('POST', /^\/api\/publish\/([a-z][a-z-]*)$/, async (req, res, match) => {
  * Shared by the dropdown on the services page and by the setup wizard, so both
  * produce exactly the same proxy host. Returns it with saveProxyList's warnings.
  */
-function attachDomain(service, domain, extras = null, onLine = undefined) {
-    return withProxyList(() => attachDomainNow(service, domain, extras, onLine));
+async function attachDomain(service, domain, extras = null, onLine = undefined) {
+    const later = [];
+    const out = await withProxyList(() => attachDomainNow(service, domain, extras, onLine, later));
+    // Outside the lock (saveProxyList): the node's gRPC listener, which can recreate it.
+    for (const step of later) await step();
+    return out;
 }
 
-async function attachDomainNow(service, domain, extras, onLine) {
+async function attachDomainNow(service, domain, extras, onLine, later) {
     const list = loadProxies();
     const index = service.multiple ? -1 : list.findIndex((p) => p.target?.kind === service.kind);
     // Where it sits on that name depends on what is already there. Throws with
@@ -1939,7 +2017,7 @@ async function attachDomainNow(service, domain, extras, onLine) {
 
     let warnings;
     try {
-        warnings = await saveProxyList(list, loadNodeConfig(), onLine);
+        warnings = await saveProxyList(list, loadNodeConfig(), onLine, later);
     } catch (cause) {
         // Roll back so a configuration nginx rejects never stays on disk.
         const rolled = loadProxies().filter((p) => p.id !== proxy.id);
@@ -1965,7 +2043,7 @@ route('POST', /^\/api\/cloudflare\/connect$/, async (req, res) => {
     if (!token) return fail(res, 400, 'Paste the API token from Cloudflare first.');
     const job = startJob('Connect Cloudflare', async (onLine) => {
         // The tunnel delivers every request to nginx, so it has to be there to answer.
-        if (!proxyEnabled()) {
+        if (!proxyEnabled() || !(await proxyRunning())) {
             onLine('Starting the reverse proxy, which answers for every name on the tunnel.');
             await applyProxyState(true, onLine);
         }
@@ -2027,12 +2105,15 @@ async function customTarget(raw) {
  * own port on an address of this machine is the panel, whichever address it is reached by,
  * Docker's gateway (172.17.0.1) included.
  */
-async function customTargetProblem(host, port) {
+async function customTargetProblem(host, port, { recheck = false } = {}) {
     const name = String(host ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (name.startsWith('kaspa-node-') || stackHostnames().has(name)) {
         return `${host} is part of this stack, not something else on your network. Publish it from its own service instead.`;
     }
     const addresses = (await network.resolveHost(name)).map(normalIp);
+    // A saved name that does not resolve for a moment (the DNS server restarting) reaches
+    // nothing at all, so the recheck leaves it alone.
+    if (!addresses.length && recheck) return null;
     if (!addresses.length) return `${host} does not resolve to an address from here. Check the name, or use the device's address, like 192.168.1.20.`;
     const named = !net.isIP(name);
     if (addresses.some((a) => isLoopbackIp(a) || a === '0.0.0.0' || a === '0:0:0:0:0:0:0:0')) {
@@ -2045,6 +2126,33 @@ async function customTargetProblem(host, port) {
         return 'That is this panel. It cannot be published as something else on the network.';
     }
     return null;
+}
+
+/**
+ * Custom targets are checked when saved, but nginx looks the name up again every few seconds,
+ * so a name can later be pointed into the stack or at this panel (audit X2). Saved hosts that
+ * go by a name are checked again with the same rules, at start and every few minutes; one that
+ * fails now is switched off, with why in its `disabledReason` and in the log. Switching it back
+ * on is a save, which checks it again.
+ */
+const CUSTOM_RECHECK_MS = 5 * 60_000;
+function recheckCustomTargets() {
+    return withProxyList(async () => {
+        const list = loadProxies();
+        const off = [];
+        for (const p of list) {
+            if (p.target?.kind !== 'custom' || p.enabled === false || net.isIP(String(p.target.host ?? '').replace(/^\[|\]$/g, ''))) continue;
+            const problem = await customTargetProblem(p.target.host, p.target.port, { recheck: true });
+            if (!problem) continue;
+            p.enabled = false;
+            p.disabledReason = `Switched off ${new Date().toISOString()}: ${problem}`;
+            off.push(p);
+            log(`publishing: ${p.domain} is switched off. ${problem}`);
+        }
+        if (!off.length) return;
+        // Not rolled back if nginx refuses: the hosts stay off on disk, which is the safe way round.
+        await saveProxyList(list, loadNodeConfig()).catch((err) => log(`publishing: nginx did not take the switched-off hosts: ${err.message}`));
+    });
 }
 
 /**
@@ -2204,7 +2312,8 @@ route('POST', /^\/api\/setup\/([a-z][a-z-]*)$/, async (req, res, match) => {
         }
 
         // --- whatever this service needs before it can answer ---------------
-        if (!proxyEnabled()) {
+        // Running, not only switched on: an install left the flag on with nginx stopped (audit #4).
+        if (!proxyEnabled() || !(await proxyRunning())) {
             onLine('Starting the reverse proxy and the tunnel connector.');
             await applyProxyState(true, onLine);
         } else if (!(await dockerctl.containerState(cloudflare.CONTAINER)).running) {
@@ -2405,6 +2514,8 @@ route('GET', /^\/api\/mining$/, async (req, res, match, url) => {
 });
 
 const proxyEnabled = () => loadManagerConfig().proxy.enabled === true;
+/** Whether the reverse proxy's container is running now, which the flag alone does not say. */
+const proxyRunning = async () => (await dockerctl.containerState(dockerctl.PROXY_CONTAINER).catch(() => null))?.running === true;
 
 /**
  * Reloads nginx, unless the proxy is switched off. Several flows regenerate
@@ -2432,7 +2543,9 @@ async function applyProxyState(enabled, onLine = () => {}) {
 
     if (!enabled) {
         onLine('Stopping the reverse proxy and the tunnel connector. Every public name stops answering.');
-        await dockerctl.compose(['rm', '-sf', 'proxy', 'cloudflared'], { onLine, profile: 'proxy', timeoutMs: 5 * 60_000 });
+        // Stopped, not removed: "installed" is the container being there, so removing it made
+        // the sidebar offer Install and refuse Start (audit #2).
+        await dockerctl.compose(['stop', 'proxy', 'cloudflared'], { onLine, profile: 'proxy', timeoutMs: 5 * 60_000 });
         return;
     }
     nginx.writeAll(loadProxies(), loadNodeConfig(), renderOptions());
@@ -2643,6 +2756,9 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
 
     onLine('Starting containers...');
     await dockerctl.compose(['up', '-d', ...app.services], { onLine, profile: app.profile, timeoutMs: 20 * 60_000 });
+    // As in Update: a cancel that landed after the last docker call must not leave a record of
+    // a build the queue calls cancelled (audit S7).
+    dockerctl.throwIfCancelled();
 
     // Record what was built so "commits behind" can be answered later.
     if (upstream && ncTag !== 'stable') {
@@ -4102,8 +4218,9 @@ async function hostIsThisMachine(req) {
  * the password is set.
  */
 const SETUP_CODE_FILE = path.join(CONF_DIR, 'first-password-code');
-// As the owner's computer names it: a Windows stack folder takes backslashes.
-const SETUP_CODE_HOST = STACK_HOST.includes('\\') ? `${STACK_HOST.replace(/\\+$/, '')}\\conf\\first-password-code` : path.join(STACK_HOST, 'conf', 'first-password-code');
+// As the owner's computer names it: a Windows stack folder takes backslashes, also when
+// install.ps1 wrote it with forward ones (C:/Users/...), which Explorer would not open (I5).
+const SETUP_CODE_HOST = WINDOWS_STACK ? `${STACK_HOST_SHOWN.replace(/\\+$/, '')}\\conf\\first-password-code` : path.join(STACK_HOST, 'conf', 'first-password-code');
 
 async function setupCodeNeeded() {
     return !authConfigured() && isLoopbackBind() && (await onDockerDesktop()) === true;
@@ -4112,11 +4229,13 @@ async function setupCodeNeeded() {
 function setupCode() {
     try {
         const code = fs.readFileSync(SETUP_CODE_FILE, 'utf8').trim();
-        if (/^[a-z0-9]{10}$/.test(code)) return code;
+        // 16 now; 10 from before, kept: the owner may already have read it.
+        if (/^[a-z0-9]{10}$|^[0-9a-f]{16}$/.test(code)) return code;
     } catch {
         /* none yet */
     }
-    const code = crypto.randomBytes(5).toString('hex');
+    // 64 bits (audit X3): guesses are also throttled now, as sign-in is (setupCodeAccepted).
+    const code = crypto.randomBytes(8).toString('hex');
     writeFileAtomic(SETUP_CODE_FILE, `${code}\n`, { mode: 0o600 });
     return code;
 }
@@ -4125,6 +4244,15 @@ function setupCodeMatches(given) {
     const a = Buffer.from(String(given ?? '').trim().toLowerCase());
     const b = Buffer.from(setupCode());
     return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * The setup code checked the way sign-in checks a password (audit X3): the same per-client
+ * lock-out and queue, and a wrong one held back, so guessing it is no faster than guessing a
+ * password. Answers the request itself and returns false when the code is not right.
+ */
+async function setupCodeAccepted(req, res, given) {
+    return confirmSecret(req, res, (key) => attemptSecret(key, async () => setupCodeMatches(given)), await firstPasswordRefusal());
 }
 
 /** What the first-run screen says when the first password is refused: what to do instead. */
@@ -4155,7 +4283,8 @@ route(
         return fail(res, 403, await firstPasswordRefusal());
     } else if (!(await peerIsThisMachine(req))) {
         // Docker Desktop: the code from the stack folder stands in for the connection's proof.
-        if (!(await setupCodeNeeded()) || !setupCodeMatches(body.code)) return fail(res, 403, await firstPasswordRefusal());
+        if (!(await setupCodeNeeded())) return fail(res, 403, await firstPasswordRefusal());
+        if (!(await setupCodeAccepted(req, res, body.code))) return;
         usedCode = true;
     }
 
@@ -4227,7 +4356,11 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
     const job = startJob(`Install ${unit.label}`, async (onLine) => {
         // What was switched on below, undone if the install fails or is cancelled: saved first,
         // a failed install left the service marked on, and the node's args following it.
+        // Each step answers false when it left the setting alone: a route saved it again while
+        // the build ran, and that later wish stands (audit S1).
         const undo = [];
+        // Whether what this job saved is still what is saved, as JSON.
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
         // Whatever the service needs written before it starts. Enabling it in
         // the apps config keeps the rest of the panel agreeing with reality.
@@ -4238,14 +4371,18 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
             apps.saveAppsConfig(appsCfg);
             apps.writeAppsEnv(appsCfg);
             apps.renderAppsPortsOverride(appsCfg);
+            // As read back, so defaults the loader fills in compare equal.
+            const ours = apps.loadAppsConfig()[match[1]];
             if (was !== true) undo.push(() => {
                 const back = apps.loadAppsConfig();
+                if (!same(back[match[1]], ours)) return false;
                 back[match[1]].enabled = was;
                 apps.saveAppsConfig(back);
                 apps.writeAppsEnv(back);
                 apps.renderAppsPortsOverride(back);
                 // The node's listeners follow the enabled apps (nodeSiblings).
                 writeArgsFile(loadNodeConfig(), nodeSiblings());
+                return true;
             });
         }
 
@@ -4253,49 +4390,50 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
         // the rest of the panel reads those rather than asking docker. Starting
         // a container without setting them leaves a service that is running and
         // that every screen still describes as off.
-        if (match[1] === 'proxy') {
-            const mgr = loadManagerConfig();
-            const was = mgr.proxy.enabled;
-            mgr.proxy.enabled = true;
-            saveManagerConfig(mgr);
-            nginx.writeAll(loadProxies(), loadNodeConfig(), renderOptions());
-            if (was !== true) undo.push(() => {
-                const back = loadManagerConfig();
-                back.proxy.enabled = was;
-                saveManagerConfig(back);
-            });
-        }
+        //
+        // Not the proxy's: installing only creates its containers, and marked on with nginx
+        // stopped, every host save tried to reload it and was rolled back (audit #4). Its
+        // switch (queueProxyState) sets the flag when it starts them. Its files are written
+        // now, so the container is created with them.
+        if (match[1] === 'proxy') nginx.writeAll(loadProxies(), loadNodeConfig(), renderOptions());
         if (match[1] === 'mining') {
             const miningCfg = bridge.loadBridgeConfig();
             const was = miningCfg.enabled;
             miningCfg.enabled = true;
             bridge.saveBridgeConfig(miningCfg);
             bridge.writeBridgeFiles(miningCfg, loadNodeConfig());
+            const ours = bridge.loadBridgeConfig();
             if (was !== true) undo.push(() => {
                 const back = bridge.loadBridgeConfig();
+                if (!same(back, ours)) return false;
                 back.enabled = was;
                 bridge.saveBridgeConfig(back);
                 bridge.writeBridgeFiles(back, loadNodeConfig());
                 writeArgsFile(loadNodeConfig(), nodeSiblings());
+                return true;
             });
         }
 
         // The testnet indexer is built from K-Digital-Freedom-Indexer at KACHAT_REF; record which
         // commit, so its Updates tab can say whether it is behind.
+        let installed = false;
         try {
             const upstream =
                 match[1] === 'kachat-testnet'
                     ? await selfservice.latestCommit({ repo: apps.APPS.kachat.repo, ref: readEnvFile().KACHAT_REF || 'main' }).catch(() => null)
                     : null;
             await lifecycle.install(match[1], onLine);
+            installed = true;
             dockerctl.throwIfCancelled();
             if (upstream) apps.writeBuildRecord('kachat-testnet', { sha: upstream.sha, ref: readEnvFile().KACHAT_REF || 'main', builtAt: new Date().toISOString() });
         } catch (err) {
-            if (undo.length) {
+            // A cancel that lands once the install is done leaves it installed, so it stays on:
+            // switched off, its containers stayed and every screen called it off (audit S1).
+            if (undo.length && !installed) {
                 onLine(`${unit.label} is not installed, so it is switched off again.`);
                 for (const step of undo) {
                     try {
-                        step();
+                        if (!step()) onLine('Its setting was saved again while this ran, so it is left as it is now.');
                     } catch (e) {
                         onLine(`Could not switch it off again: ${e.message}`);
                     }
@@ -4361,9 +4499,11 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, 
     if (!unit) return fail(res, 404, 'No such service.');
 
     const running = match[2] === 'start';
+    // Before the installed check: an older version's Stop removed the proxy's containers, and
+    // queueProxyState's `up -d` creates them again (audit #2).
+    if (match[1] === 'proxy') return queueProxyState(res, running);
     const state = await lifecycle.status(match[1]);
     if (!state.installed) return fail(res, 409, `${unit.label} is not installed yet.`);
-    if (match[1] === 'proxy') return queueProxyState(res, running);
 
     const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
         await lifecycle.setRunning(match[1], running, onLine);
@@ -4488,7 +4628,9 @@ route('POST', /^\/api\/kachat\/deleted-channels$/, async (req, res, match, url) 
     const asked = body.channels.map((c) => String(c).trim().toLowerCase());
     const bad = asked.filter((c) => !/^[a-z0-9][a-z0-9._-]{0,35}$/.test(c));
     if (bad.length) return fail(res, 400, 'Some channel names are not valid.', { details: [...new Set(bad)].slice(0, 20) });
-    const channels = [...new Set(asked)].slice(0, 500);
+    const channels = [...new Set(asked)];
+    // Refused too: cut at 500, the rest came back after a reload without a word (audit S6).
+    if (channels.length > 500) return fail(res, 400, `That is ${channels.length} channels. Up to 500 can be kept deleted.`);
     const cfg = loadManagerConfig();
     cfg.deletedChannels[namesNet(url)] = channels;
     saveManagerConfig(cfg);
@@ -5141,7 +5283,7 @@ route('POST', /^\/api\/push\/config$/, async (req, res) => {
 route('GET', /^\/api\/system$/, async (req, res) => {
     sendJson(res, 200, {
         panelVersion: PANEL_VERSION,
-        stackDir: STACK_HOST,
+        stackDir: STACK_HOST_SHOWN,
         lastUpdate: selfservice.lastUpdate(),
         // The branch the panel runs: 'main', or an experimental one (System > Experimental).
         panelRef: selfservice.panelRef(),
@@ -5502,6 +5644,10 @@ route('POST', /^\/api\/system\/teardown$/, async (req, res) => {
     if (String(body.confirm || '') !== 'DELETE EVERYTHING') {
         return fail(res, 400, 'Type DELETE EVERYTHING to confirm.');
     }
+    // And the password: a session alone, a borrowed or left-open browser, must not be enough
+    // to delete the node, its chain and every wallet key (audit X7). Before the queue checks
+    // below, so nothing awaits between the last of them and replacePanel.
+    if (!(await confirmPassword(req, res, body.password))) return;
     // First, like every other way of replacing the panel (audit #25): the job that shows
     // the removal would only queue behind what runs, and the removal kills that anyway.
     if (refuseWhileQueueBusy(res, 'Removing everything')) return;
@@ -5680,7 +5826,11 @@ let machineName = '';
 
 // Names no public DNS answers for, so no web page can point one at this machine.
 // A Tailscale name (.ts.net) resolves only inside its own tailnet, so it counts the same.
-const LOCAL_NAME = /(^|\.)(local|lan|home|internal|home\.arpa|localhost|ts\.net)$/;
+// Routers' own suffixes too (audit X8): .localdomain, .router and .intranet are not in the
+// public root, and ICANN withheld .corp and .home for good. Not .fritz.box: .box is a public
+// top-level domain and fritz.box is registered there, so a page could point a name under it
+// at this machine. PANEL_HOSTS takes such a name, as the 421 says.
+const LOCAL_NAME = /(^|\.)(local|lan|home|internal|home\.arpa|localhost|localdomain|router|intranet|corp|ts\.net)$/;
 
 /** Names the owner added in .env (PANEL_HOSTS, comma or space separated): a DDNS name, say. */
 const extraHosts = () =>
@@ -5957,11 +6107,53 @@ async function closeOldPorts() {
     });
 }
 
+/**
+ * The jobs every start owes: kaspad's arguments put right, and the old proxy ports closed.
+ * Held while the sidecar that started this panel is finishing, since it can still replace it
+ * and would cut them off half way, and run once it is done (doneReplacing). Skipped instead,
+ * they waited for the next start, which after every panel update skipped them again (audit #3).
+ */
+let bootJobsOwed = false;
+async function runBootJobs() {
+    if (replacing) {
+        if (!bootJobsOwed) log(`the start-up jobs wait until ${replacing.what.toLowerCase()} is done`);
+        bootJobsOwed = true;
+        return;
+    }
+    bootJobsOwed = false;
+    // Self-heal the first-boot race. kaspad and this container start together,
+    // and kaspad reads its arguments file the instant it boots -- so on a fresh
+    // install it can start before the file exists and come up on kaspad's own
+    // defaults: gRPC on loopback and no wRPC at all, which this panel cannot
+    // talk to at all.
+    //
+    // The check is against a hash recorded when the container was last created,
+    // not the file's timestamp: bootstrap rewrites that file on every start, so
+    // a timestamp comparison would recreate the node every time the manager
+    // restarted.
+    try {
+        const state = await dockerctl.containerState(dockerctl.KASPAD_CONTAINER);
+        if (state.running && argsDrifted()) {
+            log('kaspad is running with different arguments than configured - recreating it');
+            const cfg = loadNodeConfig();
+            startJob('Apply kaspad arguments', (onLine) => applyNodeConfig(cfg, onLine));
+        }
+    } catch (err) {
+        log(`could not compare kaspad against its arguments: ${err.message}`);
+    }
+    if (proxyEnabled()) await closeOldPorts().catch((e) => log('could not close the old proxy ports:', e.message));
+}
+
 async function bootstrap() {
     ensureDirs();
     protectManagerConfig();
-    // KaChat Bot runs unprivileged (BOT-008): hand it its bots file once at start.
-    bots.readBots();
+    // KaChat Bot runs unprivileged (BOT-008): hand it its bots file once at start. A bots file
+    // that can't be read (nor its .bak) is said, not fatal: the panel has to come up to fix it.
+    try {
+        bots.readBots();
+    } catch (err) {
+        log(`The bots file can't be read: ${err.message}`);
+    }
 
     if (!fs.existsSync(NODE_CONFIG_FILE)) saveNodeConfig(structuredClone(DEFAULT_NODE_CONFIG));
     if (!fs.existsSync(PROXIES_FILE)) saveProxies([]);
@@ -6022,29 +6214,7 @@ async function bootstrap() {
     // this panel can still be replaced, so it holds off as the one that started it did. Asked
     // before any job below starts: one started first would be cut off half way.
     const sidecar = await selfservice.runningSidecar().catch(() => null);
-    if (sidecar) markReplacing(selfservice.SIDECARS[sidecar], sidecar);
-
-    // Self-heal the first-boot race. kaspad and this container start together,
-    // and kaspad reads its arguments file the instant it boots -- so on a fresh
-    // install it can start before the file exists and come up on kaspad's own
-    // defaults: gRPC on loopback and no wRPC at all, which this panel cannot
-    // talk to at all.
-    //
-    // The check is against a hash recorded when the container was last created,
-    // not the file's timestamp: bootstrap rewrites that file on every start, so
-    // a timestamp comparison would recreate the node every time the manager
-    // restarted. Not while a sidecar is finishing: the next start checks again.
-    try {
-        const state = await dockerctl.containerState(dockerctl.KASPAD_CONTAINER);
-        if (state.running && argsDrifted() && replacing) {
-            log('kaspad is running with different arguments than configured - left for the next start, a panel update is finishing');
-        } else if (state.running && argsDrifted()) {
-            log('kaspad is running with different arguments than configured - recreating it');
-            startJob('Apply kaspad arguments', (onLine) => applyNodeConfig(cfg, onLine));
-        }
-    } catch (err) {
-        log(`could not compare kaspad against its arguments: ${err.message}`);
-    }
+    if (sidecar) markReplacing(selfservice.SIDECARS[sidecar], sidecar, { booted: true });
 
     // Decide the proxy's state once, for installs that predate it being
     // optional: if it is already running or there are hosts configured, it was
@@ -6057,7 +6227,7 @@ async function bootstrap() {
         log(`reverse proxy: ${mgr.proxy.enabled ? 'on (already in use)' : 'off (nothing configured)'}`);
     }
 
-    if (mgr.proxy.enabled) await closeOldPorts().catch((e) => log('could not close the old proxy ports:', e.message));
+    await runBootJobs();
     // A tunnel gRPC change that failed last time (or was saved with the proxy off) is retried
     // at every start (audit #12). In the background: it may call Cloudflare and restart the connector.
     if (mgr.proxy.enabled) cloudflare.syncGrpc(log).catch((e) => log(`The tunnel route for gRPC was not updated: ${e.message}`));
@@ -6072,8 +6242,19 @@ async function bootstrap() {
     // K Nextcloud's background jobs: there are almost no page loads to run them from.
     setInterval(() => !jobs.busy && !replacing && nextcloud.runCron().catch(() => {}), 5 * 60_000).unref?.();
     // The NFC helper runs only while its page is open; one left from before a restart goes, and
-    // so does any image built for an older release.
-    kachatNfc.stopServerHelper().then(() => kachatNfc.removeOldImages()).catch(() => {});
+    // so does any image built for an older release. A helper an earlier panel left running
+    // keeps USB access, and its idle timer went with that panel (audit X5): stopLeftoverHelper,
+    // when kachat-nfc.js has it, stops it first.
+    Promise.resolve()
+        .then(() => kachatNfc.stopLeftoverHelper?.(log))
+        .catch((e) => log(`the NFC helper left running was not stopped: ${e.message}`))
+        .then(() => kachatNfc.stopServerHelper())
+        .then(() => kachatNfc.removeOldImages())
+        .catch(() => {});
+
+    // Custom targets whose name now points somewhere they may not (audit X2).
+    recheckCustomTargets().catch((e) => log(`publishing: custom targets were not checked: ${e.message}`));
+    setInterval(() => recheckCustomTargets().catch(() => {}), CUSTOM_RECHECK_MS).unref?.();
 
     // The names paths follow whether each Usernames server is really running (KQS-013).
     reconcileNamesRoutes().catch((e) => log('names route', e));

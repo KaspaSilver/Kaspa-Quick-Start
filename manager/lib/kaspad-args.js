@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { KASPAD_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE, PORTS_OVERRIDE, PORTS_TESTNET_OVERRIDE } from './paths.js';
+import path from 'node:path';
+import { KASPAD_ARGS_FILE, KASPAD_MOUNT_DIR, KASPAD_TESTNET_ARGS_FILE, PORTS_OVERRIDE, PORTS_TESTNET_OVERRIDE } from './paths.js';
 import { NETWORKS, writeFileAtomic } from './store.js';
 
 export const ports = (cfg) => NETWORKS[cfg.network] ?? NETWORKS.mainnet;
@@ -118,7 +119,33 @@ export function writeArgsFile(cfg, siblings = {}, file = KASPAD_ARGS_FILE) {
         '',
     ].join('\n');
     writeFileAtomic(file, `${header}${args.join('\n')}\n`);
+    mirrorArgsFiles();
     return args;
+}
+
+/**
+ * Copies both nodes' args files into conf/kaspad/, the only part of conf/ the node containers
+ * mount (paths.js KASPAD_MOUNT_DIR). Both on every write, so a copy that predates this (or a
+ * testnet node recreated by an update before its own args were next written) is there too;
+ * mainnet's is written at every panel start. Only a changed copy is rewritten.
+ */
+export function mirrorArgsFiles() {
+    for (const source of [KASPAD_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE]) {
+        let body;
+        try {
+            body = fs.readFileSync(source);
+        } catch {
+            continue; // not written yet: that node has never been set up
+        }
+        const copy = path.join(KASPAD_MOUNT_DIR, path.basename(source));
+        let current = null;
+        try {
+            current = fs.readFileSync(copy);
+        } catch {
+            /* first copy */
+        }
+        if (!current || !current.equals(body)) writeFileAtomic(copy, body);
+    }
 }
 
 /**

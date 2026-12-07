@@ -71,6 +71,10 @@ class JobRunner extends EventEmitter {
         if (last && last.job.name === name) {
             last.fn = fn;
             last.job.noCancel = noCancel;
+            // Asked for now, not when the job it joins was: a job that compares the time it was
+            // asked for with a later change (KasSigner On, Off, On) read the first click's time
+            // and took the Off for the newer wish (audit #10).
+            last.job.queuedAt = new Date().toISOString();
             return last.job;
         }
 

@@ -18,6 +18,16 @@
 
 set -euo pipefail
 
+# This script's own file, when it was run from one (a checkout, or the desktop app's
+# download). Read here, at the top: inside a function BASH_SOURCE[0] names the function's
+# source, which for `curl ... | bash` is "main", and that once made the current folder
+# look like a checkout. Piped in, there is no file and this stays empty.
+SELF="${BASH_SOURCE[0]:-}"
+SELF_DIR=""
+if [ -n "$SELF" ] && [ -f "$SELF" ]; then
+    SELF_DIR="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)" || SELF_DIR=""
+fi
+
 # Anything started from Finder (the desktop installer) or `do shell script` gets
 # PATH=/usr/bin:/bin:/usr/sbin:/sbin, where macOS keeps no docker CLI, and an
 # installed Docker would look missing. Add where Docker Desktop and Homebrew put
@@ -618,8 +628,12 @@ is_kqs_dir() {
 # Run from the desktop app this is root, in a folder its user owns. A symlink planted at .env
 # or conf would have root read the file it points to into .env (handed to the user after) or
 # create files in the folder it points to. Nothing the installer makes is a link, so refuse.
+# Only then: run as the folder's own user, a conf/ or proxy/ moved to another disk behind a
+# symlink is that user's choice, and reaches nothing they could not reach already.
 refuse_planted_links() {
     local p
+    [ "$(id -u)" -eq 0 ] || return 0
+    [ -n "$(find "$STACK_DIR" -maxdepth 0 ! -uid 0 2>/dev/null)" ] || return 0
     for p in .env conf proxy proxy/conf.d proxy/snippets; do
         [ -L "$STACK_DIR/$p" ] && die "$STACK_DIR/$p is a symbolic link, which the installer never makes, so nothing was changed. Remove it (rm \"$STACK_DIR/$p\") and run the installer again."
     done
@@ -634,17 +648,69 @@ check_stack_dir() {
         [ -e "$STACK_DIR" ] && die "$STACK_DIR exists and is not a folder. Choose another with --dir."
         return 0
     fi
-    [ -z "$(ls -A "$STACK_DIR" 2>/dev/null)" ] && return 0
+    # Copying a checkout into itself would delete each folder before copying it.
+    if [ -n "$SELF_DIR" ] && [ "$SELF_DIR" = "$(cd "$STACK_DIR" 2>/dev/null && pwd -P)" ]; then
+        die "$STACK_DIR is the folder this installer is running from, so it would copy that folder over itself. Nothing was changed. Choose another folder with --dir, or run the one-line install instead."
+    fi
+    # A lock left by a run that was killed is not content (lock_stack_dir deals with it).
+    [ -z "$(ls -A "$STACK_DIR" 2>/dev/null | grep -vxF "$STACK_LOCK" || true)" ] && return 0
     refuse_planted_links
     is_kqs_dir "$STACK_DIR" && return 0
     die "$STACK_DIR already has files in it and is not a Kaspa Quick Start install, so nothing was written there. Choose a new or empty folder with --dir."
 }
 
+# One install or uninstall at a time in a folder. Two at once remove and copy the same
+# folders and build together, and the desktop app's run carries on after its window is
+# closed, so a second one is easy to start. mkdir is atomic, so only one run makes the
+# lock. It holds the run's pid and start time, so a lock a killed run left behind is
+# recognised and taken over. uninstall.sh takes the same lock.
+STACK_LOCK=.kqs-lock
+LOCK_HELD=""
+
+# True while the run that wrote a lock is still going: the same pid, started at the same
+# time (a pid alone is reused, after a reboot most of all).
+lock_owner_alive() {
+    case "$1" in "" | *[!0-9]*) return 1 ;; esac
+    if [ -n "$2" ]; then
+        [ "$(ps -p "$1" -o lstart= 2>/dev/null || true)" = "$2" ]
+        return
+    fi
+    kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+}
+
+lock_stack_dir() {
+    local lock="$STACK_DIR/$STACK_LOCK" pid started
+    if ! mkdir "$lock" 2>/dev/null; then
+        pid="$(sed -n 1p "$lock/pid" 2>/dev/null || true)"
+        started="$(sed -n 2p "$lock/pid" 2>/dev/null || true)"
+        # No pid yet: a run that made the lock a moment ago and is about to write it.
+        if lock_owner_alive "$pid" "$started" \
+           || { [ -z "$pid" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin -2 2>/dev/null)" ]; }; then
+            die "Another install or uninstall is still running in $STACK_DIR. Wait for it to finish, then run this again."
+        fi
+        warn "Clearing a lock left by an earlier run that stopped ($lock)."
+        rm -rf "$lock" 2>/dev/null || { [ -n "$SUDO" ] && $SUDO rm -rf "$lock"; } || true
+        mkdir "$lock" 2>/dev/null \
+            || die "Could not take the lock $lock. If no other install or uninstall is running, delete it and run this again."
+    fi
+    LOCK_HELD="$lock"
+    trap release_lock EXIT
+    { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$lock/pid" 2>/dev/null || true
+}
+
+release_lock() {
+    [ -n "$LOCK_HELD" ] || return 0
+    # Unless a later run decided this one had stopped and took the lock over.
+    case "$(sed -n 1p "$LOCK_HELD/pid" 2>/dev/null || true)" in "$$" | "") rm -rf "$LOCK_HELD" 2>/dev/null || true ;; esac
+    LOCK_HELD=""
+}
+
 fetch_stack() {
     local src_dir="" tmp sha=""
-    # Running from a checkout? Use the files next to this script.
-    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/docker-compose.yml" ]; then
-        src_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    # Running from a checkout? Use the files next to this script. Never the current folder:
+    # piped from curl there is no script file, and SELF_DIR is empty.
+    if [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/docker-compose.yml" ]; then
+        src_dir="$SELF_DIR"
         say "Using the stack files next to this script ($src_dir)"
     else
         tmp="$(mktemp -d)"
@@ -668,6 +734,9 @@ fetch_stack() {
     mkdir -p "$STACK_DIR"
     # Without any ./ or ../ a relative --dir brought with it.
     STACK_DIR="$(cd "$STACK_DIR" && pwd)" || die "Could not open $STACK_DIR."
+    # The folder as it is on disk, links resolved: what the checks below compare and walk.
+    local real; real="$(cd "$STACK_DIR" && pwd -P)" || die "Could not open $STACK_DIR."
+    [ "$src_dir" != "$real" ] || die "$STACK_DIR is the folder the stack files come from, so it would be copied over itself. Nothing was changed. Choose another folder with --dir."
 
     # Reclaim ownership before refreshing. A stack dir left root-owned -- by an
     # earlier install accidentally run under sudo, or by containers (which run as
@@ -677,12 +746,19 @@ fetch_stack() {
     # Docker volumes, which this never touches), so a chown is quick and safe.
     # Except conf/bot: the panel gives that to the bot's own user (uid 10001) on
     # purpose, and handed back to us the bot falls back to running as root.
+    #
+    # -execdir, not -exec: find runs chown inside each folder it has already opened, on the
+    # bare name, so renaming a parent folder while this runs cannot point the chown
+    # somewhere else, and -h changes a link rather than what it points to. find never
+    # follows a link (-P), the start folder included. A PATH of our own, because GNU find
+    # refuses -execdir when PATH has a relative entry in it.
     local me; me="$(id -u)"
     if [ "$me" -ne 0 ] && [ -n "$SUDO" ] \
-       && [ -n "$(find "$STACK_DIR" -path "$STACK_DIR/conf/bot" -prune -o ! -uid "$me" -print 2>/dev/null | head -n1)" ]; then
+       && [ -n "$(find "$real" -path "$real/conf/bot" -prune -o ! -uid "$me" -print 2>/dev/null | head -n1)" ]; then
         say "Reclaiming ownership of $STACK_DIR (some files are root-owned from a previous run)"
-        $SUDO find "$STACK_DIR" -path "$STACK_DIR/conf/bot" -prune -o ! -uid "$me" -exec chown -h "$me:$(id -g)" {} + 2>/dev/null \
-            || warn "Could not chown $STACK_DIR; if the update fails, run: sudo find \"$STACK_DIR\" -path \"$STACK_DIR/conf/bot\" -prune -o -exec chown -h $(id -un) {} +"
+        $SUDO env PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            find "$real" -path "$real/conf/bot" -prune -o ! -uid "$me" -execdir chown -h "$me:$(id -g)" {} + 2>/dev/null \
+            || warn "Could not chown $STACK_DIR; if the update fails, run: sudo find \"$real\" -path \"$real/conf/bot\" -prune -o ! -uid $me -execdir chown -h $me:$(id -g) {} +"
     fi
     printf '%s\n' "Kaspa Quick Start install directory. uninstall.sh deletes this folder only while this file is in it." \
         | put_file "$STACK_DIR/$STACK_MARKER"
@@ -939,6 +1015,8 @@ printf '%sinstall dir%s %s\n' "$DIM" "$R" "$STACK_DIR"
 printf '%spanel%s       http://localhost:%s\n\n' "$DIM" "$R" "$GUI_PORT"
 
 check_stack_dir
+mkdir -p "$STACK_DIR" || die "Could not make $STACK_DIR."
+lock_stack_dir
 ensure_docker
 fetch_stack
 adopt_existing_env
@@ -1023,6 +1101,14 @@ case "$AUTH_STATE" in
             printf '  Password        %sset it in the panel when you first open it%s\n' "$GRN" "$R"
             printf '                  %sthe panel is bound to %s, so only this machine can reach it until you do%s\n' \
                 "$DIM" "$MANAGER_BIND" "$R"
+            # On Docker Desktop the containers reach the panel as this machine does, so the
+            # first password also takes a code only the owner can read (the panel's setupCode).
+            case "$($DOCKER_SUDO docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)" in
+                *"Docker Desktop"*)
+                    printf '  Setup code      %sthe first-run screen also asks for a one-time code: open%s\n' "$GRN" "$R"
+                    printf '                  %s%s/conf/first-password-code once the panel is open, and copy it from there%s\n' \
+                        "$DIM" "$STACK_DIR" "$R" ;;
+            esac
         else
             printf '  Password        %sset it in the panel when you first open it, from this machine%s\n' "$YLW" "$R"
             printf '                  %sWARNING: bound to %s with no password yet; until one is set, others see only the set-password screen%s\n' \

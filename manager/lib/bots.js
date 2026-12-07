@@ -95,23 +95,77 @@ export function ownBotState() {
 /** `docker run` / `compose run` arguments that make a one-off bot command run as the bot user. */
 export const BOT_USER_ARGS = ['--user', `${BOT_UID}:${BOT_UID}`];
 
-export function readBots() {
-    if (!botsFileOwned) ownBotsFile();
+// The copy of bots.json from before its last change. It holds the keys too, so it is 0600.
+const BOTS_BAK = `${BOTS_FILE}.bak`;
+
+/** The parsed file, null when it is missing, or throws when it is there and does not parse. */
+function parseBotsFile(file) {
+    let raw;
     try {
-        const doc = JSON.parse(fs.readFileSync(BOTS_FILE, 'utf8'));
-        return { version: 1, bots: Array.isArray(doc.bots) ? doc.bots : [] };
-    } catch {
-        return { version: 1, bots: [] };
+        raw = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+        if (err.code === 'ENOENT') return null;
+        throw err;
     }
+    const doc = JSON.parse(raw);
+    if (!doc || typeof doc !== 'object' || !Array.isArray(doc.bots)) throw new Error('it has no list of bots');
+    return { version: 1, bots: doc.bots };
 }
 
-/** Written whole, atomically (the bot polls it), and readable only by its owner: it holds keys. */
+let warnedBak = false;
+
+/**
+ * Which bots exist. A missing file is no bots yet. One that is there but does not parse is
+ * not treated as empty: the next Add bot wrote that empty list back and every wallet key was
+ * gone (audit #9). The copy from before its last change is used instead, and with neither
+ * readable this throws, so nothing goes on to overwrite the file.
+ */
+export function readBots() {
+    if (!botsFileOwned) ownBotsFile();
+    let problem;
+    try {
+        return parseBotsFile(BOTS_FILE) ?? { version: 1, bots: [] };
+    } catch (err) {
+        problem = err;
+    }
+    let bak = null;
+    try {
+        bak = parseBotsFile(BOTS_BAK);
+    } catch {
+        /* no usable copy either */
+    }
+    if (bak) {
+        if (!warnedBak) {
+            warnedBak = true;
+            console.error(new Date().toISOString(), `[bots] WARNING: ${BOTS_FILE} cannot be read (${problem.message}); showing ${BOTS_BAK}, the copy from before its last change.`);
+        }
+        return bak;
+    }
+    throw new Error(`conf/bot/bots.json cannot be read (${problem.message}). It holds the bots' wallet keys, so the panel will not change it. Restore it from a backup.`);
+}
+
+/**
+ * Written whole, atomically (the bot polls it) and flushed, and readable only by its owner: it
+ * holds keys. The file it replaces is kept as bots.json.bak first, if it reads. A file that is
+ * there and does not read is never overwritten: the list being saved came from somewhere else
+ * (the .bak, at best) and would lose whatever only the damaged file had.
+ */
 export function writeBots(doc) {
     fs.mkdirSync(BOT_DIR, { recursive: true });
-    const tmp = `${BOTS_FILE}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, bots: doc.bots }, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmp, BOTS_FILE);
-    fs.chmodSync(BOTS_FILE, 0o600);
+    let current = null;
+    try {
+        current = parseBotsFile(BOTS_FILE);
+    } catch (err) {
+        throw new Error(`conf/bot/bots.json cannot be read (${err.message}), so it was not changed: it holds the bots' wallet keys. Restore it from a backup, or from bots.json.bak beside it.`);
+    }
+    if (current) {
+        try {
+            writeFileAtomic(BOTS_BAK, fs.readFileSync(BOTS_FILE), { mode: 0o600 });
+        } catch {
+            /* best effort: the write below is safe without it */
+        }
+    }
+    writeFileAtomic(BOTS_FILE, `${JSON.stringify({ version: 1, bots: doc.bots }, null, 2)}\n`, { mode: 0o600 });
     ownBotsFile();
 }
 

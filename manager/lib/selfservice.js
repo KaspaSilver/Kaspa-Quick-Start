@@ -4,6 +4,7 @@ import path from 'node:path';
 import { docker } from './dockerctl.js';
 import { COMPOSE_FILE, CONF_DIR, PORTS_OVERRIDE, STACK_HOST, STACK_LOCAL } from './paths.js';
 import { github } from './github.js';
+import { nextcloudBaseImages } from './apps.js';
 
 /*
  * Two jobs that cannot run where every other job runs.
@@ -405,6 +406,8 @@ tar -xzf "$arc" -C "$tmp" --strip-components=1 || fail "The downloaded archive c
 [ -f "$tmp/docker-compose.yml" ] || fail "That archive does not look like the stack."
 
 step "Replacing the panel files"
+# The indexer's run-*.sh as they were, to tell after the update whether it changed them.
+kachat_before="$({ cat "${STACK_LOCAL}"/kachat/run-*.sh 2>/dev/null || true; } | cksum)"
 # The files being replaced are copied aside first. Any step below that fails puts them
 # back, so a half-written stack (no compose file, say) is never what is left.
 old="$tmp/.previous"
@@ -462,6 +465,25 @@ for i in $(seq 1 45); do
 done
 [ "$up" = 1 ] || undo "The new panel built but never started answering."
 rm -rf "$tmp"
+# The indexers mount each kachat/run-*.sh as a single file, and a single-file bind mount holds
+# on to the file it was started with: the copy above made new files, so a running indexer kept
+# the old scripts until it next started (audit I4). A restart remounts them. Only when they
+# changed, and only the two indexers that mount them, as install.sh does; a stopped one picks
+# them up whenever it is next started.
+if [ "$({ cat "${STACK_LOCAL}"/kachat/run-*.sh 2>/dev/null || true; } | cksum)" != "$kachat_before" ]; then
+  for c in $(docker ps --format '{{.Names}}' 2>/dev/null | grep -xE 'kaspa-node-kachat(-testnet)?' || true); do
+    echo "Restarting $c so it runs the updated indexer scripts"
+    docker restart "$c" >/dev/null 2>&1 || echo "Could not restart $c. Restart it from the panel so it picks up the new scripts."
+  done
+fi
+# A running Tunnel & domains is brought in line with the new compose file (its own network,
+# docker-compose.yml): compose only recreates what changed, so this is nothing most times. A
+# failure leaves the old containers running and is only reported: the panel is already up.
+if [ "$(docker inspect --format '{{.State.Running}}' kaspa-node-proxy 2>/dev/null)" = true ]; then
+  svc=proxy
+  docker inspect kaspa-node-cloudflared >/dev/null 2>&1 && svc="proxy cloudflared"
+  ${compose} --profile proxy up -d --no-deps $svc || echo "Tunnel & domains was not brought up to date; switching it off and on again retries."
+fi
 docker image rm kaspa-one-click/manager:prev >/dev/null 2>&1 || true
 # The branch the panel now runs (System > Experimental), recorded only once it is up.
 mkdir -p "${STACK_LOCAL}/conf" && printf '%s\n' "${ref}" > "${STACK_LOCAL}/conf/panel-ref"
@@ -549,8 +571,9 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
   | while read -r i; do docker rmi -f "$i" >/dev/null 2>&1 && echo "  removed $i" || true; done
 
 echo "Removing base images (skipped where something else still uses them)"
-# Every nextcloud:<major> a Nextcloud update stepped through too, about 1 GB each.
-for i in ${BASE_IMAGES.join(' ')} $(docker image ls --filter reference=nextcloud --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v -e ':stable$' -e ':<none>$'); do
+# With each nextcloud:<major> a Nextcloud update here stepped through, about 1 GB each. Those by
+# name, not every nextcloud image on the machine: another project may use one (audit S4).
+for i in ${[...new Set([...BASE_IMAGES, ...nextcloudBaseImages()])].join(' ')}; do
   docker rmi "$i" >/dev/null 2>&1 && echo "  removed $i" || echo "  kept $i, something else uses it"
 done
 
@@ -567,6 +590,8 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
 
 # Only once every container is off it.
 docker network rm kaspa-node-net >/dev/null 2>&1 || true
+# The network only the proxy and the tunnel connector share (docker-compose.yml).
+docker network rm kaspa-node-tunnel >/dev/null 2>&1 || true
 # The NFC helper's own network (kachat-nfc.js), when it was ever started.
 docker network rm kaspa-node-nfc >/dev/null 2>&1 || true
 # Our images are gone by now, so their build cache is dangling and this reclaims

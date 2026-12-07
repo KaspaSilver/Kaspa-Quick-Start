@@ -11,8 +11,8 @@ on the ports you want in the panel and open them on your router.**
 A stratum bridge is included, so miners and ASICs can point straight at your
 node, with a dashboard for hashrate, workers and blocks found. The
 [K-Digital-Freedom-Indexer](https://github.com/KaspaSilver/K-Digital-Freedom-Indexer), K Nextcloud and
-the [block notifier bot](https://github.com/KaspaSilver/Kaspa-Block-Notifier) can
-be switched on from the same panel, each tracking its own source.
+[KaChat Bot](https://github.com/KaspaSilver/KaChat-Bot), which tells your phone when this
+node finds a block, can be switched on from the same panel, each tracking its own source.
 
 This repository is packaging only. The node itself is stock
 [kaspad](https://github.com/kaspanet/rusty-kaspa). The panel builds its image
@@ -42,6 +42,14 @@ irm https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install
 When it finishes it prints the panel URL, `http://localhost:8420`. The first
 time you open it, it asks you to choose a password. It is bound to `127.0.0.1`,
 so only this machine can open it.
+
+On Docker Desktop (macOS and Windows, and Docker Desktop for Linux) that first
+screen also asks for a one-time setup code. Containers reach the panel the same
+way your browser does there, so the code is what proves the password comes from
+you: the panel writes it to `conf/first-password-code` in the install folder
+(`~/.kaspa-node`, or `%USERPROFILE%\.kaspa-node` on Windows) when you open it, and
+the installer's summary names the file. Open it, copy the code, and the file is
+deleted once the password is set.
 See [Opening the panel to other machines](#opening-the-panel-to-other-machines)
 if you want to reach it from elsewhere.
 
@@ -274,7 +282,10 @@ otherwise hand-write it:
 - optional username/password, IP allow-lists and per-IP rate limits
 
 Tunnel traffic arrives on the proxy's port 8081, which is never published to
-the host, so nginx there takes each visitor's real address from Cloudflare.
+the host. nginx takes each visitor's real address from Cloudflare only for
+requests from the tunnel connector, which reaches it over a small network of
+its own (`kaspa-node-tunnel`, 10.213.47.0/28 unless `KQS_TUNNEL_SUBNET` in
+`.env` says otherwise).
 Rate limits and allow-lists keep working per visitor. Uploads through
 Cloudflare's free plan are capped at 100 MB each.
 
@@ -438,7 +449,7 @@ rolls the pinned version back.
 Everything lives in `~/.kaspa-node` (`%USERPROFILE%\.kaspa-node` on Windows):
 
 ```
-docker-compose.yml     the three services
+docker-compose.yml     every service the panel can install
 .env                   install settings + admin password hash (chmod 600)
 conf/node.json         node settings from the panel
 conf/kaspad.args       generated kaspad command line
@@ -470,7 +481,7 @@ bind-mounting a RocksDB database into Docker Desktop is painfully slow.
 | `kachat-app` + `kachat-db` | built from K-Digital-Freedom-Indexer | chat/posts indexer and its Postgres (only when KaChat is on) |
 | `nextcloud` + db/redis | `nextcloud:stable` + ffmpeg | K Nextcloud: media links and backups for K (only when it is on) |
 | `libretranslate` | `libretranslate/libretranslate` | translates posts for the indexer, offline (only when Translation is installed) |
-| `kachat-bot` | built from Kaspa-Block-Notifier | messages your phone when this node finds a block (only when KaChat Bot is installed) |
+| `kachat-bot` | built from [KaChat-Bot](https://github.com/KaspaSilver/KaChat-Bot) | messages your phone when this node finds a block (only when KaChat Bot is installed) |
 
 Nothing here starts anything else. Installing the bridge does not start the
 node, and no compose service declares a dependency on `kaspad` — the bridge and
@@ -552,6 +563,20 @@ you widen `--bind` with no password set. And because nginx can reach the manager
 over the internal Docker network regardless of what the panel is bound to, the
 panel refuses to create a proxy host pointing at itself unless either an admin
 password is set or that host has its own basic auth.
+
+The panel also answers only to names it knows, so a web page that points its own
+name at your machine (DNS rebinding) gets nowhere: `localhost` and this machine's
+addresses, names with no dot or on a local suffix (`.local`, `.lan`, `.home`,
+`.internal`, `.home.arpa`, `.ts.net`), the machine's own name, and the names you
+publish under Tunnel & domains. Any other name gets *421: This panel does not
+answer to that name*. To open it by another name, a dynamic DNS name for example,
+add that name to `PANEL_HOSTS` in the `.env` file in the install folder (several
+are separated by commas or spaces). It is read on every request, so no restart is
+needed:
+
+```bash
+PANEL_HOSTS=mynode.duckdns.org
+```
 
 ---
 

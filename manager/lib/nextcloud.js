@@ -216,12 +216,16 @@ async function waitReady(onLine, timeoutMs = 10 * 60_000) {
 /**
  * Whether a running Nextcloud is still part way through a version upgrade: in maintenance,
  * a database upgrade left to do, or older than its image. False when it is not running.
+ *
+ * Only on that evidence. One that does not answer `occ status` at all (its database down, a
+ * broken config) used to count as upgrading, and Update then refused for as long as that
+ * lasted, possibly for good, when a new build may be what fixes it (audit M3).
  */
 export async function upgrading() {
     const st = await deps.docker(['inspect', '--format', '{{.State.Running}}', CONTAINER], { timeoutMs: 30_000 }).catch(() => null);
     if (st?.stdout?.trim() !== 'true') return false;
     const s = await occJson(['status']).catch(() => null);
-    if (!s) return true;
+    if (!s) return false;
     const target = await imageMajor();
     return Boolean(s.maintenance || s.needsDbUpgrade || (target && String(s.versionstring ?? '').split('.')[0] !== target));
 }

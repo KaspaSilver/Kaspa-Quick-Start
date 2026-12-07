@@ -31,6 +31,13 @@ export const PROXIES_FILE = path.join(CONF_DIR, 'proxies.json');
 export const DOMAINS_FILE = path.join(CONF_DIR, 'domains.json');
 export const KASPAD_ARGS_FILE = path.join(CONF_DIR, 'kaspad.args');
 export const KASPAD_TESTNET_ARGS_FILE = path.join(CONF_DIR, 'kaspad-testnet.args');
+// What the node and the stratum bridge containers mount at /conf: a copy of only the files each
+// reads (kaspad-args.js, bridge.js), rather than all of conf/, which holds the first-password
+// code and the tunnel, push and bot secrets (audit X3). A folder rather than single files: those
+// are replaced by rename, and a single-file bind mount keeps showing the file it started with.
+// The files stay where they were too, for the installers and anything else that reads them there.
+export const KASPAD_MOUNT_DIR = path.join(CONF_DIR, 'kaspad');
+export const BRIDGE_MOUNT_DIR = path.join(CONF_DIR, 'bridge');
 export const PORTS_TESTNET_OVERRIDE = path.join(CONF_DIR, 'ports-testnet.yml');
 // Where the .kachat names manifests Usernames publishes live, mounted read-only
 // into both indexers at /names (see docker-compose.yml, KACHAT_NAMES_MANIFEST).

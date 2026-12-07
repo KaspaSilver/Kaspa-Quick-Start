@@ -28,18 +28,106 @@ param(
     [string] $StackRef   = $(if ($env:KASPA_STACK_REF) { $env:KASPA_STACK_REF } else { 'main' }),
     [string] $UpstreamRepo = 'kaspanet/rusty-kaspa',
     [switch] $Yes,
-    [switch] $SkipDockerInstall
+    [switch] $SkipDockerInstall,
+    # For the desktop app's elevated run only; see the block below.
+    [string] $OutDir,
+    [string] $OutUser,
+    [int]    $ExitCode
 )
+
+# The desktop app's elevated run (desktop-installer/installer.js) calls this script three
+# times in one Windows PowerShell process: with -OutDir and -OutUser, to make the folder its
+# log and result go in; then for the install itself, its output sent to the log there; and
+# last with -ExitCode, to leave the result. This is here rather than in the app's elevated
+# command, which has to stay short: Windows may cut the command line it passes to an
+# elevated process at about 2,048 characters.
+#
+# The folder is readable by the app's user (-OutUser, a SID) and writable only by
+# administrators and SYSTEM, and one that already exists is refused. CreateDirectory with
+# the ACL leaves no moment when it carries ProgramData's own rules (every user may create
+# files there); the owner check catches a folder someone made between Test-Path and
+# CreateDirectory, which CreateDirectory would otherwise reuse. Failing that, the process
+# ends without running anything. At the end the result is written while the folder is still
+# the administrators', then the user gets Modify, so the app can delete the folder, and only
+# then is the result moved to where the app looks for it.
+if ($OutDir) {
+    $ErrorActionPreference = 'Continue'
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    function New-OutRule { param($Id, $Right) New-Object System.Security.AccessControl.FileSystemAccessRule($Id, $Right, 'ContainerInherit,ObjectInherit', 'None', 'Allow') }
+    function Get-OutUser { if ($OutUser -like 'S-1-*') { New-Object $sid $OutUser } else { (New-Object System.Security.Principal.NTAccount $OutUser).Translate($sid) } }
+    if ($PSBoundParameters.ContainsKey('ExitCode')) {
+        $done = Join-Path $OutDir 'kaspa-quick-start-install.done'
+        Set-Content -Encoding ascii -LiteralPath "$done.tmp" -Value $ExitCode
+        try {
+            $a = Get-Acl -LiteralPath $OutDir
+            $a.AddAccessRule((New-OutRule (Get-OutUser) 'Modify'))
+            Set-Acl -LiteralPath $OutDir -AclObject $a
+        } catch { }
+        Move-Item -LiteralPath "$done.tmp" -Destination $done -Force
+        return
+    }
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-OutRule (New-Object $sid 'S-1-5-18') 'FullControl'))
+        $acl.AddAccessRule((New-OutRule (New-Object $sid 'S-1-5-32-544') 'FullControl'))
+        $acl.AddAccessRule((New-OutRule (Get-OutUser) 'ReadAndExecute'))
+        if (Test-Path -LiteralPath $OutDir) { throw 'exists' }
+        $null = [System.IO.Directory]::CreateDirectory($OutDir, $acl)
+        $owner = (Get-Acl -LiteralPath $OutDir).GetOwner($sid).Value
+        if ($owner -ne 'S-1-5-32-544' -and $owner -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'not ours' }
+    } catch {
+        exit 1
+    }
+    return
+}
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $ManagerImage = 'kaspa-one-click/manager:1'
 
+# This script's own folder, when it was run from a file (a checkout). Run as
+# `irm ... | iex`, or from memory by the desktop app, there is no file, and the folder
+# the person happens to be in must never be taken for one.
+$SelfDir = $null
+if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) { $SelfDir = Split-Path -Parent $PSCommandPath }
+
 function Say  { param($m) Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   { param($m) Write-Host "  ok $m" -ForegroundColor Green }
 function Warn { param($m) Write-Host "warn $m" -ForegroundColor Yellow }
-function Die  { param($m) Write-Host "fail $m" -ForegroundColor Red; exit 1 }
+function Die  { param($m) Write-Host "fail $m" -ForegroundColor Red; Unlock-StackDir; exit 1 }
+
+# One install or uninstall at a time in a folder: two at once would remove and copy the same
+# folders and build together, and the desktop app's run carries on after its window is
+# closed. The lock is a file held open with no sharing for as long as this runs, so Windows
+# lets go of it however the run ends, and deletes it then (DeleteOnClose). uninstall.ps1
+# takes the same one.
+$StackLock = '.kqs-lock'
+
+function Lock-StackDir {
+    # A run that stopped on an error in this same window still holds its lock.
+    Unlock-StackDir
+    $path = Join-Path $StackDir $StackLock
+    try {
+        $script:KqsLock = New-Object System.IO.FileStream($path, [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose)
+    } catch {
+        $e = $_.Exception
+        if ($e.InnerException) { $e = $e.InnerException }
+        if ($e -is [System.IO.IOException]) { Die "Another install or uninstall is still running in $StackDir. Wait for it to finish, then run this again." }
+        Die "Could not take the lock $($path): $($e.Message)"
+    }
+}
+
+function Unlock-StackDir {
+    $held = Get-Variable -Name KqsLock -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($held) { $held.Dispose(); $script:KqsLock = $null }
+}
+
+# Whatever stops this script, its lock goes with it. Run with & from a prompt, an open file
+# would otherwise stay locked until .NET got round to collecting it.
+trap { Unlock-StackDir; break }
 
 # True when TCP $Port is free to bind on this machine. The bind probe is exactly
 # what Docker will attempt for the panel's published port; the docker-ps check
@@ -373,9 +461,52 @@ function Test-KqsDir {
 function Assert-StackDir {
     if (-not (Test-Path -LiteralPath $StackDir)) { return }
     if (-not (Test-Path -LiteralPath $StackDir -PathType Container)) { Die "$StackDir exists and is not a folder. Choose another with -Dir." }
-    if (-not (Get-ChildItem -LiteralPath $StackDir -Force | Select-Object -First 1)) { return }
+    # Copying a checkout into itself would delete each folder before copying it.
+    if ($SelfDir -and ([System.IO.Path]::GetFullPath($SelfDir).TrimEnd('\', '/') -eq $StackDir)) {
+        Die "$StackDir is the folder this installer is running from, so it would copy that folder over itself. Nothing was changed. Choose another folder with -Dir, or run the one-line install instead."
+    }
+    Assert-NoReparsePoint
+    # A lock left by a run that was cut off (a power cut) is not content.
+    if (-not (Get-ChildItem -LiteralPath $StackDir -Force | Where-Object { $_.Name -ne $StackLock } | Select-Object -First 1)) { return }
     if (Test-KqsDir $StackDir) { return }
     Die "$StackDir already has files in it and is not a Kaspa Quick Start install, so nothing was written there. Choose a new or empty folder with -Dir."
+}
+
+# Run elevated by the desktop app, this works in a folder its user controls. A junction or
+# symbolic link planted there would have an administrator write, or on Windows PowerShell 5.1
+# (whose Remove-Item -Recurse follows junctions) delete, wherever it points. The installer
+# never makes one, so refuse before doing anything.
+function Assert-NoReparsePoint {
+    if (-not (Test-Path -LiteralPath $StackDir)) { return }
+    $link = [System.IO.FileAttributes]::ReparsePoint
+    $hit = Get-Item -LiteralPath $StackDir -Force
+    if (-not ($hit.Attributes -band $link)) {
+        $hit = Get-ChildItem -LiteralPath $StackDir -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if ($hit) {
+        Die "$($hit.FullName) is a junction or symbolic link, which the installer never makes, so nothing was changed. Remove it (the link only, not what it points to) and run the installer again."
+    }
+}
+
+# Deletes a file or folder, and never anything a junction or symbolic link in it points
+# to: a link is removed as itself, and its target is not entered.
+function Remove-Tree {
+    param([string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Remove-TreeItem (Get-Item -LiteralPath $Path -Force)
+}
+
+function Remove-TreeItem {
+    param([System.IO.FileSystemInfo] $Item)
+    $attrs = $Item.Attributes
+    if (-not ($attrs -band [System.IO.FileAttributes]::ReparsePoint)) {
+        if ($attrs -band [System.IO.FileAttributes]::ReadOnly) { $Item.Attributes = $attrs -bxor [System.IO.FileAttributes]::ReadOnly }
+        if ($Item -is [System.IO.DirectoryInfo]) {
+            foreach ($child in $Item.GetFileSystemInfos()) { Remove-TreeItem $child }
+        }
+    }
+    # On a junction or a link to a folder this removes the link (RemoveDirectory), not the folder.
+    $Item.Delete()
 }
 
 # The indexer's run-*.sh as they are now, to tell whether a refresh changed them.
@@ -386,13 +517,14 @@ function Get-KachatScriptsStamp {
 }
 
 function Get-Stack {
-    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $null }
+    # Docker may have taken minutes to install since Assert-StackDir looked.
+    Assert-NoReparsePoint
 
     $sha = ''
-    if ($scriptDir -and (Test-Path (Join-Path $scriptDir 'docker-compose.yml'))) {
-        Say "Using the stack files next to this script ($scriptDir)"
-        $src = $scriptDir
-        $tmp = $null
+    $tmp = $null
+    if ($SelfDir -and (Test-Path -LiteralPath (Join-Path $SelfDir 'docker-compose.yml'))) {
+        Say "Using the stack files next to this script ($SelfDir)"
+        $src = $SelfDir
     } else {
         # The exact commit, so the panel knows which version it runs and can tell when a
         # newer one is out. Downloaded by that commit, so the two cannot differ. Without it
@@ -434,7 +566,7 @@ function Get-Stack {
         $from = Join-Path $src $item
         if (-not (Test-Path $from)) { continue }
         $to = Join-Path $StackDir $item
-        if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+        Remove-Tree $to
         Copy-Item $from $to -Recurse -Force
     }
     # Whatever branch the panel was on (System > Experimental), it now runs the one installed
@@ -520,7 +652,7 @@ services:
         }
     }
 
-    if ($tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($tmp) { try { Remove-Tree $tmp } catch { Warn "Could not remove the download folder $($tmp): $($_.Exception.Message)" } }
     Ok "Stack files are in $StackDir"
 }
 
@@ -560,6 +692,8 @@ Write-Host "panel       http://localhost:$GuiPort"
 Write-Host ''
 
 Assert-StackDir
+New-Item -ItemType Directory -Path $StackDir -Force | Out-Null
+Lock-StackDir
 Initialize-Docker
 Get-Stack
 # A re-run adopts what is already in .env for anything not passed explicitly: the panel
@@ -676,12 +810,16 @@ Invoke-Compose up -d manager
 # The node is not touched here at all. It is installed, started, stopped and
 # removed from the panel, like everything else the stack can run.
 
-# Quoted for PowerShell, the shell this runs in. uninstall.ps1 finds the install it
-# sits in by itself, but a folder other than the default is still named, so the line
-# stays right however it is run.
-$q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+# uninstall.ps1 finds the install it sits in by itself, but a folder other than the default
+# is still named, so the line stays right however it is run. In double quotes, which work
+# the same in PowerShell, cmd and the Run box (a Windows path cannot hold a double quote).
+# Not when the path has $ or a backtick in it, which PowerShell expands inside double
+# quotes, or %, which cmd does: then it is PowerShell's single quotes, and the line says so.
+$plainPath = $StackDir -notmatch '[$`%]'
+$q = if ($plainPath) { { param($s) '"' + $s + '"' } } else { { param($s) "'" + ($s -replace "'", "''") + "'" } }
 $uninstallCmd = "powershell -ExecutionPolicy Bypass -File $(& $q (Join-Path $StackDir 'uninstall.ps1'))"
 if ($StackDir -ne (Join-Path $env:USERPROFILE '.kaspa-node')) { $uninstallCmd += " -Dir $(& $q $StackDir)" }
+if (-not $plainPath) { $uninstallCmd = "In PowerShell: $uninstallCmd" }
 
 Write-Host ''
 Write-Host '-------------------------------------------------' -ForegroundColor DarkGray
@@ -697,6 +835,13 @@ switch ($authState) {
         if ($isLoopback) {
             Write-Host '  Password        set it in the panel when you first open it' -ForegroundColor Green
             Write-Host "                  the panel is bound to $Bind, so only this machine can reach it until you do" -ForegroundColor DarkGray
+            # On Docker Desktop the containers reach the panel as this machine does, so the
+            # first password also takes a code only the owner can read (the panel's setupCode).
+            $engine = Invoke-Native { & docker info --format '{{.OperatingSystem}}' 2>$null }
+            if ("$engine" -match 'Docker Desktop') {
+                Write-Host '  Setup code      the first-run screen also asks for a one-time code: open' -ForegroundColor Green
+                Write-Host "                  $(Join-Path $StackDir 'conf\first-password-code') once the panel is open, and copy it from there" -ForegroundColor DarkGray
+            }
         } else {
             Write-Host '  Password        set it in the panel when you first open it, from this machine' -ForegroundColor Yellow
             Write-Host "                  WARNING: bound to $Bind with no password yet; until one is set, others see only the set-password screen" -ForegroundColor Yellow
@@ -747,6 +892,9 @@ Write-Host ''
 Write-Host 'Follow along with: docker logs -f kaspa-node-manager' -ForegroundColor DarkGray
 Write-Host 'And the node, once you have started it: docker logs -f kaspa-node-kaspad' -ForegroundColor DarkGray
 Write-Host ''
+
+# Done with the folder. What follows only waits on a key.
+Unlock-StackDir
 
 # ------------------------------------------------------------------- open ---
 #
