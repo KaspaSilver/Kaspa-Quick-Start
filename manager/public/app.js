@@ -7251,6 +7251,7 @@ async function loadKassigner() {
     $('kassigner-build').textContent = r.state.verifiedAt
         ? `${r.state.release} verified on ${new Date(r.state.verifiedAt).toLocaleString()}`
         : 'Nothing downloaded yet.';
+    renderKassignerRebuild(r.state.rebuild);
 
     renderKassignerBoards();
     // Choosing a board only makes sense once the firmware is actually here.
@@ -8020,6 +8021,66 @@ $('kassigner-verify-btn').addEventListener('click', async () => {
 
     try {
         await api('/api/kassigner/verify', { method: 'POST', body: {} });
+    } catch (e) {
+        inlineJob = null;
+        state.textContent = 'failed';
+        state.className = 'tag off';
+        button.disabled = false;
+        toast(e.message, 'bad');
+    }
+});
+
+// ------------------------------------------------------ kassigner rebuild ---
+
+/** The last rebuild's verdict, kept in kassigner.json: shown until the next one. */
+function renderKassignerRebuild(rb) {
+    const last = $('kassigner-rebuild-last');
+    const state = $('kassigner-rebuild-state');
+    if (!last || !state) return;
+    last.hidden = !rb;
+    if (!rb) return;
+    const when = new Date(rb.at).toLocaleString();
+    last.textContent = rb.ok
+        ? `${rb.tag} rebuilt on ${when}: all ${rb.files} files identical to its SHA256SUMS (commit ${String(rb.commit).slice(0, 12)}).`
+        : `${rb.tag} rebuilt on ${when}: ${rb.differ.length} of ${rb.files} files differ${rb.signOk ? '' : ', and SIGN.TXT does not match'}. Don't flash this release until that is explained.`;
+    if (!$('kassigner-rebuild-btn').disabled) {
+        state.textContent = rb.ok ? `${rb.tag} reproduced` : `${rb.tag} differs`;
+        state.className = `tag ${rb.ok ? 'ok' : 'off'}`;
+    }
+}
+
+/**
+ * Rebuilds the release from source and compares. Like Verify, the log is the point: it names
+ * every file that matched or didn't, so it streams into the tab.
+ */
+$('kassigner-rebuild-btn').addEventListener('click', async () => {
+    // Always the newest release: the server asks GitHub which that is when the job runs.
+    if (!await askConfirm(
+        'Rebuild the newest KasSigner release from source and compare it with what the release publishes?\n\n' +
+            'It needs about 40 GB of free disk while it runs and often takes an hour or more. ' +
+            'Other jobs in the Update Queue wait behind it. Its build space and cache are removed when it ends.',
+    )) return;
+    const button = $('kassigner-rebuild-btn');
+    const state = $('kassigner-rebuild-state');
+    button.disabled = true;
+    state.textContent = 'rebuilding';
+    state.className = 'tag';
+
+    claimJob('Rebuild KasSigner', {
+        el: $('kassigner-rebuild-log'),
+        state,
+        onEnd: (job) => {
+            button.disabled = false;
+            // A mismatch fails the job too; the saved verdict (renderKassignerRebuild) tells it
+            // apart from a build that never finished.
+            state.textContent = job.status === 'succeeded' ? 'reproduced' : job.status === 'cancelled' ? 'cancelled' : 'failed';
+            state.className = `tag ${job.status === 'succeeded' ? 'ok' : 'off'}`;
+            loadKassigner().catch(() => {});
+        },
+    });
+
+    try {
+        await api('/api/kassigner/rebuild', { method: 'POST', body: {} });
     } catch (e) {
         inlineJob = null;
         state.textContent = 'failed';

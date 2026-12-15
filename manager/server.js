@@ -2948,6 +2948,18 @@ route('POST', /^\/api\/kassigner\/verify$/, async (req, res) => {
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
 
+/**
+ * Rebuilds a release from its source and compares every file with its SHA256SUMS: the check
+ * KasSigner's REPRODUCIBLE.md describes, done here rather than by hand. A queue job like any
+ * long build, so it can be watched and cancelled; it can take an hour or more.
+ */
+route('POST', /^\/api\/kassigner\/rebuild$/, async (req, res) => {
+    const body = await readBody(req);
+    const tag = typeof body.tag === 'string' && /^v[0-9A-Za-z.-]{1,40}$/.test(body.tag) ? body.tag : null;
+    const job = startJob('Rebuild KasSigner from source', (onLine) => kassigner.rebuildCheck(tag, onLine));
+    sendJson(res, 202, { ok: true, jobId: job.id });
+});
+
 route('GET', /^\/api\/kassigner\/releases$/, async (req, res, match, url) => {
     try {
         const releases = await kassigner.listReleases({ force: url.searchParams.get('force') === '1' });
@@ -6251,6 +6263,9 @@ async function bootstrap() {
         .then(() => kachatNfc.stopServerHelper())
         .then(() => kachatNfc.removeOldImages())
         .catch(() => {});
+    // A KasSigner rebuild cut off by a restart (an update, say) leaves its builder and tens of
+    // GB of cache behind; nothing else would ever remove them.
+    kassigner.removeLeftoverBuilder().catch(() => {});
 
     // Custom targets whose name now points somewhere they may not (audit X2).
     recheckCustomTargets().catch((e) => log(`publishing: custom targets were not checked: ${e.message}`));

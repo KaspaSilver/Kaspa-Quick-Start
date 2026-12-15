@@ -3379,6 +3379,24 @@
               those are printed at the end of the log for anyone doing it.
             </p>
           </article>
+          <article class="card span2">
+            <h3>Rebuild from source</h3>
+            <p class="muted">
+              Builds the newest KasSigner release from its source at its tag, with the
+              same Docker command its REPRODUCIBLE.md gives, and compares every
+              file with the release's SHA256SUMS. All identical means the firmware
+              this panel writes to a device is exactly the code at that tag. Works
+              from v1.1.0. It needs about 40 GB free while it runs and often takes
+              an hour or more; it runs in the Update Queue, where it can be
+              cancelled, and its build space and cache are removed when it ends.
+            </p>
+            <div class="row">
+              <button id="kassigner-rebuild-btn" class="primary">Rebuild and compare</button>
+              <span id="kassigner-rebuild-state" class="tag off">not rebuilt yet</span>
+            </div>
+            <p class="hint" id="kassigner-rebuild-last" hidden></p>
+            <pre class="logview" id="kassigner-rebuild-log"></pre>
+          </article>
         </div>
       </div>
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { CONF_DIR, STACK_LOCAL, hostPath } from './paths.js';
 import { docker } from './dockerctl.js';
 import { github } from './github.js';
@@ -420,7 +421,8 @@ export async function verify(tag = null, onLine = () => {}) {
         onLine(`The line in the notes that carries SHA256SUMS's hash is signed by the project's release address, in`);
         onLine(`KasSg${release.tag.replace(/\D/g, '')}.txt. Checking that signature (on a KasSigner unit or kassigner.org) is what ties`);
         onLine('the list to the project rather than to this GitHub page. Every file of the release can also be');
-        onLine(`rebuilt from ${REPO}@${release.tag} and compared byte for byte, which is what checks the code.`);
+        onLine(`rebuilt from ${REPO}@${release.tag} and compared byte for byte, which is what checks the code:`);
+        onLine('Rebuild and compare, below, does that here.');
     }
 
     onLine('');
@@ -428,6 +430,161 @@ export async function verify(tag = null, onLine = () => {}) {
     onLine('prove the firmware is good, and no hash can.');
 
     return { tag: release.tag, results, ok: bad.length === 0 && checked.length > 0 };
+}
+
+// ------------------------------------------------------------- rebuild ----
+
+const GIT_URL = `https://github.com/${REPO}.git`;
+// A buildx builder of its own, removed afterwards: the build unpacks the Rust and ESP-IDF
+// toolchains (tens of GB), and removing the builder takes all of that cache with it instead of
+// leaving it in Docker's own, where it would sit until someone pruned everything.
+const BUILDER = 'kqs-kassigner-rebuild';
+// From the project's REPRODUCIBLE.md: 15 GB free was not enough on GitHub's runner, 37 GB was.
+const SPACE_WANTED = 40 * 1024 ** 3;
+const BUILD_MS = 6 * 60 * 60_000;
+
+/** The commit a release tag points at, followed through an annotated tag. */
+async function tagCommit(tag) {
+    const res = await github(`${API}/git/ref/tags/${encodeURIComponent(tag)}`);
+    if (!res.ok) throw new Error(`GitHub has no tag ${tag} (${res.status}).`);
+    let obj = (await res.json()).object;
+    if (obj?.type === 'tag') {
+        const t = await github(`${API}/git/tags/${obj.sha}`);
+        if (!t.ok) throw new Error(`Could not read the tag ${tag} (${t.status}).`);
+        obj = (await t.json()).object;
+    }
+    if (!/^[0-9a-f]{40}$/.test(obj?.sha ?? '')) throw new Error(`Could not tell which commit ${tag} is.`);
+    return obj.sha;
+}
+
+/** Free space where the stack lives, which is usually the disk Docker builds on too. */
+function freeSpace() {
+    try {
+        const st = fs.statfsSync(STACK_LOCAL);
+        return st.bavail * st.bsize;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Removes the build's own builder, and with it the build cache. Never refused, cancelled or not.
+ * buildx keeps its list of builders in this container's home folder, which a panel update
+ * replaces, so the builder's container and its cache volume are also removed by name: Docker's
+ * docker-container driver calls them buildx_buildkit_<name>0 and buildx_buildkit_<name>0_state.
+ */
+async function removeBuilder() {
+    const quiet = (args) => jobContext.exit(() => docker(args, { timeoutMs: 10 * 60_000 })).catch(() => {});
+    await quiet(['buildx', 'rm', '--force', BUILDER]);
+    await quiet(['rm', '-f', `buildx_buildkit_${BUILDER}0`]);
+    await quiet(['volume', 'rm', '-f', `buildx_buildkit_${BUILDER}0_state`]);
+}
+
+/**
+ * Rebuilds a release from its source and compares every file with the release's SHA256SUMS.
+ *
+ * verify() shows that the bytes here are the bytes the project published. This shows that what
+ * it published is what its source builds: the check KasSigner's REPRODUCIBLE.md describes, the
+ * same Docker build at the release's tag, done here instead of by hand. From v1.1.0 releases ship
+ * unsigned images and SHA256SUMS covers every file, the images this panel flashes included, so a
+ * full match means the firmware written to a device is the code at that tag.
+ */
+export async function rebuildCheck(tag = null, onLine = () => {}) {
+    const state = readState();
+    // The newest release unless one is named: asked of GitHub now, not read from what was
+    // downloaded here, which may be an older one.
+    await listReleases({ force: true });
+    const release = await findRelease(tag);
+    if (state.release && state.release !== release.tag) {
+        onLine(`The firmware downloaded here is ${state.release}; this checks ${release.tag}, the newest. Fetch ${release.tag} under Updates to flash what this checks.`);
+    }
+    if (!release.sumsHash) {
+        throw new Error(`${release.tag} came before reproducible releases. Rebuilding works from v1.1.0, whose SHA256SUMS lists every file the build makes.`);
+    }
+    onLine(`KasSigner ${release.tag}, published ${new Date(release.publishedAt).toLocaleDateString()}.`);
+    const files = await releaseFiles(release, onLine);
+    const commit = await tagCommit(release.tag);
+    onLine(`${release.tag} is commit ${commit}.`);
+
+    const free = freeSpace();
+    if (free !== null && free < SPACE_WANTED) {
+        onLine(`Only ${Math.floor(free / 1024 ** 3)} GB is free here, and the build needs about 40 GB while it runs. It may run out of space.`);
+    }
+    const arch = await docker(['info', '--format', '{{.Architecture}}'], { timeoutMs: 30_000 }).then((r) => r.stdout.trim(), () => '');
+    if (arch && !/^(x86_64|amd64)$/.test(arch)) {
+        onLine(`This machine is ${arch}. The build is for linux/amd64 on every machine, so here it runs emulated: much slower, and only if Docker can run amd64 programs (QEMU).`);
+    }
+
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'kassigner-rebuild-'));
+    const t0 = Date.now();
+    try {
+        await removeBuilder();
+        onLine('Making a build space of its own, so the toolchains it unpacks go when it is done.');
+        await docker(['buildx', 'create', '--name', BUILDER, '--driver', 'docker-container'], { onLine, timeoutMs: 5 * 60_000 });
+        onLine(`Building ${REPO} at ${release.tag} for linux/amd64, as the project's REPRODUCIBLE.md says. This takes a long time: often an hour or more.`);
+        await docker(
+            [
+                'buildx', 'build', '--builder', BUILDER, '--platform', 'linux/amd64',
+                '-f', 'release/Dockerfile', '--output', `type=local,dest=${out}`, `${GIT_URL}#${release.tag}`,
+            ],
+            { onLine, timeoutMs: BUILD_MS },
+        );
+    } finally {
+        onLine('Removing the build space and its cache.');
+        await removeBuilder();
+    }
+    const minutes = Math.round((Date.now() - t0) / 60_000);
+
+    let built;
+    let signLine = '';
+    try {
+        built = parseSums(fs.readFileSync(path.join(out, 'SHA256SUMS'), 'utf8'));
+        signLine = fs.readFileSync(path.join(out, 'SIGN.TXT'), 'utf8').trim();
+    } catch (err) {
+        fs.rmSync(out, { recursive: true, force: true });
+        throw new Error(`The build finished without the SHA256SUMS it should write (${err.message}).`);
+    }
+    fs.rmSync(out, { recursive: true, force: true });
+
+    onLine('');
+    onLine(`Built in ${minutes} min. Comparing with the SHA256SUMS ${release.tag} publishes:`);
+    const names = [...new Set([...Object.keys(files.hashes), ...Object.keys(built)])].sort();
+    const results = names.map((name) => {
+        const published = files.hashes[name] ?? null;
+        const rebuilt = built[name] ?? null;
+        const status = !published ? 'extra' : !rebuilt ? 'missing' : published === rebuilt ? 'ok' : 'mismatch';
+        onLine(`${{ ok: 'OK  ', mismatch: 'BAD ', missing: 'MISS', extra: 'NEW ' }[status]} ${name}`);
+        if (status !== 'ok') {
+            onLine(`      published ${published ?? '(not in the release)'}`);
+            onLine(`      rebuilt   ${rebuilt ?? '(not made by the build)'}`);
+        }
+        return { name, status };
+    });
+    const expectedLine = `KasSigner ${release.tag} SHA256SUMS ${release.sumsHash}`;
+    const signOk = signLine === expectedLine;
+    const bad = results.filter((r) => r.status !== 'ok');
+    const ok = !bad.length && signOk;
+
+    onLine('');
+    if (ok) {
+        onLine(`All ${results.length} files are identical, byte for byte. The firmware ${release.tag} publishes is what its source at ${commit.slice(0, 12)} builds,`);
+        onLine(`and the rebuilt SIGN.TXT is the line the release notes carry: ${expectedLine}`);
+    } else {
+        onLine(`${bad.length} of ${results.length} files differ${signOk ? '' : ', and the rebuilt SIGN.TXT is not the line in the release notes'}.`);
+        onLine('Do not flash a device from this release until that is explained. A difference can also mean an input');
+        onLine("of the build is not pinned: KasSigner's REPRODUCIBLE.md asks for any difference to be reported.");
+    }
+
+    const rebuild = { tag: release.tag, commit, at: new Date().toISOString(), ok, minutes, files: results.length, differ: bad.map((r) => r.name), signOk };
+    writeState({ ...readState(), rebuild });
+    // Failed, so the Update Queue's history says so too; the log above has the details.
+    if (!ok) throw new Error(`The rebuild of ${release.tag} does not match what the release publishes.`);
+    return rebuild;
+}
+
+/** A rebuild cut off by a panel restart leaves its builder behind: removed at the next start. */
+export async function removeLeftoverBuilder() {
+    await removeBuilder();
 }
 
 /**
