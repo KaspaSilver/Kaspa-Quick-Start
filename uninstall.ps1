@@ -282,7 +282,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         $pulled += @($all | Where-Object { $_ -match '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' })
         $pulled += @('nginx:1.27-alpine', 'cloudflare/cloudflared:2026.10.2',
                      'postgres:17-alpine', 'mariadb:10.11', 'redis:7-alpine',
-                     'node:22-alpine', 'alpine:3.21', 'rust:1.91-alpine3.23', 'python:3.12-alpine')
+                     'node:22-alpine', 'alpine:3.21', 'rust:1.91-alpine3.23', 'rust:1.95-alpine3.23', 'python:3.12-alpine')
         foreach ($image in $pulled) {
             & docker image inspect $image 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) { continue }

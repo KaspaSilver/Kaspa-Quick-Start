@@ -28,7 +28,7 @@ RUN set -eux; \
     chmod +x /out/stratum-bridge
 
 # ---------------------------------------------------------------- arm64 path --
-FROM rust:1.91-alpine3.23 AS bin-arm64
+FROM rust:1.95-alpine3.23 AS bin-arm64
 ARG KASPAD_VERSION
 ARG REPO_URL
 RUN apk --no-cache add musl-dev protobuf-dev g++ clang21-dev linux-headers openssl-dev git

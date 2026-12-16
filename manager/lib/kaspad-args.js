@@ -5,6 +5,41 @@ import { NETWORKS, writeFileAtomic } from './store.js';
 
 export const ports = (cfg) => NETWORKS[cfg.network] ?? NETWORKS.mainnet;
 
+// Node options that only newer kaspad releases know. kaspad refuses to start on an
+// option or value it does not know, so the panel checks the pinned version before
+// saving one, and before pinning a node back to a release without it.
+export const NODE_OPTION_MIN = { covenantIndex: 'v2.3.0', lowio: 'v2.3.0', hdd: 'v1.1.0' };
+// What docker-compose.yml builds when .env pins no version.
+const COMPOSE_DEFAULT_VERSION = 'v2.0.1';
+
+/** The kaspad release a node is pinned to in .env (testnet falls back to mainnet's). */
+export function pinnedNodeVersion(env, { testnet = false } = {}) {
+    return (testnet ? env.KASPAD_TESTNET_VERSION || env.KASPAD_VERSION : env.KASPAD_VERSION) || COMPOSE_DEFAULT_VERSION;
+}
+
+/** Whether release `tag` is `min` or newer. A tag that is not vX.Y.Z (an old testnet build) is not. */
+export function versionAtLeast(tag, min) {
+    const parse = (v) => /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? '').trim())?.slice(1).map(Number) ?? null;
+    const a = parse(tag);
+    const b = parse(min);
+    if (!a || !b) return false;
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+    return true;
+}
+
+/** The options in `cfg` that kaspad `version` cannot start with: [{ what, min }]. */
+export function unsupportedOptions(cfg, version) {
+    const out = [];
+    const need = (what, min) => {
+        if (!versionAtLeast(version, min)) out.push({ what, min });
+    };
+    if (cfg.flags?.covenantIndex) need('The covenant index', NODE_OPTION_MIN.covenantIndex);
+    const preset = cfg.tuning?.rocksdbPreset;
+    if (preset === 'lowio') need('The "Fewer disk writes" database mode', NODE_OPTION_MIN.lowio);
+    if (preset === 'hdd') need('The "Hard disk" database mode', NODE_OPTION_MIN.hdd);
+    return out;
+}
+
 const isBlank = (v) => v === null || v === undefined || `${v}`.trim() === '';
 
 const PINNED = new Set(['p2p', 'json']);
@@ -70,6 +105,9 @@ export function buildArgs(cfg, siblings = {}) {
     args.push(`--rpclisten-json=0.0.0.0:${p.json}`);
 
     const f = cfg.flags;
+    // kaspad refuses --covenant-index without --utxoindex. Saving blocks that pair; this
+    // keeps a config edited by hand from stopping the node.
+    if (f.covenantIndex && f.utxoindex !== false) args.push('--covenant-index');
     if (f.archival) args.push('--archival');
     if (f.unsaferpc) args.push('--unsaferpc');
     if (f.perfMetrics) args.push('--perf-metrics');
@@ -98,7 +136,9 @@ export function buildArgs(cfg, siblings = {}) {
     for (const peer of n.connectPeers ?? []) if (!isBlank(peer)) args.push(`--connect=${peer.trim()}`);
     for (const peer of n.addPeers ?? []) if (!isBlank(peer)) args.push(`--addpeer=${peer.trim()}`);
 
-    for (const extra of cfg.extraArgs ?? []) if (!isBlank(extra)) args.push(extra.trim());
+    // kaspad refuses a switch given twice, so an extra argument the settings already
+    // pass (--covenant-index typed in before it had its own checkbox) is left out.
+    for (const extra of cfg.extraArgs ?? []) if (!isBlank(extra) && !args.includes(extra.trim())) args.push(extra.trim());
 
     return args;
 }

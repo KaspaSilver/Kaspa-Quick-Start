@@ -27,7 +27,20 @@ import {
     writeFileAtomic,
     writeJson,
 } from './lib/store.js';
-import { buildArgs, portMatrix, ports, publicPorts, renderPortsOverride, renderTestnetPortsOverride, setPortState, writeArgsFile, writeTestnetArgsFile } from './lib/kaspad-args.js';
+import {
+    buildArgs,
+    NODE_OPTION_MIN,
+    pinnedNodeVersion,
+    portMatrix,
+    ports,
+    publicPorts,
+    renderPortsOverride,
+    renderTestnetPortsOverride,
+    setPortState,
+    unsupportedOptions,
+    writeArgsFile,
+    writeTestnetArgsFile,
+} from './lib/kaspad-args.js';
 import * as dockerctl from './lib/dockerctl.js';
 import * as nginx from './lib/nginx.js';
 import * as updater from './lib/updater.js';
@@ -37,7 +50,7 @@ import * as geoip from './lib/geoip.js';
 import * as apps from './lib/apps.js';
 import * as kachatProxy from './lib/kachat-proxy.js';
 import * as syncProgress from './lib/sync-progress.js';
-import { createSyncTracker } from './lib/sync-progress.js';
+import { createSyncTracker, rebuildingInTail } from './lib/sync-progress.js';
 import * as network from './lib/network.js';
 import * as emission from './lib/emission.js';
 import * as pruning from './lib/pruning.js';
@@ -258,6 +271,50 @@ async function ensureNodeListeners(onLine = () => {}) {
     }
 }
 
+/**
+ * Whether `container`'s kaspad is rebuilding its UTXO index (sync-progress.js
+ * INDEX_REBUILD_LINE): read from the log itself rather than the trackers, which may
+ * not have caught up yet just after the panel starts.
+ */
+async function rebuildingIndex(container) {
+    const state = await dockerctl.containerState(container).catch(() => null);
+    if (!state?.running) return false;
+    return rebuildingInTail(await dockerctl.logs(container, 5));
+}
+
+// Node restarts held back while that node rebuilds its index: container -> { title, run }.
+// Only the newest per node: each run reads the saved settings when it starts.
+const heldNodeApply = new Map();
+let heldNodeTimer = null;
+
+/**
+ * Saves the restart a settings change needs for when the rebuild is over, then starts it
+ * as a job of its own. In memory: a panel restart meanwhile finds the args drifted at
+ * boot and comes back through here.
+ */
+function holdUntilRebuilt(container, title, run, onLine = () => {}) {
+    heldNodeApply.set(container, { title, run });
+    onLine(
+        'The node is rebuilding its UTXO index, which the first start on kaspad v2.3.0 does once. ' +
+            'Restarting it now would start that over, so the new settings are saved and applied by themselves when it finishes.',
+    );
+    if (heldNodeTimer) return;
+    heldNodeTimer = setInterval(async () => {
+        if (jobs.busy || replacing) return;
+        for (const [held, { title: t, run: r }] of heldNodeApply) {
+            if (await rebuildingIndex(held).catch(() => true)) continue;
+            heldNodeApply.delete(held);
+            startJob(t, r);
+            break; // one job per tick
+        }
+        if (!heldNodeApply.size) {
+            clearInterval(heldNodeTimer);
+            heldNodeTimer = null;
+        }
+    }, 30_000);
+    heldNodeTimer.unref?.();
+}
+
 async function applyNodeConfig(cfg, onLine = () => {}) {
     const args = writeArgsFile(cfg, nodeSiblings());
     // The mainnet Usernames server dials the node's own Borsh port, whatever the
@@ -288,6 +345,17 @@ async function applyNodeConfig(cfg, onLine = () => {}) {
         );
         await reloadProxyIfRunning(onLine);
         return { args, mappings };
+    }
+    // Recreating the node mid-rebuild would throw the rebuild away.
+    if (await rebuildingIndex(dockerctl.KASPAD_CONTAINER)) {
+        holdUntilRebuilt(
+            dockerctl.KASPAD_CONTAINER,
+            'Apply the node settings saved during the UTXO index rebuild',
+            (line) => applyNodeConfig(loadNodeConfig(), line),
+            onLine,
+        );
+        await reloadProxyIfRunning(onLine);
+        return { args, mappings, held: true };
     }
 
     onLine('Recreating the kaspad container...');
@@ -373,6 +441,12 @@ async function nodeReadiness() {
     return { running, rpcReachable: snapshot.reachable, synced, ready: running && snapshot.reachable && synced, reason };
 }
 
+// Sentences for the settings this node's kaspad cannot start with (kaspad-args NODE_OPTION_MIN).
+const optionVersionErrors = (cfg, version) =>
+    unsupportedOptions(cfg, version).map(
+        ({ what, min }) => `${what} needs kaspad ${min} or newer, and this node is on ${version}. Update the node first (Updates tab).`,
+    );
+
 function sanitizeNodeConfig(input) {
     const errors = [];
     const cfg = structuredClone(DEFAULT_NODE_CONFIG);
@@ -381,6 +455,7 @@ function sanitizeNodeConfig(input) {
     else cfg.network = input.network;
 
     for (const key of Object.keys(cfg.flags)) cfg.flags[key] = Boolean(input.flags?.[key]);
+    if (cfg.flags.covenantIndex && !cfg.flags.utxoindex) errors.push('The covenant index needs the UTXO index on.');
 
     // Each port is one level: off / local / public. P2P and wRPC-JSON cannot be
     // off (the node and this panel need them), so they settle at local instead.
@@ -426,7 +501,7 @@ function sanitizeNodeConfig(input) {
     }
 
     const preset = String(t.rocksdbPreset || '').trim();
-    if (preset && !/^[a-z0-9-]{1,32}$/.test(preset)) errors.push('RocksDB preset name is invalid.');
+    if (preset && !['default', 'hdd', 'lowio'].includes(preset)) errors.push(`"${preset}" is not a database disk mode kaspad knows.`);
     cfg.tuning.rocksdbPreset = preset;
 
     const p = input.peering ?? {};
@@ -789,6 +864,8 @@ route('GET', /^\/api\/config$/, async (req, res) => {
         config: cfg,
         networks: Object.fromEntries(Object.entries(NETWORKS).map(([k, v]) => [k, { ...v }])),
         argsPreview: ['--appdir=/data', '--yes', '--utxoindex', ...buildArgs(cfg)],
+        nodeVersion: pinnedNodeVersion(readEnvFile()),
+        optionMin: NODE_OPTION_MIN,
         locked: {
             utxoindex: 'Always enabled by the container entrypoint.',
             json: 'wRPC JSON always listens inside the stack; the toggle only publishes it to the host.',
@@ -804,6 +881,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     if (cfg.network === 'testnet-10' && loadNodeConfig().network !== 'testnet-10') {
         errors.push('Testnet 10 runs on its own node now. Use the Testnet view for it.');
     }
+    errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile())));
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
 
     saveNodeConfig(cfg);
@@ -1021,6 +1099,8 @@ route('GET', /^\/api\/config-testnet$/, async (req, res) => {
         config: cfg,
         networks: { 'testnet-10': { ...NETWORKS['testnet-10'] } },
         argsPreview: ['--appdir=/data', '--yes', '--utxoindex', ...buildArgs(cfg, { indexer: true })],
+        nodeVersion: pinnedNodeVersion(readEnvFile(), { testnet: true }),
+        optionMin: NODE_OPTION_MIN,
         testnet: true,
     });
 });
@@ -1029,6 +1109,7 @@ route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
     const body = await readBody(req);
     // Same validation as mainnet, pinned to testnet-10 whatever the form sent.
     const { cfg, errors } = sanitizeNodeConfig({ ...(body.config ?? {}), network: 'testnet-10' });
+    errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile(), { testnet: true })));
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
     // Published ports are managed from the Ports table; keep them.
     cfg.expose = loadTestnetNodeConfig().expose ?? cfg.expose;
@@ -1037,12 +1118,19 @@ route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
         const args = writeTestnetArgsFile(cfg);
         renderTestnetPortsOverride(cfg);
         onLine(`kaspad (testnet) arguments: ${args.join(' ')}`);
-        const state = await lifecycle.status('node-testnet').catch(() => null);
-        if (state?.running) {
-            onLine('Recreating the testnet node with the new settings.');
-            await lifecycle.setRunning('node-testnet', true, onLine);
+        const recreate = async (line) => {
+            const state = await lifecycle.status('node-testnet').catch(() => null);
+            if (state?.running) {
+                line('Recreating the testnet node with the new settings.');
+                await lifecycle.setRunning('node-testnet', true, line);
+            } else {
+                line('The testnet node is not running; the settings apply when it starts.');
+            }
+        };
+        if (await rebuildingIndex(KASPAD_TESTNET_CONTAINER)) {
+            holdUntilRebuilt(KASPAD_TESTNET_CONTAINER, 'Apply the testnet node settings saved during the UTXO index rebuild', recreate, onLine);
         } else {
-            onLine('The testnet node is not running; the settings apply when it starts.');
+            await recreate(onLine);
         }
     });
     sendJson(res, 202, { ok: true, jobId: job.id, config: cfg });
@@ -1348,6 +1436,19 @@ route('POST', /^\/api\/update\/apply$/, async (req, res) => {
     }
     if (info.current && version === info.latest && updater.compareVersions(info.current, version) >= 0) {
         return sendJson(res, 200, { ok: true, alreadyCurrent: true, version });
+    }
+
+    // Pinning back to a release older than a setting in use would leave a node that
+    // refuses to start; say which setting to switch off first.
+    const blocking = unsupportedOptions(testnet ? loadTestnetNodeConfig() : loadNodeConfig(), version);
+    if (blocking.length) {
+        return fail(
+            res,
+            400,
+            `kaspad ${version} would not start with this node's settings. ` +
+                blocking.map(({ what, min }) => `${what} needs ${min} or newer.`).join(' ') +
+                ' Switch it off under Settings first.',
+        );
     }
 
     const job = startJob(`Update ${testnet ? 'the testnet kaspad' : 'kaspad'} to ${version}`, (onLine) =>

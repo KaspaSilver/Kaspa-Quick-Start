@@ -1834,6 +1834,20 @@ for (const input of document.querySelectorAll('[data-service]')) {
         // page hangs on "Stopping…" forever because nothing can answer it any
         // more. Warn first, and point at the panel's direct address so they can
         // get back in and turn it on again.
+        // A stop part-way through the UTXO index rebuild throws it away (renderIndexRebuild).
+        if (service === 'node' && !wanted && indexRebuildShown) {
+            const proceed = await askConfirm(
+                'The node is rebuilding its UTXO index. The rebuild is only kept once it finishes, ' +
+                    'so stopping the node now starts it over from the beginning the next time it starts.\n\nStop it anyway?',
+            );
+            if (!proceed) {
+                input.checked = !wanted; // setting .checked fires no change event
+                input.dataset.busy = '0';
+                input.disabled = false;
+                return;
+            }
+        }
+
         if (service === 'proxy' && !wanted && panelAccess.viaProxy) {
             const where = panelAccess.directUrl || 'the panel on its own port';
             const proceed = await askConfirm(
@@ -1966,6 +1980,23 @@ function reloadIfManagerRestarted(id) {
 
 const refreshStatusPoll = noOverlap(() => refreshStatus());
 
+// The node whose dashboard is showing is mid-rebuild (refreshStatus). Read before a stop.
+let indexRebuildShown = false;
+
+function renderIndexRebuild(rebuild, bytes) {
+    indexRebuildShown = Boolean(rebuild);
+    const box = $('index-rebuild-notice');
+    box.hidden = !rebuild;
+    if (!rebuild) return;
+    const written = Number.isFinite(bytes) && bytes > 0 ? ` ${fmtSize(bytes)} of it written so far.` : '';
+    box.textContent =
+        'The node is rebuilding its UTXO index. kaspad does this once on its first start after updating to v2.3.0, ' +
+        `and again if a rebuild was cut short. Started ${fmtDuration(rebuild.since)} ago.${written} ` +
+        'Until it finishes the node answers nothing and reports no progress of its own. ' +
+        'It can take an hour or more, and several on a slow disk. Leave it running: stopping or restarting the node starts the rebuild over. ' +
+        'Settings you save meanwhile are applied by themselves when it is done.';
+}
+
 async function refreshStatus() {
     let s;
     const testnet = networkView === 'testnet';
@@ -1990,7 +2021,12 @@ async function refreshStatus() {
     const sync = s.sync;
     const pct = synced ? 100 : (sync?.percent ?? 0);
 
-    $('sync-pct').textContent = running ? `${pct.toFixed(pct >= 100 ? 0 : 1)}%` : '–';
+    // kaspad's UTXO index rebuild: no RPC, no P2P and no progress from the node until it
+    // is done (lib/sync-progress.js INDEX_REBUILD_LINE). The size written is the one sign of life.
+    const rebuild = running ? (sync?.indexRebuild ?? null) : null;
+    renderIndexRebuild(rebuild, s.dataSplit?.utxoindexBytes);
+
+    $('sync-pct').textContent = running && !rebuild ? `${pct.toFixed(pct >= 100 ? 0 : 1)}%` : '–';
     $('sync-state').textContent = !running
         ? 'node stopped'
         : !s.rpc.reachable && !sync
@@ -2000,7 +2036,9 @@ async function refreshStatus() {
     $('sync-bar').classList.toggle('estimated', Boolean(sync?.estimated) && !synced);
 
     const detail = $('sync-detail');
-    if (running && sync?.detail) {
+    if (rebuild) {
+        detail.hidden = true;
+    } else if (running && sync?.detail) {
         detail.hidden = false;
         detail.textContent = sync.detail;
     } else if (running && sync?.lastLine && !synced) {
@@ -2728,13 +2766,39 @@ $('check-update').addEventListener('click', async () => {
     }
 });
 
+/** Whether release `tag` is `min` or newer (same rule as lib/kaspad-args.js versionAtLeast). */
+function versionAtLeast(tag, min) {
+    const parse = (v) => /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? '').trim())?.slice(1).map(Number) ?? null;
+    const a = parse(tag);
+    const b = parse(min);
+    if (!a || !b) return false;
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+    return true;
+}
+
+// kaspad v2.3.0 changed the UTXO index's format, so the first start on it from an older
+// release rebuilds the whole index (lib/sync-progress.js INDEX_REBUILD_LINE).
+const INDEX_FORMAT_VERSION = 'v2.3.0';
+
+/** What an update from `from` (null when unknown) to `to` does to the node's data. */
+function updateDataNote(from, to) {
+    if (versionAtLeast(to, INDEX_FORMAT_VERSION) && !(from && versionAtLeast(from, INDEX_FORMAT_VERSION))) {
+        return (
+            `Your chain data is kept, but with the UTXO index on (the default) the first start on ${to} rebuilds that index. ` +
+            'It can take an hour or more, and several on a slow disk. The node answers nothing until it is done, and the dashboard says when it is rebuilding. ' +
+            'Leave it running: stopping or restarting the node in that time starts the rebuild over.'
+        );
+    }
+    return 'Your chain data is kept, so there is no resync.';
+}
+
 $('apply-update').addEventListener('click', async () => {
     if (!latestRelease) return;
     const testnet = networkView === 'testnet';
     const ok = await askConfirm(
         `Update ${testnet ? 'the testnet-10 kaspad' : 'kaspad'} to ${latestRelease.latest}?\n\n` +
             'The node will stop for a moment while the new version is installed. ' +
-            'Your chain data is kept, so there is no resync.',
+            updateDataNote(latestRelease.current, latestRelease.latest),
     );
     if (!ok) return;
 
@@ -2800,7 +2864,7 @@ $('install-release').addEventListener('click', async () => {
         !await askConfirm(
             `Install kaspad ${version}?\n\n` +
                 (running ? `You are running ${running}. ` : '') +
-                'The node stops for a moment while it is built. Your chain data is kept, so there is no resync.',
+                `The node stops for a moment while it is built. ${updateDataNote(running, version)}`,
         )
     ) {
         return;
@@ -2817,6 +2881,7 @@ let currentConfig = null;
 
 const FLAGS = [
     'utxoindex',
+    'covenantIndex',
     'archival',
     'unsaferpc',
     'perfMetrics',
@@ -2852,6 +2917,12 @@ async function loadSettings() {
     $('cfg-ramscale').value = c.tuning.ramScale;
     $('cfg-retention').value = c.tuning.retentionPeriodDays ?? '';
     $('cfg-asyncthreads').value = c.tuning.asyncThreads ?? '';
+    const preset = $('cfg-rocksdb');
+    const stored = c.tuning.rocksdbPreset || '';
+    // 'default' is kaspad's name for what the empty choice already means.
+    preset.value = stored === 'default' ? '' : stored;
+    settingsNode = { version: r.nodeVersion ?? null, optionMin: r.optionMin ?? {} };
+    renderNodeOptionGates();
 
     $('cfg-externalip').value = c.peering.externalip;
     $('cfg-externalip-auto').checked = Boolean(c.peering.externalipAuto);
@@ -2866,6 +2937,39 @@ async function loadSettings() {
 }
 
 let networksMeta = null;
+
+// The kaspad release the shown node is pinned to, and the oldest release each newer
+// option works on (lib/kaspad-args.js NODE_OPTION_MIN). kaspad refuses to start on an
+// option it does not know, and saving one is refused too; this greys them out first.
+let settingsNode = { version: null, optionMin: {} };
+
+function renderNodeOptionGates() {
+    const { version, optionMin } = settingsNode;
+    const ok = (min) => !min || versionAtLeast(version, min);
+
+    // Switching it off is always allowed, so a box that is on stays usable.
+    const cov = $('cfg-flag-covenantIndex');
+    const utxo = $('cfg-flag-utxoindex').checked;
+    if (!utxo) cov.checked = false;
+    const covOk = ok(optionMin.covenantIndex);
+    cov.disabled = !cov.checked && (!covOk || !utxo);
+    $('cfg-covenant-note').textContent = !covOk
+        ? `(needs kaspad ${optionMin.covenantIndex} or newer; this node is on ${version ?? 'an unknown version'})`
+        : !utxo
+          ? '(needs the UTXO index)'
+          : '';
+
+    const select = $('cfg-rocksdb');
+    for (const option of select.options) {
+        const min = optionMin[option.value];
+        if (!option.value || !min) continue;
+        const usable = ok(min);
+        option.disabled = !usable && select.value !== option.value;
+        option.textContent = usable ? option.dataset.label : `${option.dataset.label} (needs kaspad ${min} or newer)`;
+    }
+}
+
+$('cfg-flag-utxoindex').addEventListener('change', renderNodeOptionGates);
 
 const lines = (id) =>
     $(id)
@@ -2891,7 +2995,7 @@ function collectConfig() {
             ramScale: $('cfg-ramscale').value,
             retentionPeriodDays: $('cfg-retention').value,
             asyncThreads: $('cfg-asyncthreads').value,
-            rocksdbPreset: currentConfig?.tuning?.rocksdbPreset ?? '',
+            rocksdbPreset: $('cfg-rocksdb').value,
         },
         peering: {
             externalip: $('cfg-externalip').value,

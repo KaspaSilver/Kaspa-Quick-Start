@@ -241,8 +241,17 @@ UPnP, DNS seeding, log level, peer and RPC client limits, RAM scale, retention
 period, external IP, user-agent comment, explicit peers, plus a free-form field
 for anything else. It shows the exact command line before you apply it.
 
-`--utxoindex`, `--appdir` and `--yes` are added by the container entrypoint and
-cannot be switched off from the UI.
+Two settings need kaspad v2.3.0 or newer, and stay greyed out on an older node:
+
+- **Covenant index** (`--covenant-index`) also indexes UTXOs by covenant ID, for
+  apps that look covenant outputs up. It needs the UTXO index.
+- **Database disk mode** (`--rocksdb-preset`): Default for an SSD, Hard disk for
+  a spinning disk (archival nodes above all), or Fewer disk writes for a pruned
+  node on a slow disk or an SD card, which uses about 2 GB more RAM. Hard disk
+  works from v1.1.0.
+
+`--appdir` and `--yes` are added by the container entrypoint and cannot be
+switched off. `--utxoindex` is added there too, following the UTXO index setting.
 
 **Tunnel and domains.** Your node and apps on a domain you own, like
 `node.yourdomain.com`, through a Cloudflare Tunnel. A small connector
@@ -441,6 +450,16 @@ release notes, and on confirmation rebuilds the kaspad image at that tag and
 restarts the container. The chain data volume is untouched, so there is no
 resync. Only the newest upstream release can be installed, and a failed build
 rolls the pinned version back.
+
+The first start on kaspad v2.3.0 (from any older release) rebuilds the UTXO
+index, because its format changed. kaspad logs `Resyncing the utxoindex...`
+and then nothing until it is done: no RPC, no peers, no progress of its own.
+It can take an hour or more, and several on a slow disk. The dashboard shows it
+as "Rebuilding the UTXO index" with how long it has run and how much it has
+written. The rebuild only counts once it finishes, so stopping or restarting
+the node part-way starts it over: the panel asks before you switch the node off,
+and holds any node restart a settings change needs (including an External IP
+change) until the rebuild is done, then applies it by itself.
 
 ---
 

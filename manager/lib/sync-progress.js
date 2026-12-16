@@ -61,6 +61,22 @@ function parseStamp(text) {
 const isAfter = (a, b) => a.ms > b.ms || (a.ms === b.ms && a.ns > b.ns);
 
 /**
+ * kaspad v2.3.0 changed the UTXO index's on-disk format, so a node's first start on it
+ * (and any start after the index was left incomplete) rebuilds the whole index. It
+ * logs this one line, then nothing at all until it is done: no RPC, no P2P, no
+ * progress, for anywhere from minutes to hours. The index is only marked finished at
+ * the very end, so stopping or recreating the node part-way starts it over. Anything
+ * logged after this line means the rebuild is over (or the node restarted).
+ */
+export const INDEX_REBUILD_LINE = /Resyncing the utxoindex/;
+
+/** Whether a tail of kaspad's log ends in a UTXO index rebuild that is still running. */
+export function rebuildingInTail(text) {
+    const lines = String(text ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return lines.length > 0 && INDEX_REBUILD_LINE.test(lines[lines.length - 1]);
+}
+
+/**
  * One tracker per node container: the mainnet node and the testnet-10 node each
  * follow their own log. Same phases and matchers -- testnet's kaspad logs the
  * same IBD lines.
@@ -79,6 +95,7 @@ export function createSyncTracker(container) {
         peer: null,
         updatedAt: null,
         lastLine: null,
+        indexRebuildSince: null, // ms; set while the UTXO index rebuild is running
     };
 
     // Never let the reported phase go backwards during a session. Peers drop and
@@ -150,6 +167,7 @@ export function createSyncTracker(container) {
                 at = stamp.ms;
             }
         }
+        if (line.trim()) state.indexRebuildSince = INDEX_REBUILD_LINE.test(line) ? at : null;
         for (const [re, apply] of MATCHERS) {
             const m = re.exec(line);
             if (!m) continue;
@@ -198,6 +216,7 @@ export function createSyncTracker(container) {
             utxoCount: 0,
             utxoTotal: null,
             lastLine: null,
+            indexRebuildSince: null,
         });
         if (stop) {
             try {
@@ -213,6 +232,20 @@ export function createSyncTracker(container) {
     // ---------------------------------------------------------------- snapshot --
 
     function snapshot({ synced = false } = {}) {
+        const indexRebuild = state.indexRebuildSince ? { since: new Date(state.indexRebuildSince).toISOString() } : null;
+        if (indexRebuild) {
+            return {
+                phase: 'starting',
+                label: 'Rebuilding the UTXO index',
+                percent: 0,
+                estimated: false,
+                detail: null,
+                phasePercent: null,
+                lastLine: state.lastLine,
+                stale: false,
+                indexRebuild,
+            };
+        }
         if (synced) {
             return {
                 phase: 'synced',

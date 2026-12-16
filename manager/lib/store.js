@@ -48,6 +48,9 @@ export const DEFAULT_NODE_CONFIG = {
         // it afterwards costs more than having it from the start. It can be
         // switched off, unlike --appdir and --yes.
         utxoindex: true,
+        // --covenant-index (kaspad v2.3.0+): indexes UTXOs by covenant ID for apps that
+        // look them up. Needs the UTXO index.
+        covenantIndex: false,
         archival: false,
         unsaferpc: false,
         perfMetrics: false,

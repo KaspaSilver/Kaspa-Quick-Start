@@ -450,6 +450,7 @@
               <div class="bigstat"><span id="sync-pct">–</span><small id="sync-state">connecting…</small></div>
               <div class="bar"><div id="sync-bar"></div></div>
               <p class="sync-detail" id="sync-detail" hidden></p>
+              <div class="notice" id="index-rebuild-notice" hidden></div>
               <ol class="sync-steps" id="sync-steps"></ol>
               <dl class="kv">
                 <div><dt>Blocks</dt><dd id="stat-blocks">–</dd></div>
@@ -517,6 +518,10 @@
               <input type="checkbox" id="cfg-flag-utxoindex"> UTXO index
               <span class="pill">recommended</span>
             </label>
+            <label class="check" title="Passes --covenant-index (kaspad v2.3.0 and newer). The node also indexes UTXOs by covenant ID, so apps can ask it which outputs belong to a covenant. Needs the UTXO index. Switching it on makes the node build the index at its next start.">
+              <input type="checkbox" id="cfg-flag-covenantIndex"> Covenant index
+              <span class="muted" id="cfg-covenant-note"></span>
+            </label>
             <label class="check"><input type="checkbox" id="cfg-flag-archival"> Archival node <span class="muted">(keeps all history, large disk)</span></label>
             <label class="check" title="Passes --unsaferpc. kaspad then accepts its operator-only RPC calls (shut the node down, ban, unban and add peers) from any RPC client. Only for a node whose RPC is never reachable from other machines: do not combine it with publishing gRPC or wRPC on the network or through Tunnel &amp; domains.">
               <input type="checkbox" id="cfg-flag-unsaferpc"> Enable unsafe RPC calls
@@ -556,6 +561,20 @@
             <label class="inline">RAM scale <input type="number" id="cfg-ramscale" step="0.1" min="0.1" max="10"></label>
             <label class="inline">Retention (days) <input type="number" id="cfg-retention" min="1" placeholder="default"></label>
             <label class="inline">Async threads <input type="number" id="cfg-asyncthreads" min="1" placeholder="auto"></label>
+            <label class="inline" title="Passes --rocksdb-preset. How the node's database uses the disk.">Database disk mode
+              <select id="cfg-rocksdb">
+                <option value="">Default (SSD)</option>
+                <option value="hdd" data-label="Hard disk">Hard disk</option>
+                <option value="lowio" data-label="Fewer disk writes">Fewer disk writes</option>
+              </select>
+            </label>
+            <p class="hint">
+              Default suits an SSD or NVMe drive. Hard disk suits a node on a spinning
+              disk, archival nodes above all.
+              Fewer disk writes is for a pruned node on a slow disk or an SD card, and
+              uses about 2 GB more RAM. Both need 16 GB of RAM at least, the same as the
+              default.
+            </p>
           </article>
 
           <article class="card">
