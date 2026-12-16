@@ -3822,6 +3822,23 @@ function renderHost(data) {
         ? `${fmtSize(mem.availableBytes)} free of ${fmtSize(mem.totalBytes)}`
         : 'Could not read memory.';
 
+    // Averaged since the last poll (lib/host.js cpu). Disk waiting is not busy time, but
+    // worth a word when there is much of it: a node stuck on a slow disk looks idle otherwise.
+    const cpu = data.cpu;
+    const cores = data.machine?.cores;
+    $('host-cpu-pct').textContent = Number.isFinite(cpu?.percent) ? `${cpu.percent}%` : '–';
+    $('host-cpu-bar').style.width = `${cpu?.percent ?? 0}%`;
+    $('host-cpu-bar').className = barTone(cpu?.percent);
+    $('host-cpu-detail').textContent = cpu
+        ? [
+              cores ? `${cores} core${cores === 1 ? '' : 's'}` : null,
+              `average over the last ${cpu.overSeconds} second${cpu.overSeconds === 1 ? '' : 's'}`,
+              cpu.iowaitPercent >= 5 ? `${cpu.iowaitPercent}% waiting on the disk` : null,
+          ]
+              .filter(Boolean)
+              .join(', ')
+        : 'Could not read the processor.';
+
     const machine = data.machine ?? {};
     $('host-name').textContent = machine.hostname || '–';
     $('host-system').textContent = [machine.system, machine.kernel && `(${machine.kernel})`, machine.arch]

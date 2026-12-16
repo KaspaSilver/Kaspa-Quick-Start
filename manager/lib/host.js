@@ -104,6 +104,55 @@ export function memory() {
 }
 
 /**
+ * CPU use, from /proc/stat, for the same reason as memory: /proc is the host's, so
+ * this is the whole machine and not this container. (On Windows and macOS the
+ * "machine" is Docker's Linux VM, with the cores Docker was given.)
+ *
+ * The kernel only keeps running totals of time spent per state since boot, so a
+ * percentage needs two readings. Each call is measured against the previous one,
+ * which makes the figure the average since the last Overview poll; with no
+ * reading yet, or one too recent to mean anything, it takes a second one shortly
+ * after. Time waiting on the disk (iowait) is counted as not busy, but reported
+ * apart: a node held up by a slow disk shows a quiet CPU and a lot of it.
+ */
+let cpuLast = null;
+
+function cpuSample() {
+    try {
+        const line = fs.readFileSync('/proc/stat', 'utf8').split('\n').find((l) => l.startsWith('cpu '));
+        // user nice system idle iowait irq softirq steal (guest time is already inside user)
+        const [user, nice, system, idle, iowait = 0, irq = 0, softirq = 0, steal = 0] = line.trim().split(/\s+/).slice(1).map(Number);
+        return { at: Date.now(), total: user + nice + system + idle + iowait + irq + softirq + steal, idle, iowait };
+    } catch {
+        // No /proc (dev.sh on macOS or Windows): Node's per-core totals, without iowait.
+        const times = os.cpus().map((c) => c.times);
+        const sum = (key) => times.reduce((n, t) => n + t[key], 0);
+        const idle = sum('idle');
+        return { at: Date.now(), total: sum('user') + sum('nice') + sum('sys') + sum('irq') + idle, idle, iowait: 0 };
+    }
+}
+
+export async function cpu() {
+    let before = cpuLast;
+    let now = cpuSample();
+    if (!before || now.at - before.at < 500 || now.total <= before.total) {
+        before = now;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        now = cpuSample();
+    }
+    cpuLast = now;
+    const total = now.total - before.total;
+    if (!(total > 0)) return null;
+    const waiting = Math.max(0, now.iowait - before.iowait);
+    const busy = Math.max(0, total - (now.idle - before.idle) - waiting);
+    return {
+        percent: Math.min(100, Math.round((busy / total) * 100)),
+        iowaitPercent: Math.min(100, Math.round((waiting / total) * 100)),
+        overSeconds: Math.max(1, Math.round((now.at - before.at) / 1000)),
+    };
+}
+
+/**
  * The host's identity, asked of the Docker daemon.
  *
  * The daemon runs on the host, so `docker info` describes the host: its name,
@@ -179,10 +228,11 @@ export async function services() {
 
 /** Everything the Overview page shows, in one round trip. */
 export async function snapshot() {
-    const [disk, host, containers] = await Promise.all([storage(), machine(), services()]);
+    const [disk, host, containers, processor] = await Promise.all([storage(), machine(), services(), cpu().catch(() => null)]);
     return {
         storage: disk,
         memory: memory(),
+        cpu: processor,
         machine: {
             ...host,
             // os.uptime() and os.loadavg() read /proc too, so on Linux these are
