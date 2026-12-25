@@ -456,7 +456,23 @@
               <div class="bigstat"><span id="sync-pct">–</span><small id="sync-state">connecting…</small></div>
               <div class="bar"><div id="sync-bar"></div></div>
               <p class="sync-detail" id="sync-detail" hidden></p>
-              <div class="notice" id="index-rebuild-notice" hidden></div>
+              <div class="rebuild" id="index-rebuild" hidden>
+                <div class="rebuild-status">
+                  <span class="rebuild-pulse" id="rebuild-pulse" aria-hidden="true"></span>
+                  <strong id="rebuild-headline">Rebuilding the UTXO index</strong>
+                </div>
+                <p class="rebuild-sub muted" id="rebuild-sub"></p>
+                <svg class="rebuild-spark" id="rebuild-spark" viewBox="0 0 300 36" preserveAspectRatio="none" aria-hidden="true" hidden></svg>
+                <dl class="kv rebuild-facts">
+                  <div><dt>Running for</dt><dd id="rebuild-elapsed">–</dd></div>
+                  <div><dt>Index written</dt><dd id="rebuild-written">–</dd></div>
+                  <div><dt>Growth</dt><dd id="rebuild-rate">–</dd></div>
+                  <div><dt>kaspad CPU</dt><dd id="rebuild-cpu">–</dd></div>
+                  <div><dt>Disk writes</dt><dd id="rebuild-io">–</dd></div>
+                  <div><dt>Time left</dt><dd id="rebuild-eta">–</dd></div>
+                </dl>
+                <p class="notice" id="index-rebuild-notice"></p>
+              </div>
               <ol class="sync-steps" id="sync-steps"></ol>
               <dl class="kv">
                 <div><dt>Blocks</dt><dd id="stat-blocks">–</dd></div>

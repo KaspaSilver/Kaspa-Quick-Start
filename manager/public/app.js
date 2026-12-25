@@ -1983,18 +1983,161 @@ const refreshStatusPoll = noOverlap(() => refreshStatus());
 // The node whose dashboard is showing is mid-rebuild (refreshStatus). Read before a stop.
 let indexRebuildShown = false;
 
-function renderIndexRebuild(rebuild, bytes) {
+// Below these, kaspad counts as idle: a busy rebuild writes megabytes a second and keeps a
+// core or more busy.
+const REBUILD_ACTIVE_WRITES = 512 * 1024; // bytes a second
+const REBUILD_ACTIVE_CPU = 15; // percent of one core
+// No growth, no writes and no CPU for this long reads as possibly stuck.
+const REBUILD_QUIET_WARN_MS = 10 * 60_000;
+let rebuildQuietSince = null;
+
+/** "1h 04m" or "4m 12s": the rebuild's clock, which should visibly move. */
+function fmtElapsed(iso) {
+    const secs = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+    if (!Number.isFinite(secs)) return '–';
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    if (h) return `${h}h ${String(m).padStart(2, '0')}m`;
+    return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+/** "3 min" / "about 1 h 20 min" for a time left in minutes. */
+function fmtMinutesLeft(minutes) {
+    if (!(minutes > 0) || !Number.isFinite(minutes)) return null;
+    if (minutes < 1) return 'under a minute';
+    if (minutes < 60) return `about ${Math.round(minutes)} min`;
+    const h = Math.floor(minutes / 60);
+    const m = Math.round(minutes % 60);
+    return `about ${h} h${m ? ` ${m} min` : ''}`;
+}
+
+/** The index size over time as a line, so growth is visible at a glance. */
+function renderRebuildSpark(history) {
+    const svg = $('rebuild-spark');
+    const points = Array.isArray(history) ? history.filter((p) => Number.isFinite(p?.[0]) && Number.isFinite(p?.[1])) : [];
+    if (points.length < 2) {
+        // An <svg> has no `hidden` property: the attribute itself.
+        svg.setAttribute('hidden', '');
+        svg.innerHTML = '';
+        return;
+    }
+    const [t0, t1] = [points[0][0], points[points.length - 1][0]];
+    const max = Math.max(...points.map((p) => p[1]));
+    const min = Math.min(...points.map((p) => p[1]));
+    const span = Math.max(1, max - min);
+    const xy = points.map(([t, b]) => {
+        const x = t1 > t0 ? ((t - t0) / (t1 - t0)) * 300 : 300;
+        const y = 33 - ((b - min) / span) * 30;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    svg.innerHTML =
+        `<polyline class="area" points="0,36 ${xy.join(' ')} 300,36"></polyline>` +
+        `<polyline class="line" points="${xy.join(' ')}"></polyline>`;
+    svg.removeAttribute('hidden');
+}
+
+/**
+ * kaspad's UTXO index rebuild. The node logs nothing and answers nothing until it is done,
+ * so the panel shows what it can see from outside (lib/index-rebuild.js): the index growing
+ * on disk, and the node's CPU and disk writes, which keep moving while the database
+ * compacts and the size holds still. Returns how the sync bar should look.
+ */
+function renderIndexRebuild(rebuild, testnet) {
     indexRebuildShown = Boolean(rebuild);
-    const box = $('index-rebuild-notice');
+    const box = $('index-rebuild');
     box.hidden = !rebuild;
-    if (!rebuild) return;
-    const written = Number.isFinite(bytes) && bytes > 0 ? ` ${fmtSize(bytes)} of it written so far.` : '';
-    box.textContent =
-        'The node is rebuilding its UTXO index. kaspad does this once on its first start after updating to v2.3.0, ' +
-        `and again if a rebuild was cut short. Started ${fmtDuration(rebuild.since)} ago.${written} ` +
-        'Until it finishes the node answers nothing and reports no progress of its own. ' +
-        'It can take an hour or more, and several on a slow disk. Leave it running: stopping or restarting the node starts the rebuild over. ' +
-        'Settings you save meanwhile are applied by themselves when it is done.';
+    if (!rebuild) {
+        rebuildQuietSince = null;
+        return null;
+    }
+    const now = Date.now();
+    const bytes = Number.isFinite(rebuild.bytes) ? rebuild.bytes : null;
+    const rate = Number.isFinite(rebuild.bytesPerMinute) ? rebuild.bytesPerMinute : null;
+    const writes = Number.isFinite(rebuild.writeBytesPerSec) ? rebuild.writeBytesPerSec : null;
+    const cpu = Number.isFinite(rebuild.cpuPercent) ? rebuild.cpuPercent : null;
+    const grewAt = rebuild.lastGrowthAt ? Date.parse(rebuild.lastGrowthAt) : null;
+    const grewRecently = grewAt !== null && now - grewAt < 3 * 60_000;
+    const busy = (writes !== null && writes >= REBUILD_ACTIVE_WRITES) || (cpu !== null && cpu >= REBUILD_ACTIVE_CPU);
+    const measured = writes !== null || cpu !== null || rate !== null;
+
+    let state;
+    if (grewRecently || busy) {
+        state = 'working';
+        rebuildQuietSince = null;
+    } else if (!measured) {
+        state = 'measuring';
+    } else {
+        // Quiet since the index last grew (the server's history), or since this page saw it.
+        const began = Date.parse(rebuild.since);
+        rebuildQuietSince ??= Math.max(Number.isFinite(began) ? began : 0, grewAt !== null ? Math.min(grewAt, now) : now);
+        state = now - rebuildQuietSince >= REBUILD_QUIET_WARN_MS ? 'quiet' : 'working';
+    }
+    box.dataset.state = state;
+
+    const headline = $('rebuild-headline');
+    const sub = $('rebuild-sub');
+    if (state === 'quiet') {
+        headline.textContent = `No activity from kaspad for ${fmtElapsed(new Date(rebuildQuietSince).toISOString())}`;
+        sub.textContent =
+            'The index has not grown and the node is barely using the CPU or the disk. Short pauses happen; ' +
+            'if this lasts over half an hour, look at the Log tab before restarting anything.';
+    } else if (state === 'measuring') {
+        headline.textContent = 'Rebuilding the UTXO index';
+        sub.textContent = 'Measuring progress: the first figures show within a minute.';
+    } else {
+        headline.textContent = 'Rebuilding the UTXO index: working';
+        sub.textContent =
+            rate > 0 && grewRecently
+                ? `The index is growing by ${fmtSize(rate)} a minute.`
+                : busy && bytes === null
+                  ? 'kaspad is busy: it is using the CPU and writing to disk.'
+                  : busy
+                    ? 'kaspad is busy writing to disk. The size on disk holds still while the database compacts, and then grows again.'
+                    : 'kaspad is working.';
+    }
+
+    $('rebuild-elapsed').textContent = rebuild.since ? fmtElapsed(rebuild.since) : '–';
+    $('rebuild-written').textContent = bytes !== null ? fmtSize(bytes) : testnet ? 'not measured on testnet' : 'measuring…';
+    $('rebuild-rate').textContent =
+        rate === null
+            ? testnet
+                ? '–'
+                : 'measuring…'
+            : rate > 0
+              ? `+${fmtSize(rate)} / min`
+              : state === 'quiet'
+                ? 'none'
+                : busy
+                  ? 'holding (compacting)'
+                  : 'holding';
+    $('rebuild-cpu').textContent =
+        cpu === null ? 'measuring…' : `${Math.round(cpu)}%${cpu >= 100 ? ` (${(cpu / 100).toFixed(1)} cores)` : ''}`;
+    $('rebuild-io').textContent = writes === null ? 'measuring…' : `${fmtSize(writes)}/s`;
+
+    const estimate = rebuild.estimate && Number.isFinite(rebuild.estimate.percent) ? rebuild.estimate : null;
+    const eta = $('rebuild-eta');
+    if (estimate && rate > 0 && bytes !== null) {
+        eta.textContent = fmtMinutesLeft((estimate.baselineBytes - bytes) / rate) ?? 'nearly done';
+        eta.title = `Estimated from this node's last full index, ${fmtSize(estimate.baselineBytes)}.`;
+    } else if (estimate) {
+        eta.textContent = 'estimating…';
+        eta.title = '';
+    } else {
+        eta.textContent = 'not known';
+        eta.title =
+            'kaspad reports no total. After this rebuild finishes, the panel remembers the full size, ' +
+            'and the next rebuild shows a percentage and a time left.';
+    }
+
+    renderRebuildSpark(rebuild.history);
+
+    $('index-rebuild-notice').textContent =
+        'kaspad rebuilds the index once on its first start after updating to v2.3.0, and again if a rebuild was cut short. ' +
+        'Until it finishes, the node answers nothing and connects to no peers. It can take an hour or more, and several on a slow disk. ' +
+        'Leave it running: stopping or restarting the node starts the rebuild over. Settings you save meanwhile are applied by themselves when it is done.';
+
+    return { state, percent: estimate?.percent ?? null, bytes };
 }
 
 async function refreshStatus() {
@@ -2022,18 +2165,34 @@ async function refreshStatus() {
     const pct = synced ? 100 : (sync?.percent ?? 0);
 
     // kaspad's UTXO index rebuild: no RPC, no P2P and no progress from the node until it
-    // is done (lib/sync-progress.js INDEX_REBUILD_LINE). The size written is the one sign of life.
+    // is done (lib/sync-progress.js INDEX_REBUILD_LINE). What it shows instead comes from outside
+    // the node: the index growing on disk, and the node's CPU and disk writes.
     const rebuild = running ? (sync?.indexRebuild ?? null) : null;
-    renderIndexRebuild(rebuild, s.dataSplit?.utxoindexBytes);
+    const rebuildView = renderIndexRebuild(rebuild, testnet);
 
-    $('sync-pct').textContent = running && !rebuild ? `${pct.toFixed(pct >= 100 ? 0 : 1)}%` : '–';
-    $('sync-state').textContent = !running
-        ? 'node stopped'
-        : !s.rpc.reachable && !sync
-          ? 'starting up, no answer from the node yet'
-          : (sync?.label ?? 'starting up') + (sync?.estimated ? ' (estimated)' : '');
-    $('sync-bar').style.width = `${pct}%`;
-    $('sync-bar').classList.toggle('estimated', Boolean(sync?.estimated) && !synced);
+    const bar = $('sync-bar');
+    if (rebuildView) {
+        // An estimate is a share of the last full index; without one the bar only says it is
+        // moving, and a stuck node stops it.
+        const known = rebuildView.percent !== null;
+        $('sync-pct').textContent = known ? `~${rebuildView.percent}%` : rebuildView.bytes !== null ? fmtSize(rebuildView.bytes) : 'Working';
+        $('sync-state').textContent = known ? 'Rebuilding the UTXO index (estimated)' : 'Rebuilding the UTXO index';
+        bar.style.width = known ? `${Math.max(2, rebuildView.percent)}%` : '100%';
+        bar.classList.toggle('estimated', known);
+        bar.classList.toggle('indeterminate', !known);
+        bar.classList.toggle('moving', rebuildView.state !== 'quiet');
+        bar.classList.toggle('warn', rebuildView.state === 'quiet');
+    } else {
+        $('sync-pct').textContent = running ? `${pct.toFixed(pct >= 100 ? 0 : 1)}%` : '–';
+        $('sync-state').textContent = !running
+            ? 'node stopped'
+            : !s.rpc.reachable && !sync
+              ? 'starting up, no answer from the node yet'
+              : (sync?.label ?? 'starting up') + (sync?.estimated ? ' (estimated)' : '');
+        bar.style.width = `${pct}%`;
+        bar.classList.toggle('estimated', Boolean(sync?.estimated) && !synced);
+        bar.classList.remove('indeterminate', 'moving', 'warn');
+    }
 
     const detail = $('sync-detail');
     if (rebuild) {
@@ -2048,7 +2207,7 @@ async function refreshStatus() {
         detail.hidden = true;
     }
 
-    renderSyncSteps(sync, synced, running);
+    renderSyncSteps(sync, synced, running, Boolean(rebuild));
 
     $('stat-blocks').textContent = fmtNum(s.rpc.dag?.blockCount);
     $('stat-headers').textContent = fmtNum(s.rpc.dag?.headerCount);
@@ -2095,6 +2254,9 @@ async function refreshStatus() {
     } else if (s.p2pReachable === false) {
         verdict.className = 'verdict bad';
         verdict.textContent = 'Nobody has connected in yet. Forward the P2P port on your router to go public. It can take a while after a restart, so give it time.';
+    } else if (rebuild) {
+        verdict.className = 'verdict';
+        verdict.textContent = 'No peers during the UTXO index rebuild: kaspad connects to the network once it is done.';
     } else {
         verdict.className = 'verdict';
         verdict.textContent = 'Waiting for peer information…';
@@ -2225,10 +2387,17 @@ const SYNC_STEPS = [
     ['blocks', 'Blocks'],
 ];
 
-function renderSyncSteps(sync, synced, running) {
+function renderSyncSteps(sync, synced, running, rebuilding = false) {
     const list = $('sync-steps');
     if (!running) {
         list.innerHTML = '';
+        return;
+    }
+    // The rebuild comes before anything else: the steps after it wait for it.
+    if (rebuilding) {
+        list.innerHTML =
+            '<li class="current"><span class="mark">•</span>Rebuilding the UTXO index</li>' +
+            SYNC_STEPS.map(([, label]) => `<li class="todo" title="Starts once the index is rebuilt"><span class="mark"></span>${escapeHtml(label)}</li>`).join('');
         return;
     }
     const currentIndex = synced ? SYNC_STEPS.length : SYNC_STEPS.findIndex(([key]) => key === sync?.phase);

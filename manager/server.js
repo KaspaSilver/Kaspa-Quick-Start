@@ -51,6 +51,7 @@ import * as apps from './lib/apps.js';
 import * as kachatProxy from './lib/kachat-proxy.js';
 import * as syncProgress from './lib/sync-progress.js';
 import { createSyncTracker, rebuildingInTail } from './lib/sync-progress.js';
+import { createRebuildMonitor } from './lib/index-rebuild.js';
 import * as network from './lib/network.js';
 import * as emission from './lib/emission.js';
 import * as pruning from './lib/pruning.js';
@@ -784,6 +785,22 @@ async function statusSnapshot(state, client = rpc) {
     return snap;
 }
 
+// Signs of life during a UTXO index rebuild, when kaspad itself logs and answers nothing
+// (lib/index-rebuild.js): the index's size over time, the node's CPU and disk writes.
+const mainnetRebuild = createRebuildMonitor(dockerctl.KASPAD_CONTAINER, 'mainnet');
+
+/** The sync snapshot, its `indexRebuild` filled in with what the monitor sees. */
+function withRebuildProgress(sync, monitor, { running, bytes, synced, version }) {
+    const progress = monitor.observe({
+        rebuild: running ? (sync?.indexRebuild ?? null) : null,
+        bytes: Number.isFinite(bytes) ? bytes : null,
+        synced,
+        version,
+    });
+    if (!progress || !sync?.indexRebuild) return sync;
+    return { ...sync, indexRebuild: { ...sync.indexRebuild, ...progress } };
+}
+
 route('GET', /^\/api\/status$/, async (req, res) => {
     const cfg = loadNodeConfig();
     const state = await dockerctl.containerState(dockerctl.KASPAD_CONTAINER);
@@ -799,6 +816,13 @@ route('GET', /^\/api\/status$/, async (req, res) => {
 
     const peers = Array.isArray(snapshot.peers?.peerInfo) ? snapshot.peers.peerInfo : [];
     const inbound = peers.filter((p) => p.isOutbound === false).length;
+    const synced = Boolean(snapshot.sync?.isSynced ?? snapshot.info?.isSynced ?? false);
+    const sync = withRebuildProgress(syncProgress.snapshot({ synced }), mainnetRebuild, {
+        running: state.running,
+        bytes: breakdown?.utxoindex,
+        synced,
+        version: version?.version,
+    });
 
     sendJson(res, 200, {
         container: state,
@@ -811,9 +835,7 @@ route('GET', /^\/api\/status$/, async (req, res) => {
         },
         // Reconstructed from kaspad's log: RPC reports blockCount 0 for the
         // whole header and UTXO-set phases, so it cannot answer "how far along".
-        sync: syncProgress.snapshot({
-            synced: Boolean(snapshot.sync?.isSynced ?? snapshot.info?.isSynced ?? false),
-        }),
+        sync,
         peers: { total: peers.length, inbound, outbound: peers.length - inbound },
         // Inbound peers are the honest signal that the P2P port is reachable
         // from the internet: nobody can dial in if it is closed.
@@ -1054,6 +1076,8 @@ const testnetRpcUrl = (cfg = loadTestnetNodeConfig()) => `ws://kaspad-testnet:${
 // The testnet node's own log-reconstructed sync progress (RPC reports blockCount 0 for the
 // whole header and UTXO-set phases, so blocks/headers would sit at 0%).
 const testnetSync = createSyncTracker('kaspa-node-kaspad-testnet');
+// The testnet volume has no size breakdown: its rebuild shows CPU and disk writes only.
+const testnetRebuild = createRebuildMonitor(KASPAD_TESTNET_CONTAINER, 'testnet-10');
 let testnetStartedAt = null;
 
 route('GET', /^\/api\/status-testnet$/, async (req, res) => {
@@ -1077,7 +1101,12 @@ route('GET', /^\/api\/status-testnet$/, async (req, res) => {
         testnet: true,
         container: state,
         rpc: { reachable: snapshot.reachable, error: snapshot.error, info: snapshot.info, dag, synced },
-        sync: testnetSync.snapshot({ synced }),
+        sync: withRebuildProgress(testnetSync.snapshot({ synced }), testnetRebuild, {
+            running: state.running,
+            bytes: null,
+            synced,
+            version: snapshot.info?.serverVersion ?? null,
+        }),
         peers: { total: peers.length, inbound, outbound: peers.length - inbound },
         p2pReachable: peers.length ? inbound > 0 : null,
         ready: state.running && snapshot.reachable && synced,
