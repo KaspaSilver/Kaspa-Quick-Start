@@ -18,7 +18,7 @@ const publishOf = (kind) => OWN_PUBLISH[kind] ?? APPS[kind]?.publish;
 /** The Usernames server that takes the names paths on each indexer's name. */
 const NAMES_FOR_INDEXER = { kachat: KACHAT_NAMES_PUBLISH, 'kachat-testnet': KACHAT_NAMES_TESTNET_PUBLISH };
 import { DASHBOARD_PORT } from './bridge.js';
-import { readEnvFile, writeFileAtomic } from './store.js';
+import { readEnvFile, updateEnvFile, writeFileAtomic } from './store.js';
 
 const DOMAIN_RE = /^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$/;
 // A path is a location prefix, so it has to be safe to paste into the nginx
@@ -298,9 +298,90 @@ const TRUST_EVERYONE =
     '# proxy over the stack network: the old rule until both are recreated (Tunnel & domains, off and on).\n' +
     'set_real_ip_from 0.0.0.0/0;\nset_real_ip_from ::/0;\n';
 
+const DEFAULT_TUNNEL_CONNECTOR_IP = '10.213.47.3';
+
 function configuredSubnet() {
     const value = String(readEnvFile().KQS_TUNNEL_SUBNET ?? '').trim();
     return IPV4_CIDR_RE.test(value) ? value : DEFAULT_TUNNEL_SUBNET;
+}
+
+function configuredProxyIp(env = readEnvFile()) {
+    const value = String(env.KQS_TUNNEL_PROXY_IP ?? '').trim();
+    return IPV4_RE.test(value) ? value : DEFAULT_TUNNEL_PROXY_IP;
+}
+
+const ipToInt = (ip) => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+const intToIp = (n) => [24, 16, 8, 0].map((shift) => Math.floor(n / 2 ** shift) % 256).join('.');
+
+/**
+ * cloudflared's own tunnel address (docker-compose.yml KQS_TUNNEL_CONNECTOR_IP) for a subnet or
+ * proxy address set in .env, where the compose default may be outside the subnet or be the
+ * proxy's: the address after the proxy's, or the one before it at the top of the subnet. Never
+ * the network's own, its gateway (the first after it) or its broadcast. Null when none fits.
+ */
+export function connectorIpFor(subnet, proxyIp) {
+    const m = /^([\d.]+)\/(\d+)$/.exec(String(subnet));
+    if (!m || !IPV4_RE.test(proxyIp)) return null;
+    const bits = Number(m[2]);
+    if (bits < 8 || bits > 29) return null;
+    const size = 2 ** (32 - bits);
+    const base = Math.floor(ipToInt(m[1]) / size) * size;
+    const proxy = ipToInt(proxyIp);
+    const usable = (n) => n > base + 1 && n < base + size - 1 && n !== proxy;
+    if (proxy < base || proxy >= base + size) return null;
+    if (usable(proxy + 1)) return intToIp(proxy + 1);
+    if (usable(proxy - 1)) return intToIp(proxy - 1);
+    return null;
+}
+
+/**
+ * With the tunnel subnet or the proxy's address changed in .env and no connector address set,
+ * writes one that fits (connectorIpFor), so cloudflared can be created at all. The defaults need
+ * nothing: 10.213.47.3 is inside 10.213.47.0/28 and is not the proxy's 10.213.47.2.
+ */
+function ensureConnectorIp() {
+    const env = readEnvFile();
+    if (String(env.KQS_TUNNEL_CONNECTOR_IP ?? '').trim()) return;
+    const subnet = configuredSubnet();
+    const proxyIp = configuredProxyIp(env);
+    if (subnet === DEFAULT_TUNNEL_SUBNET && proxyIp === DEFAULT_TUNNEL_PROXY_IP) return;
+    const ip = connectorIpFor(subnet, proxyIp);
+    if (ip) {
+        try {
+            updateEnvFile({ KQS_TUNNEL_CONNECTOR_IP: ip });
+        } catch {
+            /* no .env to write (dev.sh on another machine): compose keeps its default */
+        }
+    }
+}
+
+/**
+ * The 2026-12-25 outage, healed: a cloudflared created before it had a fixed address of its own
+ * (docker-compose.yml) can start first after a reboot and be handed the proxy's, and the proxy
+ * then stays down with "Address already in use", taking every public name with it. When that
+ * is what Docker reports, the connector is stopped, the proxy started on its address, and the
+ * connector started again on another. Tunnel & domains switched off is left alone: a stopped
+ * connector holds no address. Returns whether it acted.
+ */
+async function healTunnelAddressClash() {
+    const { stdout: proxyState } = await docker(['inspect', '--format', '{{.State.Running}}|{{.State.Error}}', PROXY_CONTAINER], {
+        timeoutMs: 15_000,
+    });
+    const [running, error = ''] = proxyState.trim().split('|');
+    if (running === 'true' || !/address already in use/i.test(error)) return false;
+    const { stdout: held } = await docker(
+        ['inspect', '--format', `{{with index .NetworkSettings.Networks "${TUNNEL_NETWORK}"}}{{.IPAddress}}{{end}}`, CLOUDFLARED_CONTAINER],
+        { timeoutMs: 15_000 },
+    );
+    if (held.trim() !== configuredProxyIp()) return false;
+    console.log('Tunnel & domains: cloudflared holds the proxy\'s address; restarting both in order so the proxy gets it back');
+    await docker(['stop', CLOUDFLARED_CONTAINER], { timeoutMs: 60_000 });
+    try {
+        await docker(['start', PROXY_CONTAINER], { timeoutMs: 60_000 });
+    } finally {
+        await docker(['start', CLOUDFLARED_CONTAINER], { timeoutMs: 60_000 }).catch(() => {});
+    }
+    return true;
 }
 
 /** A container's running state and the networks it is on, or null when Docker has no such container. */
@@ -329,6 +410,10 @@ let trustTimer = null;
 export function syncTunnelTrust({ reload: andReload = true } = {}) {
     trustSync ??= (async () => {
         try {
+            // First, the proxy kept off its own address by the connector (healTunnelAddressClash),
+            // and a connector address for a tunnel subnet changed in .env (ensureConnectorIp).
+            ensureConnectorIp();
+            await healTunnelAddressClash().catch(() => false);
             const proxy = await attachment(PROXY_CONTAINER);
             if (!proxy) return false; // not installed: nothing reads the file
             const connector = await attachment(CLOUDFLARED_CONTAINER);
@@ -338,9 +423,7 @@ export function syncTunnelTrust({ reload: andReload = true } = {}) {
             // (extra_hosts), so a proxy still from before it cannot be reached at all until it
             // is on that network too. Put it there rather than leave every public name down.
             if (connectorOn && !proxyOn && proxy.running) {
-                const env = readEnvFile();
-                const ip = IPV4_RE.test(String(env.KQS_TUNNEL_PROXY_IP ?? '').trim()) ? env.KQS_TUNNEL_PROXY_IP.trim() : DEFAULT_TUNNEL_PROXY_IP;
-                await docker(['network', 'connect', '--ip', ip, TUNNEL_NETWORK, PROXY_CONTAINER], { timeoutMs: 30_000 })
+                await docker(['network', 'connect', '--ip', configuredProxyIp(), TUNNEL_NETWORK, PROXY_CONTAINER], { timeoutMs: 30_000 })
                     .then(() => {
                         proxyOn = true;
                     })
@@ -381,6 +464,7 @@ export function syncTunnelTrust({ reload: andReload = true } = {}) {
 /** The trust file has to exist before nginx loads a vhost that includes it. */
 function ensureTrustFile() {
     if (!fs.existsSync(TRUST_FILE)) writeFileAtomic(TRUST_FILE, trustSubnets([configuredSubnet()]));
+    ensureConnectorIp();
     if (!trustTimer) {
         trustTimer = setInterval(() => syncTunnelTrust().catch(() => {}), 60_000);
         trustTimer.unref?.();

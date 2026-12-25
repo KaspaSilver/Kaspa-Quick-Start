@@ -549,9 +549,16 @@ services:
     # tunnel network for the proxy. Its routes say http://proxy:8081, and DNS
     # would answer "proxy" with its stack-network address, so that name is
     # pinned to the proxy's tunnel-network address here.
+    #
+    # Its own tunnel address is fixed too. Given any free one, it took the
+    # proxy's whenever it started first, and after a reboot Docker starts the
+    # containers in no set order (depends_on is not read then): the proxy then
+    # failed with "Address already in use" and every public name was down
+    # (2026-12-25). With both fixed, the network hands out no address at all.
     networks:
-      - kaspa
-      - tunnel
+      kaspa:
+      tunnel:
+        ipv4_address: ${KQS_TUNNEL_CONNECTOR_IP:-10.213.47.3}
     extra_hosts:
       - "proxy:${KQS_TUNNEL_PROXY_IP:-10.213.47.2}"
     logging:
@@ -914,6 +921,8 @@ networks:
   # this machine, Tunnel & domains will not start ("Pool overlaps"): set
   # KQS_TUNNEL_SUBNET and KQS_TUNNEL_PROXY_IP (an address inside it, not its
   # first) in .env, then remove the old network with Tunnel & domains off.
+  # KQS_TUNNEL_CONNECTOR_IP, cloudflared's own, is another address inside it;
+  # the panel writes one next to the proxy's when it is not set.
   tunnel:
     name: kaspa-node-tunnel
     internal: true
