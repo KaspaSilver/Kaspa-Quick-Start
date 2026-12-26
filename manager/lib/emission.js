@@ -32,6 +32,14 @@ export const NETWORK_EMISSION = {
         bpsBefore: 1,
         bpsAfter: 10,
     },
+    // From rusty-kaspa's TESTNET14_PARAMS: deflationary and Crescendo (10 BPS) from genesis.
+    'testnet-14': {
+        deflationaryPhaseDaaScore: 0,
+        preDeflationaryPhaseBaseSubsidy: 50_000_000_000,
+        crescendoActivationDaaScore: 0,
+        bpsBefore: 1,
+        bpsAfter: 10,
+    },
 };
 
 const ceilDiv = (a, b) => Math.ceil(a / b);

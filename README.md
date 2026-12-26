@@ -208,6 +208,14 @@ through the Cloudflare Tunnel (below), which opens no port at all.
 
 Testnet-10 uses `16211 / 16210 / 17210 / 18210`; the panel switches them for you.
 
+The Testnet view's node runs **Testnet 10** or **Testnet 14**, the post-quantum
+testnet, one at a time. Installing it asks which; afterwards Kaspad → Settings →
+**Switch chain** moves it, rebuilding it on that chain's kaspad (Testnet 14 has
+builds of its own, `vX.Y.Z-tn14.N`, and Updates only offers those). Each chain
+keeps its own data in the volume, so switching back picks up where it left off.
+Testnet 14 uses P2P `16811` and the same RPC ports as Testnet 10. The testnet
+indexer, Usernames and a testnet bot run on Testnet 10 only; mining works on both.
+
 A fresh install binds only P2P and the wRPC-JSON channel the panel speaks, and
 publishes nothing at all. Each row carries two independent switches, and both
 matter:

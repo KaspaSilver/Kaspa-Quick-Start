@@ -114,7 +114,7 @@
         <button type="button" class="net-tab active" data-net="mainnet" role="tab" aria-selected="true">Mainnet</button>
         <button type="button" class="net-tab" data-net="testnet" role="tab" aria-selected="false">Testnet</button>
       </div>
-      <p class="net-note" id="net-note" hidden>Testnet-10 runs as its own stack beside mainnet: install each service here.</p>
+      <p class="net-note" id="net-note" hidden>Testnet (10 or 14) runs as its own stack beside mainnet: install each service here.</p>
 
       <p class="nav-group-title">Node</p>
       <div class="nav-row">
@@ -509,10 +509,21 @@
               <select id="cfg-network">
                 <option value="mainnet">Mainnet</option>
                 <option value="testnet-10">Testnet 10</option>
+                <option value="testnet-14">Testnet 14</option>
               </select>
             </label>
-            <p class="hint">Switching to a different chain changes all the port numbers and starts a
+            <p class="hint" id="cfg-network-hint">Switching to a different chain changes all the port numbers and starts a
             fresh database, so your current one is left untouched.</p>
+            <!-- Testnet view only: the testnet node runs Testnet 10 or Testnet 14 (lib/testnet-chain.js). -->
+            <div id="cfg-network-testnet" hidden>
+              <p class="hint">Testnet 14 is the post-quantum testnet, on kaspad builds of its own.
+              Switching rebuilds the testnet node on the chosen chain's kaspad and restarts it if it
+              is running. Each chain keeps its own data, so switching back picks up where it left off.
+              The testnet indexer, Usernames and a testnet bot run on Testnet 10 only.</p>
+              <div class="row">
+                <button type="button" class="primary" id="cfg-network-switch" disabled>Switch chain</button>
+              </div>
+            </div>
           </article>
 
 
@@ -585,7 +596,7 @@
             <h3>Peering</h3>
             <label>External IP
               <span class="field-with-btn">
-                <input id="cfg-externalip" placeholder="auto-detected">
+                <span class="pw-field"><input id="cfg-externalip" type="password" placeholder="auto-detected" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore><button type="button" class="pw-eye" data-pw-toggle="cfg-externalip" data-pw-what="address" aria-label="Show address" aria-pressed="false" title="Show address"></button></span>
                 <button type="button" class="ghost mini" id="cfg-externalip-detect" title="Fill in this connection's current public address">Use current IP</button>
               </span>
             </label>
@@ -687,7 +698,7 @@
               </div>
               <div class="howto-body">
                 <div class="field-with-btn">
-                  <input id="howto-externalip" placeholder="your public address">
+                  <span class="pw-field"><input id="howto-externalip" type="password" placeholder="your public address" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore><button type="button" class="pw-eye" data-pw-toggle="howto-externalip" data-pw-what="address" aria-label="Show address" aria-pressed="false" title="Show address"></button></span>
                   <button type="button" class="ghost mini" id="howto-externalip-detect">Use current IP</button>
                 </div>
                 <label class="check"><input type="checkbox" id="howto-externalip-auto"> Keep it up to date for me, and restart the node if my address changes</label>

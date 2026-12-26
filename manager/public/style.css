@@ -1079,6 +1079,10 @@ table.instances td:last-child { width: 40px; text-align: right; }
 }
 .install-gate-card h3 { margin-top: 0; }
 .install-gate-card p { margin-bottom: 18px; }
+/* The testnet node's two chains: Testnet 10 first, Testnet 14 under it, the same width. */
+.install-gate-choices { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.install-gate-choices button { min-width: 16rem; }
+.install-gate-card .install-gate-choices + .hint { margin: 16px 0 0; }
 /* KasSigner's Factory reset needs nothing installed: it is how somebody done
    with KasSigner, or who never installed it here, gets the board back. So its
    tab bar stays usable, and that one screen is never covered. */

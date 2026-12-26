@@ -2978,7 +2978,13 @@ $('apply-update').addEventListener('click', async () => {
 async function loadReleasePicker({ force = false } = {}) {
     const select = $('release-pick');
     try {
-        const { releases } = await api(`/api/update/releases${force ? '?force=1' : ''}`);
+        const view = networkView;
+        const { releases: all } = await api(`/api/update/releases${force ? '?force=1' : ''}`);
+        // Only the builds for the chain this node is on: Testnet 14 has its own (-tn14), and
+        // they run nothing else (updater.releaseFits).
+        const chain = view === 'testnet' ? ((await api('/api/config-testnet').catch(() => null))?.config?.network ?? 'testnet-10') : null;
+        const own = chain === 'testnet-14' ? 'testnet-14' : null;
+        const releases = all.filter((r) => (r.chain ?? null) === own);
         const stable = releases.filter((r) => !r.prerelease);
         const pre = releases.filter((r) => r.prerelease);
         const opts = (list) => list.map((r) => `<option value="${escapeHtml(r.tag)}">${escapeHtml(r.tag)}</option>`).join('');
@@ -3056,11 +3062,17 @@ async function loadSettings() {
     currentConfig = r.config;
     const c = r.config;
 
-    // The testnet node is always testnet-10. This node offers Testnet 10 only when it is
-    // already on it from before the Testnet view had its own node.
-    $('cfg-network').querySelector('option[value="testnet-10"]').hidden = !testnet && c.network !== 'testnet-10';
-    $('cfg-network').value = c.network;
-    $('cfg-network').disabled = testnet;
+    // The testnet node runs Testnet 10 or Testnet 14, and moves between them with Switch
+    // chain (a rebuild, not a settings save). This node offers Testnet 10 only when it is
+    // already on it from before the Testnet view had its own node, and Testnet 14 never.
+    const net = $('cfg-network');
+    net.querySelector('option[value="mainnet"]').hidden = testnet;
+    net.querySelector('option[value="testnet-10"]').hidden = !testnet && c.network !== 'testnet-10';
+    net.querySelector('option[value="testnet-14"]').hidden = !testnet;
+    net.value = c.network;
+    $('cfg-network-hint').hidden = testnet;
+    $('cfg-network-testnet').hidden = !testnet;
+    renderChainSwitch();
 
     for (const flag of FLAGS) $(`cfg-flag-${flag}`).checked = Boolean(c.flags[flag]);
     renderUnsafeRpcNotice();
@@ -3179,6 +3191,35 @@ $('settings-form').addEventListener('submit', async (event) => {
 });
 
 $('settings-reset').addEventListener('click', () => loadSettings());
+
+// The testnet node's chain: Switch chain is live only once another one is picked.
+function renderChainSwitch() {
+    const button = $('cfg-network-switch');
+    if (!button) return;
+    const picked = $('cfg-network').value;
+    const on = currentConfig?.network;
+    button.disabled = networkView !== 'testnet' || !on || picked === on;
+    button.textContent = picked === on || !picked ? 'Switch chain' : `Switch to ${picked === 'testnet-14' ? 'Testnet 14' : 'Testnet 10'}`;
+}
+
+$('cfg-network').addEventListener('change', renderChainSwitch);
+
+$('cfg-network-switch').addEventListener('click', async () => {
+    if (networkView !== 'testnet') return;
+    const network = $('cfg-network').value;
+    const name = network === 'testnet-14' ? 'Testnet 14' : 'Testnet 10';
+    const other = network === 'testnet-14' ? 'Testnet 10' : 'Testnet 14';
+    const message =
+        network === 'testnet-14'
+            ? `Move the testnet node to ${name}?\n\nIt is rebuilt on ${name}'s own kaspad build (a pre-release) and restarted if it is running, then syncs ${name}. ${other}'s chain data stays in the volume, so switching back picks up where it left off.\n\nThe testnet indexer, Usernames and a testnet bot run on Testnet 10 only: stop them first, and they stay stopped until you switch back.`
+            : `Move the testnet node back to ${name}?\n\nIt is rebuilt on the newest regular kaspad release and restarted if it is running, then carries on with ${name}'s chain where it left off. ${other}'s chain data is kept.`;
+    if (!(await askConfirm(message))) return;
+    await queueAction({
+        title: `Moving the testnet node to ${name}`,
+        request: (headers) => api('/api/config-testnet/network', { method: 'POST', body: { network }, headers }),
+    });
+    loadSettings().catch(() => {});
+});
 
 // When auto-follow is on the manager owns the External IP, so the manual field
 // and its button step aside rather than pretend to be in charge.
@@ -7979,7 +8020,7 @@ const UNINSTALL_COPY = {
     mining: "the bridge's own share and block records",
     proxy: 'nothing. Your names, the services on them and the Cloudflare connection live in the stack directory and are kept',
     translate: 'the downloaded language models, which are several gigabytes and have to be fetched again',
-    'node-testnet': 'the synced testnet-10 chain. The mainnet node is not touched',
+    'node-testnet': 'the synced testnet chains, Testnet 10 and Testnet 14, whichever it has run. The mainnet node is not touched',
     'mining-testnet': "the testnet bridge's share and block records. Mainnet mining is not touched",
     'cpuminer-testnet': 'only the miner container. Your testnet rewards stay on the chain at your address. Mainnet mining is not touched',
     'kachat-testnet': 'the testnet indexed history and its Postgres database. The mainnet indexer and Usernames are not touched',
@@ -8131,6 +8172,15 @@ function renderInstallGate(key, state) {
     gate.dataset.builtFor = `${unitKey}:${networkView}`;
 
     const label = escapeHtml(state?.label ?? unitKey);
+    // The testnet node is installed on one of two chains (lib/testnet-chain.js), one button each.
+    const buttons =
+        unitKey === 'node-testnet'
+            ? `<div class="install-gate-choices">
+          <button class="primary big" data-install="node-testnet" data-install-network="testnet-10">Install Testnet 10</button>
+          <button class="ghost big" data-install="node-testnet" data-install-network="testnet-14">Install Testnet 14</button>
+        </div>
+        <p class="hint">Testnet 14 is the post-quantum testnet, on its own kaspad builds. The testnet indexer, Usernames and a testnet bot run on Testnet 10 only. You can switch between the two later under Settings; each keeps its own chain data.</p>`
+            : `<button class="primary big" data-install="${escapeHtml(unitKey)}">Install ${label}</button>`;
     gate.innerHTML = `
       <div class="install-gate-card">
         <h3>${label} is not installed</h3>
@@ -8141,7 +8191,7 @@ function renderInstallGate(key, state) {
                 ? 'Installing downloads the firmware and checks it against the hashes the release publishes.'
                 : 'Installing builds its image and creates its container. It stays switched off afterwards -- the switch in the sidebar is what starts it. Everything behind this is what it will look like.'
         }</p>
-        <button class="primary big" data-install="${escapeHtml(unitKey)}">Install ${label}</button>
+        ${buttons}
       </div>`;
 }
 
@@ -8236,10 +8286,12 @@ document.addEventListener('click', async (event) => {
     const key = event.target?.dataset?.install;
     if (!key) return;
 
-    const label = serviceState[key]?.label ?? key;
+    // The testnet node's buttons name the chain to install it on.
+    const network = event.target.dataset.installNetwork;
+    const label = network ? `the testnet node on ${network === 'testnet-14' ? 'Testnet 14' : 'Testnet 10'}` : serviceState[key]?.label ?? key;
     await queueAction({
         title: `Installing ${label}`,
-        request: (headers) => api(`/api/services/${key}/install`, { method: 'POST', headers }),
+        request: (headers) => api(`/api/services/${key}/install`, { method: 'POST', headers, ...(network ? { body: { network } } : {}) }),
     });
 });
 
@@ -11113,7 +11165,9 @@ document.addEventListener('click', (event) => {
     const show = input.type === 'password';
     input.type = show ? 'text' : 'password';
     btn.innerHTML = show ? EYE_SHUT : EYE_OPEN;
-    const label = show ? 'Hide password' : 'Show password';
+    // An address (the node's public IP) is hidden the same way, and says so.
+    const what = btn.dataset.pwWhat || 'password';
+    const label = `${show ? 'Hide' : 'Show'} ${what}`;
     btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', show ? 'true' : 'false');
     btn.title = label;
@@ -11128,9 +11182,10 @@ function hidePasswords() {
         const input = document.getElementById(btn.dataset.pwToggle);
         if (input) input.type = 'password';
         btn.innerHTML = EYE_OPEN;
-        btn.setAttribute('aria-label', 'Show password');
+        const label = `Show ${btn.dataset.pwWhat || 'password'}`;
+        btn.setAttribute('aria-label', label);
         btn.setAttribute('aria-pressed', 'false');
-        btn.title = 'Show password';
+        btn.title = label;
     }
 }
 

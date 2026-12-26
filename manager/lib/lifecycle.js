@@ -148,7 +148,7 @@ export const UNITS = {
     // testnet units never removes an image; the indexer has its own (kachat-testnet). Each has a
     // `prepare` that writes its testnet config before create/start.
     'node-testnet': {
-        label: 'Kaspad (testnet-10)',
+        label: 'Kaspad (testnet)',
         // Shares the mainnet twin's tab/health-dot; the testnet view renders it there.
         tab: 'kaspad',
         profile: 'testnet',
@@ -159,12 +159,12 @@ export const UNITS = {
         images: [],
         buildable: ['kaspad-testnet'],
         prepare: (onLine) => {
-            onLine?.('Writing the testnet node args (--testnet --netsuffix=10) and its published ports.');
             const cfg = loadTestnetNodeConfig();
+            onLine?.(`Writing the testnet node args (${cfg.network}) and its published ports.`);
             writeTestnetArgsFile(cfg);
             renderTestnetPortsOverride(cfg);
         },
-        data: 'the testnet-10 synced chain',
+        data: 'the synced testnet chains (testnet-10 and testnet-14, whichever it has run)',
     },
     'kachat-testnet': {
         label: 'K-Digital-Freedom-Indexer (testnet-10)',
@@ -182,7 +182,7 @@ export const UNITS = {
     // Testnet is mined on CPUs: kaspanet/cpuminer straight to the testnet node's gRPC.
     // The Testnet view's Mining switch drives this unit (not the ASIC stratum bridge).
     'cpuminer-testnet': {
-        label: 'CPU miner (testnet-10)',
+        label: 'CPU miner (testnet)',
         tab: 'mining',
         profile: 'testnet-cpuminer',
         services: ['cpuminer-testnet'],
@@ -215,7 +215,7 @@ export const UNITS = {
         data: 'nothing: the rewards are on the testnet chain, at your address',
     },
     'mining-testnet': {
-        label: 'Stratum bridge (testnet-10)',
+        label: 'Stratum bridge (testnet)',
         tab: 'mining',
         profile: 'testnet-mining',
         services: ['bridge-testnet'],

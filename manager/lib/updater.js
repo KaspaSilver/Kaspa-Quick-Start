@@ -1,5 +1,5 @@
 import { compose, containerState, docker, imageVersion, KASPAD_CONTAINER, BRIDGE_CONTAINER } from './dockerctl.js';
-import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig } from './store.js';
+import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig, loadTestnetNodeConfig } from './store.js';
 import { rpc, rpcTestnet } from './rpc.js';
 import { loadBridgeConfig } from './bridge.js';
 import { github } from './github.js';
@@ -9,6 +9,22 @@ import { jobContext } from './jobcontext.js';
 const REPO = process.env.UPSTREAM_REPO || 'kaspanet/rusty-kaspa';
 const API = `https://api.github.com/repos/${REPO}`;
 const TAG_RE = /^v?\d+\.\d+\.\d+/;
+
+// Chains with kaspad builds of their own (vX.Y.Z-tn14.N). Mainnet and testnet-10 run the
+// regular releases; a node is only ever offered the builds made for its chain.
+const OWN_BUILDS = new Set(['testnet-14']);
+
+/** The chain a release was built for: 'testnet-14' for a -tn14 build, null for a regular release. */
+export function releaseChain(tag) {
+    const m = /-tn(\d+)(?=[.-]|$)/i.exec(String(tag ?? ''));
+    return m ? `testnet-${Number(m[1])}` : null;
+}
+
+/** Whether release `tag` is one a node on `chain` runs. */
+export const releaseFits = (tag, chain) => releaseChain(tag) === (OWN_BUILDS.has(chain) ? chain : null);
+
+/** The chain the node being asked about is on. */
+const chainOf = (testnet) => (testnet ? loadTestnetNodeConfig().network || 'testnet-10' : 'mainnet');
 
 /**
  * Compares tags like v2.0.1 / v1.3.0-toc.5; pre-release tags sort below their release.
@@ -88,8 +104,10 @@ export async function runningVersion({ testnet = false } = {}) {
  * `includePrereleases` walks the release list instead of /releases/latest,
  * which GitHub defines as the newest non-prerelease, non-draft release.
  */
-export async function checkLatest({ includePrereleases = false, testnet = false } = {}) {
-    const url = includePrereleases ? `${API}/releases?per_page=20` : `${API}/releases/latest`;
+export async function checkLatest({ includePrereleases = false, testnet = false, chain = chainOf(testnet) } = {}) {
+    // A chain with builds of its own has only prereleases (tn14 is one), so the list is walked.
+    const own = OWN_BUILDS.has(chain);
+    const url = includePrereleases || own ? `${API}/releases?per_page=50` : `${API}/releases/latest`;
     const res = await github(url);
     if (!res.ok) {
         const hint = res.status === 403 ? ' (GitHub API rate limit - try again in a few minutes)' : '';
@@ -99,9 +117,10 @@ export async function checkLatest({ includePrereleases = false, testnet = false 
 
     const releases = (Array.isArray(body) ? body : [body])
         .filter((r) => r && !r.draft && TAG_RE.test(r.tag_name || ''))
-        .filter((r) => includePrereleases || !r.prerelease);
+        .filter((r) => releaseFits(r.tag_name, chain))
+        .filter((r) => own || includePrereleases || !r.prerelease);
 
-    if (!releases.length) throw new Error('No usable release found upstream.');
+    if (!releases.length) throw new Error(own ? `No ${chain} release found upstream.` : 'No usable release found upstream.');
 
     releases.sort((a, b) => compareVersions(b.tag_name, a.tag_name));
     const latest = releases[0];
@@ -113,11 +132,13 @@ export async function checkLatest({ includePrereleases = false, testnet = false 
     const current = await runningVersion({ testnet });
     const cfg = loadManagerConfig();
     cfg.updates.lastCheckedAt = new Date().toISOString();
-    cfg.updates.latestKnown = latest.tag_name;
+    // The mainnet node's answer; a testnet build is not news for it.
+    if (!testnet) cfg.updates.latestKnown = latest.tag_name;
     saveManagerConfig(cfg);
 
     return {
         repo: REPO,
+        chain,
         latest: latest.tag_name,
         name: latest.name,
         publishedAt: latest.published_at,
@@ -159,7 +180,8 @@ export async function listReleases({ force = false } = {}) {
     }
     const value = (await res.json())
         .filter((r) => !r.draft && r.tag_name)
-        .map((r) => ({ tag: r.tag_name, prerelease: Boolean(r.prerelease), publishedAt: r.published_at }))
+        // `chain`: what it was built for (releaseChain), so a picker offers each node only its own.
+        .map((r) => ({ tag: r.tag_name, prerelease: Boolean(r.prerelease), publishedAt: r.published_at, chain: releaseChain(r.tag_name) }))
         .sort((a, b) => compareVersions(b.tag, a.tag));
 
     releasesCache = { at: Date.now(), value };

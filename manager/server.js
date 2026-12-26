@@ -10,6 +10,7 @@ import { COMPOSE_FILE, CONF_DIR, DOMAINS_FILE, ensureDirs, KASPAD_ARGS_FILE, NAM
 import {
     DEFAULT_NODE_CONFIG,
     NETWORKS,
+    TESTNETS,
     loadDomains,
     loadManagerConfig,
     loadNodeConfig,
@@ -67,6 +68,7 @@ import * as portcheck from './lib/portcheck.js';
 import * as push from './lib/push.js';
 import * as lifecycle from './lib/lifecycle.js';
 import { removeNextcloudLeftovers } from './lib/nextcloud-cleanup.js';
+import * as testnetChain from './lib/testnet-chain.js';
 import * as cloudflare from './lib/cloudflare.js';
 import * as host from './lib/host.js';
 import * as bot from './lib/bot.js';
@@ -902,6 +904,8 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     if (cfg.network === 'testnet-10' && loadNodeConfig().network !== 'testnet-10') {
         errors.push('Testnet 10 runs on its own node now. Use the Testnet view for it.');
     }
+    // Testnet 14 was only ever the testnet node's, on kaspad builds of its own.
+    if (cfg.network === 'testnet-14') errors.push('Testnet 14 runs on the testnet node. Use the Testnet view for it.');
     errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile())));
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
 
@@ -1125,7 +1129,8 @@ route('GET', /^\/api\/config-testnet$/, async (req, res) => {
     const cfg = loadTestnetNodeConfig();
     sendJson(res, 200, {
         config: cfg,
-        networks: { 'testnet-10': { ...NETWORKS['testnet-10'] } },
+        // The chains it can run, one at a time; moving between them is POST .../network.
+        networks: Object.fromEntries(TESTNETS.map((k) => [k, { ...NETWORKS[k] }])),
         argsPreview: ['--appdir=/data', '--yes', '--utxoindex', ...buildArgs(cfg, { indexer: true })],
         nodeVersion: pinnedNodeVersion(readEnvFile(), { testnet: true }),
         optionMin: NODE_OPTION_MIN,
@@ -1135,8 +1140,9 @@ route('GET', /^\/api\/config-testnet$/, async (req, res) => {
 
 route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
     const body = await readBody(req);
-    // Same validation as mainnet, pinned to testnet-10 whatever the form sent.
-    const { cfg, errors } = sanitizeNodeConfig({ ...(body.config ?? {}), network: 'testnet-10' });
+    // Same validation as mainnet, on the chain it is on whatever the form sent: moving to
+    // the other testnet is a rebuild of its own (POST /api/config-testnet/network).
+    const { cfg, errors } = sanitizeNodeConfig({ ...(body.config ?? {}), network: testnetChain.testnetChain() });
     errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile(), { testnet: true })));
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
     // Published ports are managed from the Ports table; keep them.
@@ -1162,6 +1168,21 @@ route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
         }
     });
     sendJson(res, 202, { ok: true, jobId: job.id, config: cfg });
+});
+
+// Moves the testnet node between testnet-10 and testnet-14 (lib/testnet-chain.js): a rebuild
+// on that chain's kaspad. Each chain keeps its own data in the volume.
+route('POST', /^\/api\/config-testnet\/network$/, async (req, res) => {
+    const body = await readBody(req);
+    const network = String(body.network ?? '');
+    const problems = await testnetChain.switchBlockers(network);
+    if (problems.length) return fail(res, 409, problems[0], { details: problems });
+    // Recreating the node mid-rebuild would throw the rebuild away.
+    if (await rebuildingIndex(KASPAD_TESTNET_CONTAINER)) {
+        return fail(res, 409, 'The testnet node is rebuilding its UTXO index. Switch once it has finished.');
+    }
+    const job = startJob(`Move the testnet node to ${testnetChain.chainLabel(network)}`, (onLine) => testnetChain.switchChain(network, onLine));
+    sendJson(res, 202, { ok: true, jobId: job.id, network });
 });
 
 route('GET', /^\/api\/ports-testnet$/, async (req, res) => {
@@ -1461,6 +1482,11 @@ route('POST', /^\/api\/update\/apply$/, async (req, res) => {
     // prerelease (testnet runs Toccata builds) -- but only one that exists upstream.
     if (version !== info.latest && !releases.some((r) => r.tag === version)) {
         return fail(res, 400, `${version} is not a release of ${info.repo}.`);
+    }
+    // Testnet-14 has builds of its own, which run nothing else (updater.releaseFits).
+    const chain = testnet ? testnetChain.testnetChain() : loadNodeConfig().network;
+    if (!updater.releaseFits(version, chain)) {
+        return fail(res, 400, `${version} is not a build for ${NETWORKS[chain]?.label ?? chain}. Choose one made for the chain this node is on.`);
     }
     if (info.current && version === info.latest && updater.compareVersions(info.current, version) >= 0) {
         return sendJson(res, 200, { ok: true, alreadyCurrent: true, version });
@@ -4296,6 +4322,13 @@ route('GET', /^\/api\/services$/, async (req, res) => {
 route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match) => {
     const unit = lifecycle.unitFor(match[1]);
     if (!unit) return fail(res, 404, 'No such service.');
+    const body = await readBody(req).catch(() => ({}));
+    // The testnet indexer, Usernames and a testnet bot run on testnet-10 only (lib/testnet-chain.js).
+    const refusal = testnetChain.tn10OnlyRefusal(match[1]);
+    if (refusal) return fail(res, 409, refusal);
+    // The testnet node is installed on the chain its install button names: testnet-10 or testnet-14.
+    const testnetNetwork = match[1] === 'node-testnet' ? String(body?.network || 'testnet-10') : null;
+    if (testnetNetwork && !TESTNETS.includes(testnetNetwork)) return fail(res, 400, `Unknown testnet "${testnetNetwork}".`);
 
     if (unit.runnable === false) {
         // Not a container: installing it means fetching and verifying the
@@ -4373,6 +4406,7 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match
                 match[1] === 'kachat-testnet'
                     ? await selfservice.latestCommit({ repo: apps.APPS.kachat.repo, ref: readEnvFile().KACHAT_REF || 'main' }).catch(() => null)
                     : null;
+            if (testnetNetwork) await testnetChain.chooseChainForInstall(testnetNetwork, onLine);
             await lifecycle.install(match[1], onLine);
             installed = true;
             dockerctl.throwIfCancelled();
@@ -4455,6 +4489,9 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, 
     if (match[1] === 'proxy') return queueProxyState(res, running);
     const state = await lifecycle.status(match[1]);
     if (!state.installed) return fail(res, 409, `${unit.label} is not installed yet.`);
+    // Stopping is always allowed; starting a testnet-10-only service needs the node on testnet-10.
+    const refusal = running ? testnetChain.tn10OnlyRefusal(match[1]) : null;
+    if (refusal) return fail(res, 409, refusal);
 
     const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
         await lifecycle.setRunning(match[1], running, onLine);

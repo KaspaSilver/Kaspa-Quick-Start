@@ -21,7 +21,20 @@ export const NETWORKS = {
         json: 18210,
         args: ['--testnet', '--netsuffix=10'],
     },
+    // A post-quantum testnet, with its own kaspad builds (vX.Y.Z-tn14.N). Its P2P port is its
+    // own; RPC is on testnet-10's numbers, so the one testnet node runs one or the other.
+    'testnet-14': {
+        label: 'Testnet 14',
+        p2p: 16811,
+        grpc: 16210,
+        borsh: 17210,
+        json: 18210,
+        args: ['--testnet', '--netsuffix=14'],
+    },
 };
+
+// The chains the testnet node can run, one at a time (Kaspad, Settings, on the Testnet view).
+export const TESTNETS = ['testnet-10', 'testnet-14'];
 
 export const DEFAULT_NODE_CONFIG = {
     network: 'mainnet',
@@ -276,9 +289,9 @@ function mergeDefaults(value, defaults) {
 export const loadNodeConfig = () => readJson(NODE_CONFIG_FILE, DEFAULT_NODE_CONFIG);
 export const saveNodeConfig = (cfg) => writeJson(NODE_CONFIG_FILE, cfg);
 
-// The testnet-10 node runs beside mainnet with its own settings. Same shape as the
-// mainnet node config, fixed to testnet-10. Nothing is published by default — the
-// testnet node is reached over the internal docker network by the testnet indexer.
+// The testnet node runs beside mainnet with its own settings. Same shape as the
+// mainnet node config, on testnet-10 or testnet-14 (TESTNETS). Nothing is published by
+// default — the testnet node is reached over the internal docker network by the testnet indexer.
 export const DEFAULT_TESTNET_NODE_CONFIG = {
     ...structuredClone(DEFAULT_NODE_CONFIG),
     network: 'testnet-10',
