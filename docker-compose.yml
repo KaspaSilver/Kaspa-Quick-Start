@@ -218,6 +218,31 @@ services:
       driver: json-file
       options: { max-size: "20m", max-file: "3" }
 
+  kachat-desktop:
+    image: kaspa-one-click/kachat-desktop:${KACHAT_DESKTOP_TAG:-${KACHAT_DESKTOP_REF:-main}}
+    build:
+      # Built straight from the repository, which now carries its own
+      # Dockerfile -- no second copy here to drift out of step with it.
+      # Changing KACHAT_DESKTOP_REF and rebuilding is what the panel's update
+      # button does.
+      context: ${KACHAT_DESKTOP_REPO:-https://github.com/KaspaSilver/KaChat-Desktop.git}#${KACHAT_DESKTOP_REF:-main}
+      dockerfile: Dockerfile
+    container_name: kaspa-node-kachat-desktop
+    hostname: kachat-desktop
+    profiles: ["kachat-desktop"]
+    restart: unless-stopped
+    networks:
+      - kaspa
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+
   # ---- KaChat Bot -----------------------------------------------------------
   #
   # Watches this node for block rewards landing on a mining address and sends
