@@ -259,7 +259,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     }
 
     Say 'Removing images'
-    # Images this stack built (the NFC card helper's are kaspa-quick-start/).
+    # Images this stack built (kaspa-one-click/, and kaspa-quick-start/ for the NFC card helper older versions built).
     $all = @(& docker images --format '{{.Repository}}:{{.Tag}}' 2>$null | Where-Object { $_ })
     $built = $all | Where-Object { $_ -match '^kaspa-(one-click|quick-start)/' }
     foreach ($image in $built) {
@@ -315,7 +315,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Say 'Removing the network'
     & docker network rm kaspa-node-net 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-net' }
-    # The NFC helper's own network, made by the panel rather than compose.
+    # The NFC card helper's own network, which older versions of the panel made.
     & docker network rm kaspa-node-nfc 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Ok 'removed network kaspa-node-nfc' }
     # Tunnel & domains' own network between nginx and the tunnel connector.

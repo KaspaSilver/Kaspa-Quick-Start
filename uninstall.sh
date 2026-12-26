@@ -249,7 +249,7 @@ else
     fi
 
     say "Removing images"
-    # Images this stack built (the NFC card helper's are kaspa-quick-start/).
+    # Images this stack built (kaspa-one-click/, and kaspa-quick-start/ for the NFC card helper older versions built).
     while read -r image; do
         [ -n "$image" ] || continue
         d rmi -f "$image" >/dev/null 2>&1 && ok "removed image $image" || true
@@ -299,7 +299,7 @@ else
 
     say "Removing the network"
     d network rm kaspa-node-net >/dev/null 2>&1 && ok "removed network kaspa-node-net" || true
-    # The NFC helper's own network, made by the panel rather than compose.
+    # The NFC card helper's own network, which older versions of the panel made.
     d network rm kaspa-node-nfc >/dev/null 2>&1 && ok "removed network kaspa-node-nfc" || true
     # Tunnel & domains' own network between nginx and the tunnel connector.
     d network rm kaspa-node-tunnel >/dev/null 2>&1 && ok "removed network kaspa-node-tunnel" || true

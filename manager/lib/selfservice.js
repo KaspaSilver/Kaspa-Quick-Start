@@ -592,7 +592,7 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
 docker network rm kaspa-node-net >/dev/null 2>&1 || true
 # The network only the proxy and the tunnel connector share (docker-compose.yml).
 docker network rm kaspa-node-tunnel >/dev/null 2>&1 || true
-# The NFC helper's own network (kachat-nfc.js), when it was ever started.
+# The NFC card helper's own network, which older versions of the panel made.
 docker network rm kaspa-node-nfc >/dev/null 2>&1 || true
 # Our images are gone by now, so their build cache is dangling and this reclaims
 # it. Without -a, cache that other projects still reference is left alone.
