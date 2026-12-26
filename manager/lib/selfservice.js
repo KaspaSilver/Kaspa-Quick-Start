@@ -4,7 +4,7 @@ import path from 'node:path';
 import { docker } from './dockerctl.js';
 import { COMPOSE_FILE, CONF_DIR, PORTS_OVERRIDE, STACK_HOST, STACK_LOCAL } from './paths.js';
 import { github } from './github.js';
-import { nextcloudBaseImages } from './apps.js';
+import { nextcloudBaseImages } from './nextcloud-cleanup.js';
 
 /*
  * Two jobs that cannot run where every other job runs.
@@ -235,7 +235,6 @@ const CODE_ITEMS = [
     'bridge',
     'kachat',
     'kassigner',
-    'nextcloud',
     'uninstall.sh',
     'EXPERIMENTAL.json',
     'uninstall.ps1',
@@ -533,6 +532,7 @@ const BASE_IMAGES = [
     'node:22-alpine',
     'alpine:3.21',
     'postgres:17-alpine',
+    // Left by versions that had K Nextcloud.
     'mariadb:10.11',
     'redis:7-alpine',
     'nextcloud/aio-imaginary:latest',
@@ -571,7 +571,7 @@ docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \\
   | while read -r i; do docker rmi -f "$i" >/dev/null 2>&1 && echo "  removed $i" || true; done
 
 echo "Removing base images (skipped where something else still uses them)"
-# With each nextcloud:<major> a Nextcloud update here stepped through, about 1 GB each. Those by
+# With each nextcloud:<major> an older version's K Nextcloud update stepped through. Those by
 # name, not every nextcloud image on the machine: another project may use one (audit S4).
 for i in ${[...new Set([...BASE_IMAGES, ...nextcloudBaseImages()])].join(' ')}; do
   docker rmi "$i" >/dev/null 2>&1 && echo "  removed $i" || echo "  kept $i, something else uses it"

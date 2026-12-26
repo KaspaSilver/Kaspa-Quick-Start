@@ -4,7 +4,6 @@ import { FIRMWARE_DIR, uninstall as uninstallKassigner } from './kassigner.js';
 import { renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
 import { loadTestnetNodeConfig, updateEnvFile } from './store.js';
 import { loadBridgeConfig, writeTestnetBridgeFiles } from './bridge.js';
-import { forgetNextcloudBaseImages, nextcloudBaseImages } from './apps.js';
 import * as cpuminer from './cpuminer.js';
 import * as cloudflare from './cloudflare.js';
 
@@ -96,29 +95,6 @@ export const UNITS = {
         images: ['kaspa-one-click/kachat-desktop'],
         buildable: ['kachat-desktop'],
         data: 'nothing: it keeps no state of its own',
-    },
-    // K Nextcloud, for K. lib/nextcloud.js has the
-    // rest, including what happens the first time its switch starts it.
-    nextcloud: {
-        label: 'K Nextcloud',
-        profile: 'nextcloud',
-        services: ['nextcloud-db', 'nextcloud-redis', 'nextcloud'],
-        // The preview generator older versions ran is listed so that uninstalling
-        // one of those installs takes it too.
-        containers: ['kaspa-node-nextcloud', 'kaspa-node-nextcloud-db', 'kaspa-node-nextcloud-redis', 'kaspa-node-nextcloud-imaginary'],
-        primary: 'kaspa-node-nextcloud',
-        volumes: ['kaspa-node-nextcloud-data', 'kaspa-node-nextcloud-db-data'],
-        // With the images it was built on: nextcloud:stable and each nextcloud:<major> an
-        // update stepped through (apps.nextcloudBuildTag), about 1 GB each. Those by name,
-        // not every nextcloud image on the machine: another project may use one (audit S4).
-        get images() {
-            return ['kaspa-one-click/nextcloud', ...nextcloudBaseImages()];
-        },
-        imagesRemoved: (removed) => forgetNextcloudBaseImages(removed),
-        buildable: ['nextcloud'],
-        // Which major the data was stepped to. With the data gone, a new install starts on stable.
-        dataEnv: { NEXTCLOUD_TAG: '' },
-        data: 'every photo, video and voice message sent from it, and the contacts backups in it',
     },
     bot: {
         label: 'KaChat Bot',
@@ -486,8 +462,8 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
 
     for (const image of unit.images) {
         // Tagged by ref or version, so every tag of ours goes, and nothing that
-        // is not ours is touched. A base image (nextcloud:stable, a step tag) is
-        // named with its tag, so only that one is listed; it may be shared with
+        // is not ours is touched. A base image is named with its tag, so only
+        // that one is listed; it may be shared with
         // something else on the machine: the check below and Docker's own
         // refusal keep it then.
         const { stdout } = await docker(['images', '--format', '{{.Repository}}:{{.Tag}}', image], {

@@ -28,8 +28,8 @@ import { docker, containerState, STACK_CONTAINERS } from './dockerctl.js';
  *
  * `/` inside this container is the image's overlay and tells you nothing. The
  * stack directory is a bind mount of a host directory, so statting it crosses
- * into the host filesystem and reports the volume the chain data, the database
- * and Nextcloud all land on -- the one that fills up.
+ * into the host filesystem and reports the volume the chain data and the
+ * databases land on -- the one that fills up.
  *
  * The percentage is `df`'s, not total-vs-free: some of a filesystem is reserved
  * for root and can never be handed out, so used/(used+available) is the figure

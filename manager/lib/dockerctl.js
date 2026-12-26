@@ -64,9 +64,8 @@ const KASPAD_CONTAINER = process.env.KASPAD_CONTAINER || 'kaspa-node-kaspad';
 const PROXY_CONTAINER = process.env.PROXY_CONTAINER || 'kaspa-node-proxy';
 const BRIDGE_CONTAINER = process.env.BRIDGE_CONTAINER || 'kaspa-node-bridge';
 const KACHAT_CONTAINER = process.env.KACHAT_CONTAINER || 'kaspa-node-kachat';
-const NEXTCLOUD_CONTAINER = process.env.NEXTCLOUD_CONTAINER || 'kaspa-node-nextcloud';
 
-export { KASPAD_CONTAINER, PROXY_CONTAINER, BRIDGE_CONTAINER, KACHAT_CONTAINER, NEXTCLOUD_CONTAINER };
+export { KASPAD_CONTAINER, PROXY_CONTAINER, BRIDGE_CONTAINER, KACHAT_CONTAINER };
 
 /** Every container this stack can run, in the order worth reading them. */
 export const STACK_CONTAINERS = [
@@ -79,9 +78,6 @@ export const STACK_CONTAINERS = [
     { key: 'libretranslate', label: 'libretranslate', name: 'kaspa-node-libretranslate' },
     { key: 'kachat-desktop', label: 'kachat desktop', name: 'kaspa-node-kachat-desktop' },
     { key: 'kachat-bot', label: 'kachat bot', name: 'kaspa-node-kachat-bot' },
-    { key: 'nextcloud', label: 'kachat nextcloud', name: NEXTCLOUD_CONTAINER },
-    { key: 'nextcloud-db', label: 'nextcloud mariadb', name: 'kaspa-node-nextcloud-db' },
-    { key: 'nextcloud-redis', label: 'nextcloud redis', name: 'kaspa-node-nextcloud-redis' },
     { key: 'proxy', label: 'nginx proxy', name: PROXY_CONTAINER },
     { key: 'cloudflared', label: 'cloudflare tunnel', name: 'kaspa-node-cloudflared' },
     { key: 'manager', label: 'control panel', name: 'kaspa-node-manager' },

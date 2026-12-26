@@ -98,17 +98,6 @@ export const SERVICES = [
         afterNote: 'Open https://{domain} in a browser. Point it at your own indexer domain if you published one.',
     },
     {
-        key: 'nextcloud',
-        kind: 'nextcloud',
-        // The apps are given the name itself as their server, and Nextcloud
-        // builds every link from the root, so it never shares a name on a path.
-        rootOnly: true,
-        label: 'K Nextcloud',
-        detail: 'For K: photo, video and voice links, and the contacts and portfolio backups.',
-        afterNote:
-            'Put https://{domain} in K as the Nextcloud server, with the username and an app password from its page. Only what K uses is reachable on this name; Nextcloud\'s web login and pages are not on the internet.',
-    },
-    {
         key: 'panel',
         kind: 'manager',
         // The panel is a single-page app whose HTML pulls /app.js, /style.css
@@ -213,7 +202,7 @@ export function readiness({ nodeCfg = loadNodeConfig(), appsCfg = loadAppsConfig
               reason: 'The wRPC Borsh listener is off. Set wRPC Borsh to Local under Kaspad, Ports, or enable the K-Digital-Freedom-Indexer.',
           };
 
-    for (const key of ['kachat', 'desktop', 'nextcloud']) {
+    for (const key of ['kachat', 'desktop']) {
         state[key] = appsCfg[key]?.enabled
             ? { ready: true }
             : { ready: false, reason: `${APPS[key].label} is switched off under Apps.` };
@@ -326,7 +315,7 @@ export function setupPlan(
         });
     }
 
-    if (['kachat', 'desktop', 'nextcloud'].includes(key)) {
+    if (['kachat', 'desktop'].includes(key)) {
         steps.push({
             key: 'app',
             label: `Switch ${APPS[key].label} on`,

@@ -11,7 +11,7 @@
 #   bridge   - a stratum bridge for miners
 #   proxy    - nginx and a Cloudflare Tunnel, for web addresses on a domain
 #              you own
-#   and the apps (the indexer, Nextcloud, the bot, translation)
+#   and the apps (the indexer, the bot, translation)
 #
 # Everything it creates lives in one directory and a handful of docker objects,
 # all removable with uninstall.sh.
@@ -772,7 +772,7 @@ fetch_stack() {
     # Only these are replaced wholesale on a re-install. conf/ holds generated
     # state (node.json, proxies.json) and proxy/ the vhosts made from it --
     # wiping either would cost the user real work.
-    for item in docker-compose.yml kaspad manager bridge kachat kassigner nextcloud uninstall.sh uninstall.ps1 README.md; do
+    for item in docker-compose.yml kaspad manager bridge kachat kassigner uninstall.sh uninstall.ps1 README.md; do
         [ -e "$src_dir/$item" ] || continue
         rm -rf "$STACK_DIR/${item:?}"
         cp -R "$src_dir/$item" "$STACK_DIR/$item"

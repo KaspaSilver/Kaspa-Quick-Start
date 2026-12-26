@@ -106,7 +106,8 @@ function Confirm-Step {
 # .NET's current directory does not follow.
 $StackDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir).TrimEnd('\', '/')
 
-# The named volumes in docker-compose.yml's volumes: block, exactly. Keep in step.
+# The named volumes in docker-compose.yml's volumes: block, exactly (keep in step), plus
+# K Nextcloud's two, which older versions made and the panel now keeps on update.
 $StackVolumes = @('kaspa-node-data', 'kaspa-node-bridge-data', 'kaspa-node-kachat-db-data', 'kaspa-node-kachat-app-data',
                   'kaspa-node-nextcloud-db-data', 'kaspa-node-nextcloud-data', 'kaspa-node-libretranslate-models',
                   'kaspa-node-testnet-data', 'kaspa-node-bridge-testnet-data', 'kaspa-node-kachat-db-testnet-data',
@@ -234,7 +235,7 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         $ports = Join-Path $StackDir 'conf\ports.yml'
         if (Test-Path $ports) { $files += @('-f', $ports) }
         $down = @('--profile','mining','--profile','kachat','--profile','kachat-desktop',
-                  '--profile','nextcloud','--profile','proxy',
+                  '--profile','proxy',
                   '--profile','bot','--profile','translate',
                   'down','--remove-orphans','--rmi','local')
         if (-not $Keep) { $down += '--volumes' }

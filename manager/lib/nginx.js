@@ -56,7 +56,6 @@ export const TARGET_KINDS = {
     'kachat-names': { label: 'Usernames API', websocket: false, grpc: false },
     'kachat-names-testnet': { label: 'Usernames API (testnet-10)', websocket: false, grpc: false },
     desktop: { label: 'K-Desktop', websocket: true, grpc: false },
-    nextcloud: { label: 'K Nextcloud', websocket: false, grpc: false, httpsOnly: true },
     custom: { label: 'Custom host:port', websocket: false, grpc: false },
 };
 // httpsOnly: a sign-in page. Reached as http://, its password and cookie would cross from
@@ -220,8 +219,7 @@ export function upstreamFor(proxy, nodeConfig) {
         case 'kachat-testnet':
         case 'kachat-names':
         case 'kachat-names-testnet':
-        case 'desktop':
-        case 'nextcloud': {
+        case 'desktop': {
             const publish = publishOf(proxy.target.kind);
             return {
                 scheme: 'http',
@@ -500,7 +498,7 @@ map $http_upgrade $connection_upgrade {
 
 # What the visitor used to reach Cloudflare. The tunnel listener itself is plain
 # http, so $scheme would tell every app it was reached insecurely and some
-# (Nextcloud) would redirect to fix it.
+# would redirect to fix it.
 map $http_x_forwarded_proto $tunnel_proto {
     default https;
     http    http;
@@ -602,12 +600,12 @@ function corsBlock(cors, i) {
 
 /*
  * CORS for named origins only, unlike corsBlock(), which answers any origin
- * and suits a public API. A file server holding someone's photos is not one:
+ * and suits a public API. A service holding someone's files is not one:
  * this sends nothing at all to an origin that is not on the list, and leaves
  * Allow-Credentials out.
  *
  * nginx has no `if (a && b)`, so the decisions are maps (browserCorsMaps(),
- * at the top of the file), named per proxy so two names publishing Nextcloud
+ * at the top of the file), named per proxy so two names publishing one service
  * do not define the same variable twice. An empty value means add_header
  * sends nothing. The origin is matched as a case-sensitive regex: a plain map
  * string would match ignoring case.
@@ -687,25 +685,12 @@ function locationBlock(up, proxy, indent = '        ', { strip = null, cors = nu
     // $http_host, not $host: the same name the visitor asked Cloudflare for,
     // which is what every absolute URL an app builds should carry.
     lines.push(`${i}proxy_set_header Host $http_host;`);
-    // X-Forwarded-For always; X-Real-IP for everything but Nextcloud.
-    //
-    // Both carry the same fact, and the second one breaks Nextcloud. Its image
-    // runs mod_remoteip trusting X-Real-IP, so Apache rewrites REMOTE_ADDR to
-    // the visitor's address before PHP sees it -- at which point Nextcloud's own
-    // trusted-proxy check compares that visitor against the proxy ranges, fails,
-    // and discards X-Forwarded-Proto. The result is an app that believes every
-    // request arrived over plain http and redirects accordingly.
-    //
-    // Without it REMOTE_ADDR stays the proxy, the check passes, the protocol is
-    // honoured, and Nextcloud reads the real client out of X-Forwarded-For
-    // itself. Nothing this header was carrying is lost.
     lines.push(`${i}proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`);
     lines.push(`${i}proxy_set_header X-Forwarded-Proto $tunnel_proto;`);
-    // Everything but Nextcloud gets X-Real-IP set to the real peer (kachat-audits IDX-021).
-    // Unset, nginx passes along whatever X-Real-IP the client sent, and the indexer, which
-    // trusts this proxy, took that as the client: a random value per request walked past
-    // every per-IP limit. Nextcloud keeps the reasoning above.
-    if (up.host !== 'nextcloud') lines.push(`${i}proxy_set_header X-Real-IP $remote_addr;`);
+    // X-Real-IP set to the real peer (kachat-audits IDX-021). Unset, nginx passes along
+    // whatever X-Real-IP the client sent, and the indexer, which trusts this proxy, took that
+    // as the client: a random value per request walked past every per-IP limit.
+    lines.push(`${i}proxy_set_header X-Real-IP $remote_addr;`);
     // An app that stores files wants no limit of its own here; nginx's 1m
     // default rejects anything worth uploading.
     if (up.maxBodySize != null) lines.push(`${i}client_max_body_size ${up.maxBodySize};`);
@@ -789,7 +774,7 @@ function renderLocations(ordered, nodeConfig, { namesOn = {} } = {}) {
         const cors = publishOf(proxy.target?.kind)?.cors ?? null;
         const only = publishOf(proxy.target?.kind)?.onlyPaths;
         if (path === '/' && only) {
-            // A service that only lets some paths through (K Nextcloud): those
+            // A service that only lets some paths through: those
             // go to it, and the rest of the name answers 404. A regex location wins
             // over the `/` prefix whenever it matches.
             lines.push(...extraLocations(proxy, { namesOn }));

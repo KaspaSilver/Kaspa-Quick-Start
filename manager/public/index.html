@@ -211,17 +211,6 @@
           <span class="track"></span>
         </label>
       </div>
-      <div class="nav-row">
-        <button class="nav-item" data-tab="nextcloud" title="K Nextcloud">
-          <span class="nav-dot" data-health="nextcloud"></span>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 16.5a3.5 3.5 0 00-.7-6.9 5.5 5.5 0 00-10.5-1.2A4.2 4.2 0 006 16.5z"/><circle cx="12" cy="12.5" r="2.2"/></svg>
-          <span class="label">K Nextcloud</span>
-        </button>
-        <label class="switch mini" title="Start or stop K Nextcloud">
-          <input type="checkbox" data-service="nextcloud" aria-label="Start or stop K Nextcloud">
-          <span class="track"></span>
-        </label>
-      </div>
       <p class="nav-group-title">Apps</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="kassigner" title="KasSigner">
@@ -362,7 +351,7 @@
         </article>
         <article class="card figure">
           <h3>Storage</h3>
-          <p class="muted">The disk your apps write to. The chain, the databases and K Nextcloud all land here.</p>
+          <p class="muted">The disk your apps write to. The chain and the databases land here.</p>
           <!--
             The path this is measured at is a tooltip, not a line of its own: it
             is reassurance for the one person who wonders which disk, and on a
@@ -2177,7 +2166,6 @@
       </div>
     </section>
 
-    <!-- ------------------------------------------------------- nextcloud -->
     <!--
       System > Experimental: try apps that are still being tested on their own branch of
       Kaspa-Quick-Start. Trying one updates this panel from that branch (main plus the app);
@@ -2360,186 +2348,6 @@
         </div>
       </div>
     </section>
-
-    <section id="tab-nextcloud" class="tab">
-      <nav class="subnav" aria-label="K Nextcloud">
-        <button class="subtab-btn active" data-subtab="nc-connect">Connect apps</button>
-        <button class="subtab-btn" data-subtab="nc-media">Shared media</button>
-        <button class="subtab-btn" data-subtab="nc-files">K folder</button>
-        <button class="subtab-btn" data-subtab="nc-accounts">Accounts</button>
-        <button class="subtab-btn" data-subtab="nextcloud-updates">Updates</button>
-        <button class="subtab-btn" data-subtab="nextcloud-log">Logs</button>
-        <button class="subtab-btn" data-subtab="nextcloud-uninstall">Uninstall</button>
-      </nav>
-
-      <div id="sub-nc-connect" class="subtab active">
-        <div class="grid">
-          <!-- Installed, but never started: the first start is what sets it up. -->
-          <article class="card span2" id="nc-setup" hidden>
-            <h3>Switch it on to finish setting it up</h3>
-            <p class="muted">
-              The first time its switch in the sidebar starts it, it sets itself up for K:
-              previews for photos and videos, public links, and an account called
-              <code>kachat</code> for K to sign in to. That takes a minute or two.
-            </p>
-            <p class="muted">
-              It runs alongside the node with its own database and cache. Nothing else in this
-              stack depends on it.
-            </p>
-          </article>
-
-          <article class="card span2" id="nc-live" hidden>
-            <div class="node-head">
-              <h3>K Nextcloud</h3>
-              <span id="nc-state" class="tag">–</span>
-            </div>
-            <ul class="nc-checks" id="nc-checks"></ul>
-            <div id="nc-next"></div>
-            <div class="row">
-              <button type="button" class="ghost" id="nc-refresh">Check again</button>
-            </div>
-          </article>
-
-          <article class="card span2 guide" id="nc-connect-card" hidden>
-            <h3>Sign in to K</h3>
-            <p class="muted">
-              In K, open the Nextcloud setting and copy these in. K keeps its contacts and portfolio
-              backups here, along with the photos, videos and voice messages you send.
-            </p>
-            <p class="muted">
-              K-Desktop at <code>desktop.kachat.app</code> works too: it connects to this server
-              straight from your browser, so the app password never passes through a server K
-              runs. This server lets that one site in and no other.
-            </p>
-            <label id="nc-account-pick-row">Account
-              <select id="nc-account-pick"></select>
-            </label>
-            <div class="nc-fields">
-              <div class="nc-field-row"><span class="nc-field">Server</span><code id="nc-server">–</code><span id="nc-server-copy"></span></div>
-              <div class="nc-field-row"><span class="nc-field">Username</span><code id="nc-username">–</code><span id="nc-username-copy"></span></div>
-            </div>
-
-            <h3 class="sub">App password</h3>
-            <p class="muted">Make one for each app, so you can turn one off without the other.</p>
-            <div class="row nc-newpw">
-              <input id="nc-pw-name" placeholder="K on iPhone" autocomplete="off" spellcheck="false">
-              <button type="button" class="primary" id="nc-pw-go">Make an app password</button>
-            </div>
-            <div id="nc-pw-new" class="verdict ok" hidden></div>
-            <div id="nc-pw-list" class="nc-list"></div>
-            <p class="hint">
-              An app password works only for apps, never for a web login, and you can revoke it
-              here at any time, for example if a phone is lost. Two-step login is not needed for
-              this account: its web login is not on the internet, and app passwords skip it anyway.
-            </p>
-          </article>
-        </div>
-      </div>
-
-      <div id="sub-nc-media" class="subtab">
-        <div class="grid">
-          <article class="card span2">
-            <div class="node-head">
-              <h3>Shared media</h3>
-              <span id="nc-media-count" class="tag">–</span>
-            </div>
-            <p class="muted">
-              Every photo, video and voice message sent as a link, newest first. Stop sharing
-              and the link stops working for everyone at once; the file stays in the account.
-            </p>
-            <label id="nc-media-pick-row">Account
-              <select id="nc-media-pick"></select>
-            </label>
-            <div id="nc-media" class="nc-media"></div>
-            <div class="row">
-              <button type="button" class="ghost" id="nc-media-refresh">Refresh</button>
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <div id="sub-nc-files" class="subtab">
-        <div class="grid">
-          <article class="card span2">
-            <div class="node-head">
-              <h3>K folder</h3>
-              <span id="nc-files-count" class="tag">–</span>
-            </div>
-            <p class="muted">
-              Everything K has backed up to this account, read live from
-              K Nextcloud: the contacts and portfolio backups, and every photo, video and
-              voice message sent. Download saves a copy. Delete removes a file for good, and
-              any link to it stops working.
-            </p>
-            <label id="nc-files-pick-row">Account
-              <select id="nc-files-pick"></select>
-            </label>
-            <div id="nc-files" class="nc-files"></div>
-            <div class="row">
-              <button type="button" class="ghost" id="nc-files-refresh">Refresh</button>
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <div id="sub-nc-accounts" class="subtab">
-        <div class="grid">
-          <article class="card span2">
-            <h3>Accounts</h3>
-            <p class="muted">One per person. Each has its own space, contacts backup and links.</p>
-            <div id="nc-accounts" class="nc-list"></div>
-            <h3 class="sub">Add an account</h3>
-            <div class="row nc-newpw">
-              <input id="nc-new-user" placeholder="username" autocomplete="off" spellcheck="false" autocapitalize="off">
-              <button type="button" class="ghost" id="nc-new-user-go">Add</button>
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <div id="sub-nextcloud-updates" class="subtab">
-        <div class="grid">
-          <article class="card span2">
-            <h3>Source and updates</h3>
-            <p class="muted">
-              This is the official <code>nextcloud:stable</code> image with ffmpeg
-              added for video thumbnails. Nothing here is a fork. A tag is not a
-              version: <code>stable</code> means a different image every few
-              weeks, so checking asks Docker Hub what it points at now and
-              compares that with what this one was built from. Your files and
-              database are on their own volumes, so a rebuild leaves them alone.
-            </p>
-            <div id="nextcloud-build" class="verdict"></div>
-            <div id="nextcloud-update-status" class="update-status">Not checked yet.</div>
-            <div class="row">
-              <button type="button" id="nextcloud-check" class="ghost">Check for updates</button>
-              <button type="button" id="nextcloud-update" class="primary" disabled>Update</button>
-            </div>
-            <p class="hint">
-              Updating pulls the current <code>nextcloud:stable</code>, rebuilds on
-              it and restarts the container. Nextcloud upgrades its own database
-              on first start afterwards, which can take a few minutes on a large
-              instance.
-            </p>
-          </article>
-        </div>
-      </div>
-    
-      <div id="sub-nextcloud-log" class="subtab">
-        <div class="svclog" data-svclog="nextcloud"></div>
-      </div>
-
-      <div id="sub-nextcloud-uninstall" class="subtab">
-        <div class="grid">
-          <article class="card span2 uninstall-card" data-uninstall="nextcloud"></article>
-          <p class="hint span2">
-            If it is on a name, take that off under Tunnel &amp; domains first: every link sent
-            from it stops working.
-          </p>
-        </div>
-      </div>
-
-</section>
 
     <!-- ------------------------------------------------------------ bot -->
     <section id="tab-bot" class="tab">
@@ -3420,7 +3228,7 @@
           </p>
           <ul class="plain">
             <li><strong>Never touched:</strong> volumes (chain data, the indexer
-              databases, Nextcloud files), containers, running or stopped, and any
+              databases), containers, running or stopped, and any
               image a container still uses. Nothing has to resync.</li>
             <li>Docker's cache is shared by everything on this machine, so this also
               clears unused images and build cache left by your other projects.</li>
@@ -3477,8 +3285,7 @@
           <ul class="plain">
             <li>Chain data goes with it, so a fresh install re-syncs from
               scratch. That takes hours.</li>
-            <li>K-Digital-Freedom-Indexer and K Nextcloud data goes too, including every photo,
-              video and voice message sent from it.</li>
+            <li>K-Digital-Freedom-Indexer data goes too.</li>
             <li>Every bot's wallet key goes too. Any KAS still in a bot wallet is
               lost for good, so send it out from the Bot tab first.</li>
             <li>Base images shared with your other projects are skipped

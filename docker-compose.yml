@@ -218,125 +218,6 @@ services:
       driver: json-file
       options: { max-size: "20m", max-file: "3" }
 
-  # ---- K Nextcloud -----------------------------------------------------
-  #
-  # Behind the "nextcloud" profile. A Nextcloud for K:
-  # their photo, video and voice links and their encrypted contacts backup.
-  # lib/nextcloud.js runs it, and the panel's page for it does everything, so
-  # Nextcloud's own pages are never needed.
-  #
-  # No port on the machine: it is reached through a name published under Tunnel
-  # & domains, where nginx only lets through what the two apps use, and by the
-  # panel over the stack network.
-  nextcloud-db:
-    image: mariadb:10.11
-    container_name: kaspa-node-nextcloud-db
-    hostname: nextcloud-db
-    profiles: ["nextcloud"]
-    restart: unless-stopped
-    command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
-    environment:
-      MARIADB_ROOT_PASSWORD: ${NEXTCLOUD_DB_ROOT_PASSWORD:-}
-      MARIADB_DATABASE: nextcloud
-      MARIADB_USER: nextcloud
-      MARIADB_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:-}
-    volumes:
-      - nextcloud-db-data:/var/lib/mysql
-    networks:
-      - kaspa
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
-
-  nextcloud-redis:
-    image: redis:7-alpine
-    container_name: kaspa-node-nextcloud-redis
-    hostname: nextcloud-redis
-    profiles: ["nextcloud"]
-    restart: unless-stopped
-    # Cache and file locking only: nothing in it has to outlive a restart.
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
-    tmpfs:
-      - /data:size=16m
-    networks:
-      - kaspa
-    logging:
-      driver: json-file
-      options: { max-size: "5m", max-file: "2" }
-
-  kachat-desktop:
-    image: kaspa-one-click/kachat-desktop:${KACHAT_DESKTOP_TAG:-${KACHAT_DESKTOP_REF:-main}}
-    build:
-      # Built straight from the repository, which now carries its own
-      # Dockerfile -- no second copy here to drift out of step with it.
-      # Changing KACHAT_DESKTOP_REF and rebuilding is what the panel's update
-      # button does.
-      context: ${KACHAT_DESKTOP_REPO:-https://github.com/KaspaSilver/KaChat-Desktop.git}#${KACHAT_DESKTOP_REF:-main}
-      dockerfile: Dockerfile
-    container_name: kaspa-node-kachat-desktop
-    hostname: kachat-desktop
-    profiles: ["kachat-desktop"]
-    restart: unless-stopped
-    networks:
-      - kaspa
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
-    logging:
-      driver: json-file
-      options: { max-size: "5m", max-file: "2" }
-
-  # The official image plus ffmpeg, which is what generates video thumbnails.
-  # Nothing here comes from a repository of ours: the panel's update button
-  # checks the nextcloud:stable tag on Docker Hub and rebuilds on whatever it
-  # currently points at.
-  nextcloud:
-    image: kaspa-one-click/nextcloud:1
-    build:
-      context: ./nextcloud
-      args:
-        NEXTCLOUD_TAG: ${NEXTCLOUD_TAG:-stable}
-    container_name: kaspa-node-nextcloud
-    hostname: nextcloud
-    profiles: ["nextcloud"]
-    restart: unless-stopped
-    environment:
-      MYSQL_HOST: nextcloud-db
-      MYSQL_DATABASE: nextcloud
-      MYSQL_USER: nextcloud
-      MYSQL_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:-}
-      REDIS_HOST: nextcloud-redis
-      # An admin nobody uses: the apps sign in to accounts of their own, with
-      # app passwords the panel makes. Its password is random and never shown.
-      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER:-admin}
-      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD:-}
-      # The published name is added by the panel when there is one.
-      NEXTCLOUD_TRUSTED_DOMAINS: nextcloud localhost
-      # The proxy reaches Nextcloud over kaspa-node-net, whose subnet Docker
-      # picks from its address pools: 172.16.0.0/12 by default, 192.168.0.0/16
-      # once those run out, 10.0.0.0/8 or anything else a daemon.json sets. All
-      # three private ranges, rather than pinning the network's subnet: changing
-      # it would make compose refuse to touch an existing install until every
-      # container is removed, and a fixed range can clash with networks already
-      # on the machine. Nextcloud publishes no port, so only containers on this
-      # network can reach it to claim a forwarded address.
-      TRUSTED_PROXIES: 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
-      # A single upload from KaChat is one request, and Cloudflare stops a
-      # request at 100 MB on its free plan anyway.
-      PHP_UPLOAD_LIMIT: 1G
-    volumes:
-      - nextcloud-data:/var/www/html
-    networks:
-      - kaspa
-    depends_on:
-      - nextcloud-db
-      - nextcloud-redis
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
   # ---- KaChat Bot -----------------------------------------------------------
   #
   # Watches this node for block rewards landing on a mining address and sends
@@ -939,10 +820,6 @@ volumes:
     name: kaspa-node-kachat-db-data
   kachat-app-data:
     name: kaspa-node-kachat-app-data
-  nextcloud-db-data:
-    name: kaspa-node-nextcloud-db-data
-  nextcloud-data:
-    name: kaspa-node-nextcloud-data
   libretranslate-models:
     name: kaspa-node-libretranslate-models
   # Testnet-10 stack — separate data from mainnet.

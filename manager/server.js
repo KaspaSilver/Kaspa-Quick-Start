@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import { COMPOSE_FILE, CONF_DIR, DOMAINS_FILE, ensureDirs, KASPAD_ARGS_FILE, NAMES_DIR, NODE_CONFIG_FILE, PROXIES_FILE, STACK_HOST } from './lib/paths.js';
@@ -67,7 +66,7 @@ import * as publish from './lib/publish.js';
 import * as portcheck from './lib/portcheck.js';
 import * as push from './lib/push.js';
 import * as lifecycle from './lib/lifecycle.js';
-import * as nextcloud from './lib/nextcloud.js';
+import { removeNextcloudLeftovers } from './lib/nextcloud-cleanup.js';
 import * as cloudflare from './lib/cloudflare.js';
 import * as host from './lib/host.js';
 import * as bot from './lib/bot.js';
@@ -1532,9 +1531,6 @@ async function saveProxyList(list, cfg, onLine, later) {
             .syncGrpc(say)
             .catch((err) => warn(`The tunnel route for gRPC was not updated: ${err.message} It is tried again on the next save and when the panel starts.`));
     }
-    // Only once nginx has taken the hosts: told first, Nextcloud kept trusting a name that
-    // nginx then refused and the caller rolled back (audit #28).
-    tellNextcloud(onLine);
     // The note that the panel was taken off a shared name goes once it has a name again.
     if (list.some((p) => p.target?.kind === 'manager')) {
         const mgr = loadManagerConfig();
@@ -1552,15 +1548,6 @@ async function saveProxyList(list, cfg, onLine, later) {
         else await followGrpcListener(onLine, warn);
     }
     return warnings;
-}
-
-/**
- * K Nextcloud trusts the name it is published on and builds its links from it, so a name
- * added, moved or taken off reaches it too -- after a save nginx accepted, and again after a
- * rollback. In the background: it is a few dozen occ calls, and it only acts on a change.
- */
-function tellNextcloud(onLine) {
-    nextcloud.applyPublicHost(onLine ?? log).catch((err) => log(`K Nextcloud was not told about its name: ${err.message}`));
 }
 
 /**
@@ -1598,7 +1585,6 @@ function withProxyList(fn) {
 function restoreProxyList(list) {
     saveProxies(list);
     nginx.writeAll(list, loadNodeConfig(), renderOptions());
-    tellNextcloud();
 }
 
 /** The body of a successful proxy save, with what did not follow it when something did not. */
@@ -1637,7 +1623,6 @@ async function addProxy(req, res, body) {
         // Roll back so a config nginx rejects never stays on disk.
         saveProxies(list.filter((p) => p.id !== proxy.id));
         nginx.writeAll(loadProxies(), loadNodeConfig(), renderOptions());
-        tellNextcloud();
         return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
     }
     sendJson(res, 201, withWarnings({ ok: true, proxy: { ...proxy, auth: undefined } }, warnings));
@@ -1678,7 +1663,6 @@ async function changeProxy(req, res, match, body) {
         list[index] = previous;
         saveProxies(list);
         nginx.writeAll(list, loadNodeConfig(), renderOptions());
-        tellNextcloud();
         return fail(res, 400, `nginx rejected the configuration: ${err.message}`);
     }
     sendJson(res, 200, withWarnings({ ok: true, proxy: { ...proxy, auth: undefined } }, warnings));
@@ -1766,15 +1750,15 @@ function refuseWhileQueueBusy(res, what) {
  * Set while a sidecar replaces or removes this panel (audit #10): an update, a restart for a
  * new port or bind, or Remove everything. Whatever starts then is killed half way when this
  * container goes, an uninstall that cannot be cancelled and the nightly backup included, so
- * no request changes anything (handleRequest), no job starts (startJob), and the backup and
- * Nextcloud's cron wait. Cleared when the sidecar is gone without having replaced us -- an
+ * no request changes anything (handleRequest), no job starts (startJob), and the backup
+ * waits. Cleared when the sidecar is gone without having replaced us -- an
  * update that failed and rolled back leaves this same panel running.
  */
 let replacing = null;
 
 // How long a sidecar found at boot is waited for at most. It has already replaced this panel;
 // what it has left is a minute or two of checks and tidying, so one still running after this
-// has hung, and it was holding every change, the backup and Nextcloud's cron for good (audit #3).
+// has hung, and it was holding every change and the backup for good (audit #3).
 const BOOT_SIDECAR_MAX_MS = 15 * 60_000;
 
 /**
@@ -1860,12 +1844,6 @@ function startJob(name, fn) {
 const backupHold = () => (backup.busy() ? (backup.status().restoring ? 'a KaChat restore' : 'a KaChat backup') : null);
 jobs.holdWhile = backupHold;
 backup.onIdle(() => jobs.resume());
-
-// Installing Nextcloud over data an earlier install kept builds a step at a time too
-// (apps.nextcloudBuildTag). Not on a start: that builds nothing.
-lifecycle.UNITS.nextcloud.prepare = async (onLine, { starting = false } = {}) => {
-    if (!starting) await apps.nextcloudBuildTag(onLine);
-};
 
 route('POST', /^\/api\/panel\/port$/, async (req, res) => {
     const body = await readBody(req);
@@ -2154,7 +2132,6 @@ async function attachDomainNow(service, domain, extras, onLine, later) {
         if (previous) rolled.push(previous);
         saveProxies(rolled);
         nginx.writeAll(rolled, loadNodeConfig(), renderOptions());
-        tellNextcloud(onLine);
         throw new Error(`nginx rejected the configuration: ${cause.message}`);
     }
     return { proxy, warnings };
@@ -2312,7 +2289,7 @@ function isPrivateIp(ip) {
 }
 
 // Never a custom target, even if the compose file cannot be read.
-const STACK_NAMES = ['manager', 'proxy', 'cloudflared', 'kaspad', 'kaspad-testnet', 'bridge', 'bridge-testnet', 'kachat-app', 'kachat-app-testnet', 'kachat-db', 'kachat-db-testnet', 'nextcloud', 'nextcloud-db', 'nextcloud-redis', 'kachat-desktop', 'kachat-bot', 'libretranslate', 'cpuminer-testnet', 'kachat-names', 'kachat-names-testnet', 'kachat-names-db', 'kachat-names-db-testnet'];
+const STACK_NAMES = ['manager', 'proxy', 'cloudflared', 'kaspad', 'kaspad-testnet', 'bridge', 'bridge-testnet', 'kachat-app', 'kachat-app-testnet', 'kachat-db', 'kachat-db-testnet', 'kachat-desktop', 'kachat-bot', 'libretranslate', 'cpuminer-testnet', 'kachat-names', 'kachat-names-testnet', 'kachat-names-db', 'kachat-names-db-testnet'];
 
 /**
  * Every name the stack's network answers to: each service, its hostname and its container
@@ -2458,7 +2435,7 @@ route('POST', /^\/api\/setup\/([a-z][a-z-]*)$/, async (req, res, match) => {
             await ensureNodeListeners(onLine);
         }
 
-        if (['kachat', 'desktop', 'nextcloud'].includes(key)) {
+        if (['kachat', 'desktop'].includes(key)) {
             const appsCfg = apps.loadAppsConfig();
             if (!appsCfg[key]?.enabled) {
                 onLine(`Switching ${apps.APPS[key].label} on. The first build can take a while.`);
@@ -2841,7 +2818,7 @@ route('POST', /^\/api\/mining\/(start|stop|restart)$/, async (req, res, match) =
  */
 // The services built from source. The rest are stock images (databases, cache)
 // with nothing to build, and asking compose to build them errors.
-const BUILDABLE_SERVICES = new Set(['kachat-app', 'kachat-desktop', 'nextcloud']);
+const BUILDABLE_SERVICES = new Set(['kachat-app', 'kachat-desktop']);
 
 async function applyAppConfig(name, cfg, onLine = () => {}) {
     const app = apps.APPS[name];
@@ -2876,8 +2853,6 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
     });
 
     onLine('Building images if needed...');
-    // Over data kept from an earlier install, a step at a time like Update (apps.nextcloudBuildTag).
-    const ncTag = name === 'nextcloud' ? await apps.nextcloudBuildTag(onLine) : 'stable';
     await dockerctl.compose(['build', ...app.services.filter((sv) => BUILDABLE_SERVICES.has(sv))], {
         onLine,
         profile: app.profile,
@@ -2891,11 +2866,7 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
     dockerctl.throwIfCancelled();
 
     // Record what was built so "commits behind" can be answered later.
-    if (upstream && ncTag !== 'stable') {
-        // Not stable's digest, so the update check still offers the next step.
-        apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: settings.ref, builtAt: new Date().toISOString() });
-        onLine(`Built on Nextcloud ${ncTag}, one major version past its data. Update takes it further, a version at a time.`);
-    } else if (upstream) {
+    if (upstream) {
         apps.writeBuildRecord(name, { sha: upstream.latestSha, ref: settings.ref, builtAt: new Date().toISOString() });
         onLine(`Built from ${upstream.shortSha}.`);
     }
@@ -2916,11 +2887,6 @@ async function applyAppConfig(name, cfg, onLine = () => {}) {
             onLine(`Could not create the wallet automatically (${err.message}). Create it on the KaChat Bot tab instead.`);
         }
     }
-
-    // Its settings live inside Nextcloud, and its first start is when it sets
-    // itself up for KaChat. Failure here is worth reporting but not worth
-    // failing the job: the container is up either way.
-    if (name === 'nextcloud') await nextcloudAfterStart(onLine);
 
     onLine(`${app.label} is up.`);
     return { enabled: true };
@@ -3095,7 +3061,7 @@ route('GET', /^\/api\/apps$/, async (req, res) => {
     sendJson(res, 200, { config: cfg, apps: state, readiness: await nodeReadiness() });
 });
 
-route('PUT', /^\/api\/apps\/(kachat|desktop|nextcloud)$/, async (req, res, match) => {
+route('PUT', /^\/api\/apps\/(kachat|desktop)$/, async (req, res, match) => {
     const name = match[1];
     const body = await readBody(req);
 
@@ -3107,7 +3073,6 @@ route('PUT', /^\/api\/apps\/(kachat|desktop|nextcloud)$/, async (req, res, match
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
 
     const blockers = apps.appBlockers(name, cfg, loadNodeConfig());
-    // Nextcloud does not read the chain, so it is not gated on the node.
     if (cfg[name].enabled && apps.APPS[name].needsSyncedNode) {
         const readiness = await nodeReadiness();
         if (!readiness.ready) {
@@ -3966,7 +3931,7 @@ route('PUT', /^\/api\/kachat\/translate$/, async (req, res) => {
     sendJson(res, 202, { ok: true, jobId: job.id, languages, restarted: true });
 });
 
-route('GET', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/check$/, async (req, res, match) => {
+route('GET', /^\/api\/apps\/(kachat|desktop|bot)\/check$/, async (req, res, match) => {
     const name = match[1];
     try {
         const upstream = await apps.checkUpstream(name, apps.loadAppsConfig());
@@ -3993,7 +3958,7 @@ route('GET', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/check$/, async (req,
     }
 });
 
-route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (req, res, match) => {
+route('POST', /^\/api\/apps\/(kachat|desktop|bot)\/update$/, async (req, res, match) => {
     const name = match[1];
     const cfg = apps.loadAppsConfig();
     if (!cfg[name].enabled) return fail(res, 409, `${apps.APPS[name].label} is switched off.`);
@@ -4002,11 +3967,7 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
     const job = startJob(`Update ${app.label}`, async (onLine) => {
         // Read when it runs, not when it was queued: the ref may have moved since.
         const cfg = apps.loadAppsConfig();
-        onLine(
-            app.image
-                ? `Rebuilding ${app.label} on the current ${app.image}, plus what this stack adds to it...`
-                : `Rebuilding ${app.label} from ${app.repo}@${cfg[name].ref}...`,
-        );
+        onLine(`Rebuilding ${app.label} from ${app.repo}@${cfg[name].ref}...`);
         // Which of the app's services actually has a build, taken from the same
         // list the installer uses rather than named again here. It used to be a
         // filter for two service names, and every app that is not one of those
@@ -4017,15 +3978,11 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
         if (!buildable.length) throw new Error(`${app.label} has nothing to build.`);
         // Read before the build, so a push while it runs shows up as an update (KQS-007).
         const upstream = await apps.checkUpstream(name, cfg);
-        // Nextcloud more than one major behind stable is stepped through them, one per Update.
-        const ncTag = name === 'nextcloud' ? await apps.nextcloudBuildTag(onLine) : 'stable';
         // --no-cache: the build context is a git ref, and Docker would otherwise
         // reuse the layer it already has for that same ref string.
         //
-        // --pull as well, because an app built on somebody else's image is
-        // updated by that image moving. Without it the build is repeated
-        // against the copy of nextcloud:stable already on the machine, which is
-        // the very thing being updated away from.
+        // --pull as well, so the base image the app is built on is the current
+        // one, not the copy already on the machine.
         await dockerctl.compose(['build', '--no-cache', '--pull', ...buildable], {
             onLine,
             profile: app.profile,
@@ -4040,113 +3997,27 @@ route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud|bot)\/update$/, async (re
                 profile: app.profile,
                 timeoutMs: 20 * 60_000,
             });
-            // A new Nextcloud upgrades itself on its first start, and its settings
-            // are reapplied once it has.
-            if (name === 'nextcloud') await nextcloudAfterStart(onLine);
         } else {
             onLine(`${app.label} is stopped, so it stays stopped. It runs the new build when you start it.`);
         }
         // A cancel that landed after the last docker call must not leave a record of a build
         // the queue calls cancelled.
         dockerctl.throwIfCancelled();
-        if (ncTag !== 'stable') {
-            // Not stable's digest, so the update check still offers the next step.
-            apps.writeBuildRecord(name, { sha: `nextcloud:${ncTag}`, ref: upstream.ref, builtAt: new Date().toISOString() });
-            // Its data upgrades only when it starts, and the next step reads the data.
-            onLine(
-                wasRunning
-                    ? `${app.label} is now on Nextcloud ${ncTag}. Press Update again to go on towards ${upstream.image}.`
-                    : `${app.label} is built on Nextcloud ${ncTag}. Start it so it upgrades its data, then press Update again to go on towards ${upstream.image}.`,
-            );
-            return;
-        }
         apps.writeBuildRecord(name, { sha: upstream.latestSha, ref: upstream.ref, builtAt: new Date().toISOString() });
         onLine(`${app.label} is now running ${upstream.shortSha}.`);
     });
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
 
-route('POST', /^\/api\/apps\/(kachat|desktop|nextcloud)\/(start|stop|restart)$/, async (req, res, match) => {
+route('POST', /^\/api\/apps\/(kachat|desktop)\/(start|stop|restart)$/, async (req, res, match) => {
     const [, name, action] = match;
     const app = apps.APPS[name];
     const job = startJob(`${action} ${app.label}`, async (onLine) => {
         const verb = action === 'start' ? ['up', '-d'] : [action];
         await dockerctl.compose([...verb, ...app.services], { onLine, profile: app.profile, timeoutMs: 10 * 60_000 });
-        if (name === 'nextcloud' && action !== 'stop') await nextcloudAfterStart(onLine);
     });
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
-
-// ------------------------------------------------------- kachat nextcloud --
-
-/*
- * K Nextcloud: lib/nextcloud.js has the why. Installing, the switch and
- * uninstalling go through /api/services like every app; these are the rest,
- * answered on the spot -- an app password has to come back in the answer,
- * since it is shown once and never kept.
- */
-async function nextcloudAfterStart(onLine) {
-    await nextcloud.afterStart(onLine).catch((err) => onLine(`K Nextcloud is up, but setting it up did not finish: ${err.message}`));
-}
-
-const nextcloudTry = (fn) => async (req, res, match, url) => {
-    try {
-        const out = await fn(req, res, match, url);
-        if (!res.headersSent) sendJson(res, 200, out ?? { ok: true });
-    } catch (err) {
-        fail(res, err.status && err.status < 600 ? err.status : 500, err.message);
-    }
-};
-
-route('GET', /^\/api\/nextcloud$/, nextcloudTry(() => nextcloud.status()));
-
-route('POST', /^\/api\/nextcloud\/accounts$/, nextcloudTry(async (req) => nextcloud.addAccount((await readBody(req)).username)));
-
-route('DELETE', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)$/, nextcloudTry((req, res, m) => nextcloud.removeAccount(m[1])));
-
-route('PUT', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/quota$/, nextcloudTry(async (req, res, m) => nextcloud.setQuota(m[1], (await readBody(req)).quota)));
-
-route('POST', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/app-passwords$/, nextcloudTry(async (req, res, m) => nextcloud.addAppPassword(m[1], (await readBody(req)).name)));
-
-route('DELETE', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/app-passwords\/(\d+)$/, nextcloudTry((req, res, m) => nextcloud.revokeAppPassword(m[1], m[2])));
-
-route('GET', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/shares$/, nextcloudTry(async (req, res, m) => ({ shares: await nextcloud.shares(m[1]) })));
-
-route('DELETE', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/shares\/(\d+)$/, nextcloudTry((req, res, m) => nextcloud.stopSharing(m[1], m[2])));
-
-route('GET', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/preview\/(\d+)$/, async (req, res, m) => {
-    try {
-        const img = await nextcloud.preview(m[1], m[2]);
-        res.writeHead(200, { 'Content-Type': img.type, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
-        res.end(img.body);
-    } catch (err) {
-        res.writeHead(err.status === 404 ? 404 : 502);
-        res.end();
-    }
-});
-
-route('GET', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/files$/, nextcloudTry(async (req, res, m) => nextcloud.folder(m[1])));
-
-// Always a download, never shown in the panel's page: a file an app put in
-// the account is not something the panel's own origin should render.
-route('GET', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/file$/, async (req, res, m, url) => {
-    let file;
-    try {
-        file = await nextcloud.download(m[1], url.searchParams.get('path'));
-    } catch (err) {
-        return fail(res, err.status && err.status < 600 ? err.status : 500, err.message);
-    }
-    res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
-        ...(file.length ? { 'Content-Length': file.length } : {}),
-    });
-    Readable.fromWeb(file.body).on('error', () => res.destroy()).pipe(res);
-});
-
-route('DELETE', /^\/api\/nextcloud\/accounts\/([a-z0-9._-]+)\/file$/, nextcloudTry((req, res, m, url) => nextcloud.deleteFile(m[1], url.searchParams.get('path'))));
 
 // -------------------------------------------------------- admin password --
 
@@ -4587,8 +4458,6 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, 
 
     const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
         await lifecycle.setRunning(match[1], running, onLine);
-        // The first start is also when K Nextcloud sets itself up and makes its account.
-        if (running && match[1] === 'nextcloud') await nextcloudAfterStart(onLine);
     });
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
@@ -4598,16 +4467,10 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/uninstall$/, async (req, res, mat
     if (!unit) return fail(res, 404, 'No such service.');
     const body = await readBody(req);
 
-    // Deleting somebody's Nextcloud is not a thing to do on a mis-click, so the
+    // Deleting somebody's data is not a thing to do on a mis-click, so the
     // request has to name the service it means.
     if (String(body.confirm ?? '') !== match[1]) {
         return fail(res, 400, 'The uninstall request did not confirm which service it meant.');
-    }
-
-    // A name on the internet pointing at nothing is a broken link in every chat
-    // it was sent in; it is taken off first, on purpose.
-    if (match[1] === 'nextcloud' && loadProxies().some((p) => p.target?.kind === 'nextcloud')) {
-        return fail(res, 409, 'Take its name off first, under Tunnel & domains. Every link sent from it stops working once it is gone.');
     }
 
     const keepData = body.keepData === true;
@@ -4615,7 +4478,6 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/uninstall$/, async (req, res, mat
         // Throws when anything of it is still on the machine, which ends the job here: the
         // settings below are reset only for a service that really is gone.
         const removed = await lifecycle.uninstall(match[1], { keepData, onLine });
-        if (match[1] === 'nextcloud') nextcloud.forget({ keepData }, onLine);
 
         // Back to how it looked before it was ever installed.
         const appsCfg = apps.loadAppsConfig();
@@ -5498,7 +5360,7 @@ route('POST', /^\/api\/system\/panel-update$/, async (req, res) => {
  * Every indexer, kaspad and panel update builds an image, and each build leaves
  * its old image and gigabytes of layer cache behind, so the disk fills up with
  * copies of things no longer running. This clears only that. Volumes (chain
- * data, databases, Nextcloud files) and containers, running or stopped, are
+ * data, databases) and containers, running or stopped, are
  * never touched: an image a stopped container still uses is kept too.
  */
 const CACHE_CLEANS = {
@@ -6131,6 +5993,22 @@ function migrateToTunnel() {
 }
 
 /**
+ * K Nextcloud is gone from the panel. A name it was published on would now render as a
+ * host with no upstream, so that host goes (its domain stays, for whatever is put on it
+ * next). Its apps settings entry needs nothing: loadAppsConfig reads only the apps it
+ * knows. Its containers, images and kept data are lib/nextcloud-cleanup.js.
+ */
+function forgetNextcloudSettings() {
+    const proxies = loadProxies();
+    const kept = proxies.filter((p) => p.target?.kind !== 'nextcloud');
+    if (kept.length !== proxies.length) {
+        saveProxies(kept);
+        const names = proxies.filter((p) => !kept.includes(p)).map((p) => `${p.domain}${p.path && p.path !== '/' ? p.path : ''}`);
+        log(`nextcloud: K Nextcloud is no longer part of the panel, so ${names.join(', ')} no longer points at it. The domain stays under Tunnel & domains.`);
+    }
+}
+
+/**
  * Hosts saved before validateProxy refused them, brought in line at every start.
  *
  * - A gRPC host with a password ticked: renderGrpcDomain never asks for one, so it was
@@ -6252,6 +6130,7 @@ async function bootstrap() {
 
     migrateToTunnel();
     enforceOwnNames();
+    forgetNextcloudSettings();
 
     const cfg = loadNodeConfig();
     migrateExposeModel(cfg);
@@ -6319,8 +6198,8 @@ async function bootstrap() {
     startLowBalanceWatch();
     startMiningStatsPersist();
     startPanelUpdateCheck();
-    // K Nextcloud's background jobs: there are almost no page loads to run them from.
-    setInterval(() => !jobs.busy && !replacing && nextcloud.runCron().catch(() => {}), 5 * 60_000).unref?.();
+    // K Nextcloud is gone too: its containers and images go, its data volumes stay (lib/nextcloud-cleanup.js).
+    removeNextcloudLeftovers(log).catch((e) => log(`K Nextcloud's leftovers were not removed: ${e.message}`));
     // The NFC Card tab is gone; what its helper left on an older install goes (lib/nfc-cleanup.js).
     removeNfcLeftovers(log).catch((e) => log(`the NFC helper's leftovers were not removed: ${e.message}`));
     // A KasSigner rebuild cut off by a restart (an update, say) leaves its builder and tens of

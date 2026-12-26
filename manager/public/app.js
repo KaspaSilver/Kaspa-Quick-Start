@@ -304,7 +304,7 @@ $('login-form').addEventListener('submit', async (event) => {
 $('logout').addEventListener('click', async () => {
     await fetch('/api/logout', { method: 'POST' });
     // A fresh page rather than hiding this one: its log streams, timers and anything it
-    // showed (a revealed key, the Nextcloud password) go with it.
+    // showed (a revealed key) go with it.
     location.reload();
 });
 
@@ -423,7 +423,6 @@ function selectTab(name) {
     }
     setUpdateQueueView(name === 'queue');
     if (name === 'bot') loadBot().catch(() => {});
-    if (name === 'nextcloud') loadNextcloud();
     if (name === 'push') loadPush().catch(() => {});
     if (name === 'extension') loadExtension().catch(() => {});
     if (name === 'names') loadNames().catch(() => {});
@@ -775,13 +774,6 @@ const SVC_LOGS = {
     desktop: { mainnet: [['kachat-desktop', 'K-Desktop']] },
     bot: { mainnet: [['kachat-bot', 'KaChat Bot']] },
     push: { mainnet: [['kachat-push', 'push service']], testnet: [['kachat-push-testnet', 'push service']] },
-    nextcloud: {
-        mainnet: [
-            ['nextcloud', 'nextcloud'],
-            ['nextcloud-db', 'mariadb'],
-            ['nextcloud-redis', 'redis'],
-        ],
-    },
     proxy: { mainnet: [['proxy', 'nginx proxy'], ['cloudflared', 'cloudflared']] },
     global: { mainnet: [['manager', 'control panel']] },
 };
@@ -1186,7 +1178,7 @@ function setNavSwitch(service, on, { disabled = false, reason = '' } = {}) {
  * They used to run in the background: a toast, and a log in the corner. That
  * reads as though the panel can do several of these at once, and it cannot --
  * there is one docker daemon, and the jobs queue. Clicking a switch while
- * Nextcloud was building put a five-second stop behind a twenty-minute build,
+ * the indexer was building put a five-second stop behind a twenty-minute build,
  * which from the outside is indistinguishable from a switch that does nothing.
  *
  * So: one at a time, everything else covered and blurred while it runs, the log
@@ -1779,7 +1771,6 @@ const SERVICE_ACTIONS = {
     mining: start('mining'),
     kachat: start('kachat'),
     desktop: start('desktop'),
-    nextcloud: start('nextcloud'),
     bot: start('bot'),
     // No sidebar row: its switch lives on the indexer's Translation tab.
     translate: start('translate'),
@@ -1795,7 +1786,6 @@ const SERVICE_NAMES = {
     desktop: 'K-Desktop',
     kassigner: 'KasSigner',
     extension: 'the K Extension',
-    nextcloud: 'K Nextcloud',
     bot: 'the KaChat Bot',
     translate: 'the translation engine',
     proxy: 'Tunnel & domains',
@@ -2724,7 +2714,6 @@ const APP_UPDATES = [
     { tab: 'kachat', sub: 'kachat-updates', status: 'kachat-update-status', check: 'kachat-check', update: 'kachat-update', build: 'kachat-build' },
     { tab: 'names', sub: 'names-updates', status: 'kd-update-status', check: 'kd-check', update: 'kd-update', build: 'kd-installed' },
     { tab: 'desktop', sub: 'desktop-updates', status: 'desktop-update-status', check: 'desktop-check', update: 'desktop-update', build: 'desktop-build' },
-    { tab: 'nextcloud', sub: 'nextcloud-updates', status: 'nextcloud-update-status', check: 'nextcloud-check', update: 'nextcloud-update', build: 'nextcloud-build' },
     { tab: 'bot', sub: 'bot-updates', status: 'bot-update-status', check: 'bot-check', update: 'bot-update', build: 'bot-build' },
     { tab: 'kassigner', sub: 'kassigner-updates', status: 'kassigner-update-status', check: 'kassigner-check', update: null, build: 'kassigner-build' },
 ];
@@ -4628,15 +4617,8 @@ async function loadApps() {
     $('desktop-port').value = c.desktop?.hostPort ?? 5173;
     renderAppState('desktop', r.apps.desktop);
 
-    // --- K Nextcloud ---
-    // No ref: it is built on a docker tag, not a branch of anything. Its own
-    // page (accounts, app passwords, shares) is loadNextcloud().
-    const ncBuild = r.apps.nextcloud?.build;
-    $('nextcloud-build').textContent = ncBuild?.sha
-        ? `Built from ${String(ncBuild.sha).slice(0, 7)} on ${new Date(ncBuild.builtAt).toLocaleString()}`
-        : 'Not built yet.';
     loadRefPickers();
-    for (const [app, tab] of [['kachat', 'kachat'], ['desktop', 'desktop'], ['nextcloud', 'nextcloud']]) {
+    for (const [app, tab] of [['kachat', 'kachat'], ['desktop', 'desktop']]) {
         const running = Boolean(r.apps[app]?.container?.running);
         setNavHealth(tab, !c[app]?.enabled ? 'off' : running ? 'ok' : 'bad');
     }
@@ -4813,8 +4795,7 @@ function toggleRefCustom(name) {
     $(`${name}-ref-custom-row`).hidden = $(`${name}-ref`).value !== REF_CUSTOM;
 }
 
-// Only the apps built from a git ref. Nextcloud is built on a docker tag and
-// has no branches to pick between.
+// The apps built from a git ref, with branches to pick between.
 for (const name of ['kachat', 'desktop']) {
     $(`${name}-ref`).addEventListener('change', () => {
         refPicked.add(name);
@@ -4870,20 +4851,11 @@ function collectAppConfig(name) {
             publish: { api: $('kachat-pub-api').checked },
         };
     }
-    if (name === 'desktop') {
-        return {
-            enabled: Boolean(appsState?.config?.desktop?.enabled),
-            ref: appRef('desktop'),
-            publish: { web: true },
-            hostPort: Number($('desktop-port').value),
-        };
-    }
     return {
-        enabled: Boolean(appsState?.config?.nextcloud?.enabled),
-        // Carried through untouched. The saved value is meaningless for an app
-        // built on a docker tag, but dropping it from the document would fail
-        // the server's validation of the whole apps config.
-        ref: appsState?.config?.nextcloud?.ref ?? 'main',
+        enabled: Boolean(appsState?.config?.desktop?.enabled),
+        ref: appRef('desktop'),
+        publish: { web: true },
+        hostPort: Number($('desktop-port').value),
     };
 }
 
@@ -4893,8 +4865,6 @@ function collectAppConfig(name) {
  * runs the same save: the whole config is sent either way, so pressing it from
  * here is the same operation under a name that fits where it sits.
  */
-// Nextcloud has no Rebuild: there is no branch to rebuild *from*, and Update
-// already pulls the tag and rebuilds on it.
 for (const app of ['kachat', 'desktop']) {
     $(`${app}-rebuild`).addEventListener('click', async () => {
         $(`${app}-error`).hidden = true;
@@ -4907,10 +4877,9 @@ for (const app of ['kachat', 'desktop']) {
     });
 }
 
-for (const name of ['kachat', 'desktop', 'nextcloud']) {
+for (const name of ['kachat', 'desktop']) {
     // The switch is a power control: it takes effect on the spot, matching the
     // one on Mining. Everything that needs an explicit Apply stays a checkbox.
-    // K Nextcloud has nothing to apply: its page does everything on the spot.
     $(`${name}-save`)?.addEventListener('click', async () => {
         const err = $(`${name}-error`);
         err.hidden = true;
@@ -4931,7 +4900,7 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
         setUpdateStatus(notice, 'checking', 'Checking GitHub…');
         // The mainnet indexer's answer; landing after a switch to Testnet, it would enable
         // Update there for the testnet indexer, which was never checked. Only the indexer:
-        // K-Desktop and K Nextcloud are the same app on both networks, and a switch there left
+        // K-Desktop is the same app on both networks, and a switch there left
         // "Checking GitHub…" for good.
         const view = networkView;
         const switched = () => name === 'kachat' && networkView !== view;
@@ -4939,11 +4908,8 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
             const r = await api(`/api/apps/${name}/check`);
             if (switched()) return;
             $(`${name}-update`).disabled = !r.updateAvailable;
-            // An app built on somebody else's image has no commits and no
-            // branch, so it is described as what it is: a tag, and the image
-            // that tag currently names.
-            const source = r.image ? `the ${r.image} tag` : `${r.repo}@${r.ref}`;
-            const version = r.image ? 'image' : 'commit';
+            const source = `${r.repo}@${r.ref}`;
+            const version = 'commit';
             if (r.neverBuilt) {
                 setUpdateStatus(notice, 'info', `${source} is at ${r.shortSha}. Nothing built here yet, so install it first.`);
             } else if (r.builtUnknown) {
@@ -4956,9 +4922,7 @@ for (const name of ['kachat', 'desktop', 'nextcloud']) {
                 setUpdateStatus(
                     notice,
                     'available',
-                    r.image
-                        ? `${r.image} has moved: it is now ${r.shortSha}, and this was built on ${String(r.builtSha).replace(/^sha256:/, '').slice(0, 12)}.`
-                        : `Update available: ${r.shortSha}, "${r.message}". You are running ${String(r.builtSha).slice(0, 7)}.`,
+                    `Update available: ${r.shortSha}, "${r.message}". You are running ${String(r.builtSha).slice(0, 7)}.`,
                 );
             } else {
                 setUpdateStatus(notice, 'current', `Up to date, running the ${version} ${source} points at now (${r.shortSha}).`);
@@ -4989,394 +4953,6 @@ for (const button of document.querySelectorAll('[data-app-action]')) {
         });
     });
 }
-
-// ------------------------------------------------------- kachat nextcloud ---
-
-/*
- * K Nextcloud: the Nextcloud on this stack, for K,
- * run entirely from here -- accounts, app passwords, the links that have been
- * shared, and calls. Installing, the switch and uninstalling are the panel's
- * usual ones. Ported from Quick Start Home's K Nextcloud page.
- */
-let ncState = null;
-let ncAccount = null;
-
-async function loadNextcloud() {
-    try {
-        ncState = await api('/api/nextcloud');
-    } catch {
-        return;
-    }
-    renderNextcloud();
-}
-
-const ncAccounts = () => ncState?.accounts ?? [];
-const ncCurrent = () => ncAccounts().find((a) => a.username === ncAccount) ?? ncAccounts()[0] ?? null;
-const ncCopy = (value) => `<button type="button" class="copy-btn" data-copy="${escapeHtml(value)}">Copy</button>`;
-const ncAgo = (iso) => kAge(Date.now() - new Date(iso).getTime());
-
-function renderNextcloud() {
-    const k = ncState;
-    if (!k) return;
-    // Not installed, the cards stay as a preview under the install screen, the
-    // way every other app's page does. Before the first start there is nothing
-    // set up to show, so it says what the switch will do.
-    if (!k.installed) {
-        for (const id of ['nc-live', 'nc-connect-card']) $(id).hidden = false;
-        $('nc-setup').hidden = true;
-        return;
-    }
-    $('nc-setup').hidden = k.setUp;
-    $('nc-live').hidden = !k.setUp;
-    // Accounts are read from Nextcloud itself, which a switched-off
-    // one cannot answer; the status card says it is off instead.
-    $('nc-connect-card').hidden = !k.setUp || !k.running;
-    if (!k.setUp) return;
-
-    const accounts = ncAccounts();
-    ncAccount = ncCurrent()?.username ?? null;
-    const acct = ncCurrent();
-    const hasPw = Boolean(acct?.appPasswords?.length);
-
-    const tag = $('nc-state');
-    const ready = k.running && k.server && hasPw;
-    tag.textContent = !k.running ? 'stopped' : ready ? 'ready' : 'needs finishing';
-    tag.className = `tag ${ready ? 'ok' : k.running ? 'warn' : 'off'}`;
-
-    const check = (done, text) => `<li><span class="svc-dot ${done ? 'ok' : 'bad'}"></span><span>${text}</span></li>`;
-    // Switched off, the one thing worth saying is that; the rest is read from a
-    // Nextcloud that is not answering.
-    $('nc-checks').innerHTML = !k.running
-        ? check(false, 'Switched off. Links sent from it do not open until its switch in the sidebar starts it again.')
-        : [
-              check(true, 'Running.'),
-              check(Boolean(k.server), k.server ? `On its name at <strong>${escapeHtml(k.server)}</strong>.` : 'Not on a name yet.'),
-              check(Boolean(acct), acct ? `Account <strong>${escapeHtml(acct.username)}</strong> is ready.` : 'No account yet. Add one under Accounts.'),
-              check(hasPw, hasPw ? 'It has an app password.' : 'No app password yet. Make one below.'),
-          ].join('');
-    if (k.error) $('nc-checks').innerHTML += check(false, escapeHtml(k.error));
-
-    $('nc-next').innerHTML =
-        k.running && !k.server
-            ? `<div class="verdict"><p><strong>Put it on a name.</strong> Open <a href="#" data-goto-tab="proxy">Tunnel &amp; domains</a> and publish <strong>K Nextcloud</strong> on a name of its own, such as <code>share.example.com</code>. Only what K uses is reachable on that name.</p></div>`
-            : '';
-
-    // Connect apps.
-    const pick = (sel) => {
-        $(sel).innerHTML = accounts.map((a) => `<option value="${escapeHtml(a.username)}" ${a.username === ncAccount ? 'selected' : ''}>${escapeHtml(a.username)}</option>`).join('');
-    };
-    pick('nc-account-pick');
-    pick('nc-media-pick');
-    pick('nc-files-pick');
-    $('nc-account-pick-row').hidden = accounts.length < 2;
-    $('nc-media-pick-row').hidden = accounts.length < 2;
-    $('nc-files-pick-row').hidden = accounts.length < 2;
-
-    $('nc-server').textContent = k.server ?? 'publish it on a name first';
-    $('nc-server-copy').innerHTML = k.server ? ncCopy(k.server) : '';
-    $('nc-username').textContent = acct?.username ?? '–';
-    $('nc-username-copy').innerHTML = acct ? ncCopy(acct.username) : '';
-    $('nc-pw-go').disabled = !acct || !k.running;
-    $('nc-pw-list').innerHTML = (acct?.appPasswords ?? [])
-        .map(
-            (t) => `<div class="nc-row">
-                <div class="nc-row-main">
-                    <span class="nc-row-title">${escapeHtml(t.name)}</span>
-                    <span class="muted">${t.lastActivity ? `last used ${ncAgo(t.lastActivity)}` : 'not used yet'}</span>
-                </div>
-                <button type="button" class="ghost danger" data-nc-revoke="${escapeHtml(String(t.id))}">Revoke</button>
-            </div>`,
-        )
-        .join('');
-
-    // Accounts.
-    $('nc-accounts').innerHTML = accounts.length
-        ? accounts
-              .map((a) => {
-                  const quota = a.quota && a.quota !== 'none' ? a.quota : 'no limit';
-                  return `<div class="nc-row">
-                    <div class="nc-row-main">
-                        <span class="nc-row-title">${escapeHtml(a.username)}</span>
-                        <span class="muted">${a.used !== null ? fmtSize(a.used) : '–'} used of ${escapeHtml(quota)} · ${a.appPasswords.length} app password${a.appPasswords.length === 1 ? '' : 's'}</span>
-                    </div>
-                    <div class="row nc-quota">
-                        <input value="${escapeHtml(a.quota && a.quota !== 'none' ? a.quota : '')}" placeholder="20 GB" data-nc-quota-input="${escapeHtml(a.username)}" size="8">
-                        <button type="button" class="ghost" data-nc-quota="${escapeHtml(a.username)}">Set space</button>
-                        <button type="button" class="ghost danger" data-nc-remove-user="${escapeHtml(a.username)}">Remove</button>
-                    </div>
-                </div>`;
-              })
-              .join('')
-        : '<p class="muted">No accounts yet.</p>';
-}
-
-async function loadNextcloudMedia() {
-    const user = $('nc-media-pick').value || ncAccount;
-    const box = $('nc-media');
-    if (!user || !ncState?.running) {
-        box.innerHTML = '<p class="muted">Nothing to show while it is stopped or has no account.</p>';
-        $('nc-media-count').textContent = '–';
-        return;
-    }
-    box.innerHTML = '<p class="muted">Reading the links…</p>';
-    let list;
-    try {
-        ({ shares: list } = await api(`/api/nextcloud/accounts/${encodeURIComponent(user)}/shares`));
-    } catch (e) {
-        box.innerHTML = `<p class="verdict bad">${escapeHtml(e.message)}</p>`;
-        return;
-    }
-    $('nc-media-count').textContent = `${list.length} shared`;
-    const kind = (m) => (String(m).startsWith('video/') ? 'video' : String(m).startsWith('audio/') ? 'voice' : String(m).startsWith('image/') ? 'photo' : 'file');
-    box.innerHTML = list.length
-        ? list
-              .map(
-                  (s) => `<div class="nc-media-item">
-                    ${
-                        kind(s.mime) === 'voice'
-                            ? '<div class="nc-thumb nc-thumb-voice" aria-hidden="true">♪</div>'
-                            : `<img class="nc-thumb" loading="lazy" alt="" src="/api/nextcloud/accounts/${encodeURIComponent(user)}/preview/${encodeURIComponent(s.fileId)}">`
-                    }
-                    <div class="nc-row-main">
-                        <span class="nc-row-title">${escapeHtml(s.name)}</span>
-                        <span class="muted">${kind(s.mime)}${s.created ? ` · shared ${ncAgo(s.created)}` : ''}${s.expires ? ` · until ${escapeHtml(new Date(s.expires).toLocaleDateString())}` : ''}</span>
-                        <span class="nc-addr"><a href="${escapeHtml(s.url)}" target="_blank" rel="noreferrer noopener">${escapeHtml(s.url)} ↗</a>${ncCopy(s.url)}</span>
-                    </div>
-                    <button type="button" class="ghost danger" data-nc-unshare="${escapeHtml(String(s.id))}" data-nc-unshare-name="${escapeHtml(s.name)}">Stop sharing</button>
-                </div>`,
-              )
-              .join('')
-        : '<p class="muted">Nothing has been shared from this account yet.</p>';
-}
-
-// A file with no preview (a video Nextcloud has not made one for yet) gets a
-// plain play mark instead of a broken image.
-$('nc-media').addEventListener(
-    'error',
-    (event) => {
-        if (!event.target.matches?.('img.nc-thumb')) return;
-        event.target.replaceWith(Object.assign(document.createElement('div'), { className: 'nc-thumb nc-thumb-voice', textContent: '▶' }));
-    },
-    true,
-);
-
-// What a file is, in the words of the apps that wrote it. Anything else is
-// shown by its name alone.
-function ncFileNote(f) {
-    if (/(^|\/)kachat-contacts\.json$/i.test(f.path)) return 'K contacts backup. Encrypted with your wallet seed.';
-    if (/(^|\/)kachat-backup\.json$/i.test(f.path)) return 'K backup.';
-    if (/portfolio/i.test(f.path) && /\.json$/i.test(f.path)) return 'K portfolio. Not encrypted: readable on this server.';
-    if (/^KaChat\/Media\//.test(f.path)) return f.shared ? 'Sent media, its link is open.' : 'Sent media, no open link.';
-    return '';
-}
-
-async function loadNextcloudFiles() {
-    const user = $('nc-files-pick').value || ncAccount;
-    const box = $('nc-files');
-    if (!user || !ncState?.running) {
-        box.innerHTML = '<p class="muted">Nothing to show while it is stopped or has no account.</p>';
-        $('nc-files-count').textContent = '–';
-        return;
-    }
-    box.innerHTML = '<p class="muted">Reading the folder…</p>';
-    let out;
-    try {
-        out = await api(`/api/nextcloud/accounts/${encodeURIComponent(user)}/files`);
-    } catch (e) {
-        box.innerHTML = `<p class="verdict bad">${escapeHtml(e.message)}</p>`;
-        return;
-    }
-    const files = out.files.filter((f) => !f.folder);
-    const total = files.reduce((n, f) => n + f.size, 0);
-    $('nc-files-count').textContent = `${files.length} file${files.length === 1 ? '' : 's'} · ${fmtSize(total)}`;
-    if (!files.length) {
-        box.innerHTML = '<p class="muted">Nothing backed up yet. Once K is signed in to this account, its backups and sent media show up here.</p>';
-        return;
-    }
-    // Grouped by the folder each file sits in, K's own folder first and its media
-    // last, newest first inside each. The apps still name that folder "KaChat" on
-    // the account; "K" counts the same, for when they move to it.
-    const groups = new Map();
-    for (const f of files) {
-        const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
-        if (!groups.has(dir)) groups.set(dir, []);
-        groups.get(dir).push(f);
-    }
-    const rank = (d) => (/^(KaChat|K)$/.test(d) ? 0 : /^(KaChat|K)\/Media(\/|$)/.test(d) ? 2 : 1);
-    const dirs = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-    const href = (f) => `/api/nextcloud/accounts/${encodeURIComponent(user)}/file?path=${encodeURIComponent(f.path)}`;
-    box.innerHTML =
-        dirs
-            .map((dir) => {
-                const list = groups.get(dir).sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
-                const size = list.reduce((n, f) => n + f.size, 0);
-                const rows = list
-                    .map((f) => {
-                        const note = ncFileNote(f);
-                        return `<div class="nc-file">
-                            <div class="nc-row-main">
-                                <span class="nc-row-title">${escapeHtml(f.name)}</span>
-                                <span class="muted">${fmtSize(f.size)}${f.modified ? ` · ${ncAgo(f.modified)}` : ''}${note ? ` · ${escapeHtml(note)}` : ''}</span>
-                            </div>
-                            <div class="row nc-file-actions">
-                                <button type="button" class="ghost" data-nc-download="${escapeHtml(href(f))}">Download</button>
-                                <button type="button" class="ghost danger" data-nc-delete="${escapeHtml(f.path)}" data-nc-delete-user="${escapeHtml(user)}" data-nc-delete-shared="${f.shared ? '1' : ''}">Delete</button>
-                            </div>
-                        </div>`;
-                    })
-                    .join('');
-                return `<details class="nc-dir" ${list.length <= 30 ? 'open' : ''}>
-                    <summary><strong>${escapeHtml(dir ? `${dir}/` : 'Top level')}</strong> <span class="muted">${list.length} file${list.length === 1 ? '' : 's'} · ${fmtSize(size)}</span></summary>
-                    ${rows}
-                </details>`;
-            })
-            .join('') + (out.truncated ? '<p class="hint">Only the first 5,000 entries are shown.</p>' : '');
-}
-
-document.querySelector('[data-subtab="nc-files"]').addEventListener('click', loadNextcloudFiles);
-$('nc-files-refresh').addEventListener('click', loadNextcloudFiles);
-$('nc-files-pick').addEventListener('change', loadNextcloudFiles);
-
-document.querySelector('[data-subtab="nc-media"]').addEventListener('click', loadNextcloudMedia);
-$('nc-media-refresh').addEventListener('click', loadNextcloudMedia);
-$('nc-media-pick').addEventListener('change', loadNextcloudMedia);
-$('nc-account-pick').addEventListener('change', () => {
-    ncAccount = $('nc-account-pick').value;
-    $('nc-pw-new').hidden = true;
-    renderNextcloud();
-});
-$('nc-refresh').addEventListener('click', loadNextcloud);
-
-$('tab-nextcloud').addEventListener('click', async (event) => {
-    const goto = event.target.closest('[data-goto-tab]');
-    if (goto) {
-        event.preventDefault();
-        selectTab(goto.dataset.gotoTab);
-        return;
-    }
-    const revoke = event.target.closest('[data-nc-revoke]');
-    if (revoke) {
-        if (!(await askConfirm('Revoke this app password?\n\nThe app using it is signed out at once and has to be given a new one.'))) return;
-        try {
-            await api(`/api/nextcloud/accounts/${encodeURIComponent(ncAccount)}/app-passwords/${revoke.dataset.ncRevoke}`, { method: 'DELETE' });
-            toast('Revoked.');
-        } catch (e) {
-            toast(e.message, 'bad');
-        }
-        return loadNextcloud();
-    }
-    const del = event.target.closest('[data-nc-delete]');
-    if (del) {
-        const path = del.dataset.ncDelete;
-        const name = path.split('/').pop();
-        // What losing this one file means, in K's words.
-        const what = /(^|\/)kachat-contacts\.json$/i.test(path)
-            ? ' K loses its contacts backup until it saves it again.'
-            : /portfolio/i.test(path) && /\.json$/i.test(path)
-              ? ' K loses its portfolio backup until it saves it again.'
-              : /(^|\/)kachat-backup\.json$/i.test(path)
-                ? ' K loses this backup until it saves it again.'
-                : '';
-        const link = del.dataset.ncDeleteShared ? ' Its link stops working for everyone who has it, including in chats already sent.' : '';
-        const sure = await askConfirm(
-            `Delete ${name}?\n\nIt is deleted for good: it does not go to Nextcloud's trash, and it cannot be got back.${what}${link}`,
-        );
-        if (!sure) return;
-        del.disabled = true;
-        try {
-            await api(`/api/nextcloud/accounts/${encodeURIComponent(del.dataset.ncDeleteUser)}/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
-            toast(`Deleted ${name}.`);
-        } catch (e) {
-            toast(e.message, 'bad');
-            del.disabled = false;
-            return;
-        }
-        loadNextcloudFiles();
-        loadNextcloud();
-        return;
-    }
-    const download = event.target.closest('[data-nc-download]');
-    if (download) {
-        // The panel answers it as an attachment, so this saves and stays put.
-        Object.assign(document.createElement('a'), { href: download.dataset.ncDownload, download: '' }).click();
-        return;
-    }
-    const unshare = event.target.closest('[data-nc-unshare]');
-    if (unshare) {
-        const user = $('nc-media-pick').value || ncAccount;
-        const sure = await askConfirm(
-            `Stop sharing ${unshare.dataset.ncUnshareName}?\n\nThe link stops working for everyone who has it, including in chats already sent. The file itself stays in the account.`,
-        );
-        if (!sure) return;
-        try {
-            await api(`/api/nextcloud/accounts/${encodeURIComponent(user)}/shares/${unshare.dataset.ncUnshare}`, { method: 'DELETE' });
-            toast('No longer shared.');
-        } catch (e) {
-            toast(e.message, 'bad');
-        }
-        return loadNextcloudMedia();
-    }
-    const quota = event.target.closest('[data-nc-quota]');
-    if (quota) {
-        const user = quota.dataset.ncQuota;
-        const value = document.querySelector(`[data-nc-quota-input="${CSS.escape(user)}"]`).value.trim() || 'none';
-        try {
-            await api(`/api/nextcloud/accounts/${encodeURIComponent(user)}/quota`, { method: 'PUT', body: { quota: value } });
-            toast('Saved.');
-        } catch (e) {
-            toast(e.message, 'bad');
-        }
-        return loadNextcloud();
-    }
-    const removeUser = event.target.closest('[data-nc-remove-user]');
-    if (removeUser) {
-        const user = removeUser.dataset.ncRemoveUser;
-        const sure = await askConfirm(
-            `Remove the account ${user}?\n\nEverything in it goes: its photos, videos, voice messages and contacts backup. Every link it shared stops working, and K signed in with it is signed out.`,
-        );
-        if (!sure) return;
-        try {
-            await api(`/api/nextcloud/accounts/${encodeURIComponent(user)}`, { method: 'DELETE' });
-            toast(`Removed ${user}.`);
-        } catch (e) {
-            toast(e.message, 'bad');
-        }
-        return loadNextcloud();
-    }
-});
-
-$('nc-pw-go').addEventListener('click', async () => {
-    const name = $('nc-pw-name').value.trim() || 'K';
-    const box = $('nc-pw-new');
-    $('nc-pw-go').disabled = true;
-    try {
-        const r = await api(`/api/nextcloud/accounts/${encodeURIComponent(ncAccount)}/app-passwords`, { method: 'POST', body: { name } });
-        box.hidden = false;
-        box.innerHTML = `<p><strong>App password for ${escapeHtml(r.name)}</strong>. Copy it into the app now: it is shown only this once.</p>
-            <div class="nc-field-row"><span class="nc-field">Password</span><code>${escapeHtml(r.password)}</code>${ncCopy(r.password)}</div>`;
-        $('nc-pw-name').value = '';
-    } catch (e) {
-        toast(e.message, 'bad');
-    }
-    $('nc-pw-go').disabled = false;
-    loadNextcloud();
-});
-
-$('nc-new-user-go').addEventListener('click', async () => {
-    const username = $('nc-new-user').value.trim();
-    if (!username) return toast('Type a username first.', 'bad');
-    $('nc-new-user-go').disabled = true;
-    try {
-        await api('/api/nextcloud/accounts', { method: 'POST', body: { username } });
-        toast(`Made ${username}.`);
-        $('nc-new-user').value = '';
-        ncAccount = username.toLowerCase();
-    } catch (e) {
-        toast(e.message, 'bad');
-    }
-    $('nc-new-user-go').disabled = false;
-    loadNextcloud();
-});
 
 // ----------------------------------------------------------- kachat panel ---
 
@@ -7850,7 +7426,7 @@ $('kassigner-fetch').addEventListener('click', async () => {
 let proxies = [];
 // The kinds a proxy host can forward to, as the server defines them. The dialog
 // used to carry its own copy in markup, which went stale the moment the apps
-// became targets: editing a Nextcloud host showed an empty "Forwards to".
+// became targets: editing an app's host showed an empty "Forwards to".
 let targetKinds = {};
 // The public names a proxy host can be for, with whether each is on the tunnel.
 let proxyNames = [];
@@ -8396,7 +7972,6 @@ let serviceState = {};
 const UNINSTALL_COPY = {
     kachat: 'the indexed chat history and its Postgres database',
     desktop: 'nothing: it keeps no state of its own',
-    nextcloud: 'every photo, video and voice message sent from it, and the contacts backups in it. Every link sent from it stops working',
     bot: 'nothing it collected. Its settings, including the wallet key, stay in the stack directory and are kept',
     node: 'the entire synced blockchain. Tens of gigabytes, and days of syncing to get back',
     kassigner: 'the downloaded firmware and the record of what was verified. A device you have already flashed is unaffected',
@@ -8453,10 +8028,6 @@ async function loadServices() {
         loadExtension().catch(() => {});
     }
     renderUninstallCards();
-    // Its page reads more than this poll knows, so it is read again whenever
-    // the switch or an install changes what this poll does know.
-    const nc = serviceState.nextcloud;
-    if (nc && ncState && (nc.installed !== ncState.installed || nc.running !== ncState.running)) loadNextcloud();
 }
 
 /**

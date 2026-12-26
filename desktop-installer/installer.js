@@ -21,7 +21,7 @@ const path = require('node:path');
 // not make the install more trusted: the script installs the stack from main either way,
 // and the panel built from main drives the Docker socket, which is root. What pinning
 // would do is pair an old script with today's stack. v1.0.12's install.sh predates
-// nextcloud/ and kassigner/ (so it would not copy them) and the planted-link checks
+// kassigner/ (so it would not copy it) and the planted-link checks
 // that keep the root run safe, and desktop users would get installer fixes only with
 // a new app release.
 const RAW = 'https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main';

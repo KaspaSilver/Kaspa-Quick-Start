@@ -6,12 +6,11 @@ import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor,
 
 export { imageTagFor };
 import { docker } from './dockerctl.js';
-import { ALLOWED_PATHS as NEXTCLOUD_ALLOWED_PATHS, BROWSER_CORS as NEXTCLOUD_BROWSER_CORS, upgrading as nextcloudUpgrading } from './nextcloud.js';
 import { github } from './github.js';
 
 /**
  * The optional applications that ride along with the node: the K-Digital-Freedom-Indexer,
- * the KaChat desktop client and K Nextcloud. All are upstream projects of ours,
+ * the KaChat desktop client and the bot. All are upstream projects of ours,
  * all live behind a compose profile so they do not exist until switched on, and
  * all track a git ref the panel can move forward.
  */
@@ -126,36 +125,6 @@ export const APPS = {
         ports: {},
         adminPort: null,
     },
-    nextcloud: {
-        label: 'K Nextcloud',
-        // Not a repository of ours. It is the official image with ffmpeg added
-        // for video thumbnails, so what it tracks is a docker tag, and "is
-        // there an update" is a question for the registry rather than GitHub.
-        repo: null,
-        image: 'nextcloud:stable',
-        profile: 'nextcloud',
-        services: ['nextcloud-db', 'nextcloud-redis', 'nextcloud'],
-        // A file server: nothing to do with the chain, so never gated on it.
-        needsSyncedNode: false,
-        container: 'kaspa-node-nextcloud',
-        publish: {
-            hostname: 'nextcloud',
-            port: 80,
-            websocket: false,
-            // Nextcloud is a file server: an upload is one request that runs to
-            // whatever size the person is storing, so the proxy imposes no limit
-            // of its own. Nextcloud's own settings decide.
-            maxBodySize: '0',
-            // Only what K uses answers on its name; nginx gives
-            // everything else a 404, so its web login is not on the internet.
-            onlyPaths: NEXTCLOUD_ALLOWED_PATHS,
-            // KaChat Desktop's live site, straight from the browser.
-            browserCors: NEXTCLOUD_BROWSER_CORS,
-        },
-        // No port on the machine: the apps reach it on its published name.
-        ports: {},
-        adminPort: null,
-    },
 };
 
 /**
@@ -222,10 +191,6 @@ export const DEFAULT_APPS_CONFIG = {
         // -- is in conf/bot/bot.env, because one of them is a key and this file
         // is not the place for one.
         network: 'mainnet',
-    },
-    nextcloud: {
-        enabled: false,
-        ref: 'main',
     },
 };
 
@@ -397,18 +362,6 @@ export function validateAppsConfig(input) {
         cfg.desktop.hostPort = dport;
     }
 
-    // --- Nextcloud ---
-    const n = input.nextcloud ?? {};
-    cfg.nextcloud.enabled = Boolean(n.enabled);
-    const nref = String(n.ref ?? 'main').trim();
-    if (!REF_RE.test(nref)) errors.push('K Nextcloud branch or tag contains invalid characters.');
-    else cfg.nextcloud.ref = nref;
-
-    // Older saved files carry a host port, an admin user and trusted domains.
-    // None of them is a setting any more: there is no port, and the panel keeps
-    // the trusted name in step with the one it is published on.
-    for (const key of ['publish', 'hostPort', 'adminUser', 'trustedDomains']) delete cfg.nextcloud[key];
-
     return { cfg, errors };
 }
 
@@ -465,9 +418,6 @@ const SECRET_VOLUMES = {
     KACHAT_DB_PASSWORD: ['kaspa-node-kachat-db-data', 'kaspa-node-kachat-db-testnet-data'],
     KACHAT_NAMES_DB_PASSWORD: ['kaspa-node-kachat-names-db-data'],
     KACHAT_NAMES_DB_PASSWORD_TESTNET: ['kaspa-node-kachat-names-db-testnet-data'],
-    NEXTCLOUD_DB_PASSWORD: ['kaspa-node-nextcloud-db-data'],
-    NEXTCLOUD_DB_ROOT_PASSWORD: ['kaspa-node-nextcloud-db-data'],
-    NEXTCLOUD_ADMIN_PASSWORD: ['kaspa-node-nextcloud-data'],
 };
 
 async function volumeExists(name) {
@@ -489,9 +439,6 @@ export async function ensureSecrets(log = () => {}) {
         KACHAT_ADMIN_TOKEN: () => randomSecret(32),
         KACHAT_NAMES_DB_PASSWORD: () => randomSecret(24),
         KACHAT_NAMES_DB_PASSWORD_TESTNET: () => randomSecret(24),
-        NEXTCLOUD_DB_PASSWORD: () => randomSecret(24),
-        NEXTCLOUD_DB_ROOT_PASSWORD: () => randomSecret(24),
-        NEXTCLOUD_ADMIN_PASSWORD: () => randomSecret(18),
     };
     for (const [key, make] of Object.entries(need)) {
         if (env[key]) continue;
@@ -666,159 +613,9 @@ export async function listRefs(name, { force = false } = {}) {
     return value;
 }
 
-const NEXTCLOUD_VOLUME = 'kaspa-node-nextcloud-data';
-// The panel's own image: always here, and it has a shell and cat.
-const READER_IMAGE = 'kaspa-one-click/manager:1';
-
-/** The Nextcloud major a version string starts with, or null. */
-const ncMajor = (text, re) => {
-    const m = re.exec(String(text ?? ''));
-    return m ? Number(m[1]) : null;
-};
-
-/**
- * The major version Nextcloud's data is on, read from its volume, so it is the same whether
- * Nextcloud runs, is stopped or crash-loops. null with no data yet.
- *
- * config.php's 'version' first: it is what `occ upgrade` moves forward once it has finished,
- * and what Nextcloud compares the new code against. version.php is the code's own version, and
- * the entrypoint copies the new one in before the upgrade runs, so after a failed upgrade it
- * claimed a major the data never reached and the next step skipped one (audit M2). version.php
- * only when config.php has no version (an install that never finished setting up).
- */
-async function nextcloudDataMajor() {
-    const exists = await docker(['volume', 'inspect', NEXTCLOUD_VOLUME], { timeoutMs: 30_000 }).then(() => true, () => false);
-    if (!exists) return null;
-    const r = await docker(
-        [
-            'run', '--rm', '--network', 'none', '-v', `${NEXTCLOUD_VOLUME}:/d:ro`, '--entrypoint', 'sh', READER_IMAGE, '-c',
-            'cat /d/config/config.php 2>/dev/null; echo; echo ==KQS-VERSION-PHP==; cat /d/version.php 2>/dev/null; true',
-        ],
-        { timeoutMs: 60_000 },
-    ).catch((e) => {
-        throw new Error(`Could not read which Nextcloud version its data is on, so nothing was built: ${e.message}`);
-    });
-    const [config = '', code = ''] = String(r.stdout ?? '').split('==KQS-VERSION-PHP==');
-    return ncMajor(config, /['"]version['"]\s*=>\s*['"](\d+)\./) ?? ncMajor(code, /\$OC_VersionString\s*=\s*'(\d+)\./);
-}
-
-/**
- * The nextcloud:<major> images a build here stepped through (nextcloudBuildTag), kept in .env so
- * that uninstalling removes those and nextcloud:stable, and not every nextcloud image on the
- * machine (audit S4): another project may use one. The tag the data is on now is included, for
- * an install that stepped before this list was kept.
- */
-const NC_STEP_TAGS_KEY = 'NEXTCLOUD_STEP_TAGS';
-const NC_STEP_RE = /^\d{1,3}$/;
-function nextcloudStepTags() {
-    const env = readEnvFile();
-    const tags = String(env[NC_STEP_TAGS_KEY] ?? '').split(',').map((t) => t.trim());
-    tags.push(String(env.NEXTCLOUD_TAG ?? '').trim());
-    return [...new Set(tags.filter((t) => NC_STEP_RE.test(t)))];
-}
-
-/** The base images this stack's Nextcloud was built on: what uninstall may remove. */
-export const nextcloudBaseImages = () => ['nextcloud:stable', ...nextcloudStepTags().map((t) => `nextcloud:${t}`)];
-
-/** Forgets the step tags whose images were removed (lifecycle's uninstall, by image name). */
-export function forgetNextcloudBaseImages(removed) {
-    const gone = new Set(removed.filter((i) => i.startsWith('nextcloud:')).map((i) => i.slice('nextcloud:'.length)));
-    if (!gone.size) return;
-    const keep = String(readEnvFile()[NC_STEP_TAGS_KEY] ?? '').split(',').map((t) => t.trim()).filter((t) => NC_STEP_RE.test(t) && !gone.has(t));
-    updateEnvFile({ [NC_STEP_TAGS_KEY]: keep.join(',') });
-}
-
-/**
- * Which nextcloud tag a build uses, written to .env as NEXTCLOUD_TAG. Every build of
- * Nextcloud asks: Update, Install and switching it on.
- *
- * The official image upgrades one major version at a time: started on data two majors
- * behind, it refuses, and Nextcloud crash-loops with K's media inside it. A machine whose
- * Update was not pressed for a year is that far behind stable. So the build goes to the next
- * major instead, and each Update after it takes one more, until stable is one step away.
- * The version is read from the data, which is what the upgrade checks: the image last built
- * says nothing about data it was never started on. Returns 'stable' or the major stepped to.
- */
-export async function nextcloudBuildTag(onLine = () => {}) {
-    if (await nextcloudUpgrading()) {
-        throw new Error('Nextcloud is still upgrading to the version built last. Wait until its page says it is running, then press Update again.');
-    }
-    const installed = await nextcloudDataMajor();
-    let tag = 'stable';
-    if (installed !== null) {
-        await docker(['pull', 'nextcloud:stable'], { onLine, timeoutMs: 30 * 60_000 });
-        const stable = await docker(['image', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', 'nextcloud:stable'], { timeoutMs: 30_000 })
-            .then((r) => ncMajor(r.stdout, /^NEXTCLOUD_VERSION=(\d+)\./m))
-            .catch(() => null);
-        if (stable !== null && stable > installed + 1) {
-            tag = String(installed + 1);
-            onLine(`Nextcloud ${installed} cannot go straight to ${stable}: it upgrades one major version at a time. This update takes it to ${tag}; press Update again afterwards for the next one.`);
-        }
-    }
-    const steps = tag === 'stable' ? {} : { [NC_STEP_TAGS_KEY]: [...new Set([...nextcloudStepTags(), tag])].join(',') };
-    updateEnvFile({ NEXTCLOUD_TAG: tag === 'stable' ? '' : tag, ...steps });
-    return tag;
-}
-
-/**
- * Whether the tag an app is built on has moved, for an app built on somebody
- * else's image rather than on a repository of ours.
- *
- * A tag is not a version: `nextcloud:stable` means something different every
- * few weeks and the same name refers to a new image each time. The only honest
- * answer is what the registry currently calls that tag, compared with the
- * digest the local image was pulled at.
- *
- * Anonymous, because the image is public: the registry hands out a pull token
- * to anyone who asks.
- */
-async function checkImageUpstream(app) {
-    const [repository, tag] = app.image.split(':');
-    const path = repository.includes('/') ? repository : `library/${repository}`;
-
-    const auth = await fetch(
-        `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${path}:pull`,
-        { signal: AbortSignal.timeout(15_000) },
-    );
-    if (!auth.ok) throw new Error(`Docker Hub would not issue a token (${auth.status}).`);
-    const { token } = await auth.json();
-
-    // HEAD, because the digest is in the header and the body is a manifest
-    // nobody here reads. Both media types are accepted: an image published as
-    // a multi-architecture list answers with one, a single image with the other.
-    const manifest = await fetch(`https://registry-1.docker.io/v2/${path}/manifests/${tag}`, {
-        method: 'HEAD',
-        headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: [
-                'application/vnd.oci.image.index.v1+json',
-                'application/vnd.docker.distribution.manifest.list.v2+json',
-                'application/vnd.oci.image.manifest.v1+json',
-                'application/vnd.docker.distribution.manifest.v2+json',
-            ].join(', '),
-        },
-        signal: AbortSignal.timeout(15_000),
-    });
-    if (!manifest.ok) throw new Error(`Docker Hub returned ${manifest.status} for ${app.image}.`);
-
-    const latestSha = manifest.headers.get('docker-content-digest') || '';
-    return {
-        repo: app.image,
-        ref: tag,
-        image: app.image,
-        latestSha,
-        shortSha: latestSha.replace(/^sha256:/, '').slice(0, 12),
-        message: `the current ${app.image} on Docker Hub`,
-        author: null,
-        date: manifest.headers.get('last-modified') || null,
-        url: `https://hub.docker.com/_/${repository.replace(/^library\//, '')}`,
-    };
-}
-
 export async function checkUpstream(name, cfg) {
     const app = APPS[name];
     if (!app) throw new Error(`Unknown app "${name}".`);
-    if (app.image) return checkImageUpstream(app);
     const ref = name === 'bot' ? botRef(cfg) : cfg[name].ref;
 
     const res = await github(`https://api.github.com/repos/${app.repo}/commits/${encodeURIComponent(ref)}`);
@@ -899,4 +696,3 @@ export function summarizeError(error) {
     return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
 }
 
-// K Nextcloud's own runtime (accounts, app passwords, shares) is lib/nextcloud.js.

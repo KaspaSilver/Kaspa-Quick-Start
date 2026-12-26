@@ -70,8 +70,8 @@ Usage: uninstall.sh [options]
                         synced). Without this, uninstall removes everything.
   --delete-data         Full wipe (the default): also removes the chain, the data
                         volumes and the install directory. Accepted for clarity.
-  --keep-base-images    Keep the images the stack pulled (postgres, nginx,
-                        Nextcloud and the others), even when nothing uses them
+  --keep-base-images    Keep the images the stack pulled (postgres, nginx
+                        and the others), even when nothing uses them
   --yes, -y             Do not ask for confirmation
 USAGE
             exit 0 ;;
@@ -103,7 +103,8 @@ confirm() {
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
-# The named volumes in docker-compose.yml's volumes: block, exactly. Keep in step.
+# The named volumes in docker-compose.yml's volumes: block, exactly (keep in step), plus
+# K Nextcloud's two, which older versions made and the panel now keeps on update.
 STACK_VOLUMES="kaspa-node-data kaspa-node-bridge-data kaspa-node-kachat-db-data kaspa-node-kachat-app-data
 kaspa-node-nextcloud-db-data kaspa-node-nextcloud-data kaspa-node-libretranslate-models
 kaspa-node-testnet-data kaspa-node-bridge-testnet-data kaspa-node-kachat-db-testnet-data
@@ -221,7 +222,7 @@ else
         say "Stopping the stack (docker compose down)"
         compose_files=(-f "$STACK_DIR/docker-compose.yml")
         [ -f "$STACK_DIR/conf/ports.yml" ] && compose_files+=(-f "$STACK_DIR/conf/ports.yml")
-        down=(--profile mining --profile kachat --profile kachat-desktop --profile nextcloud \
+        down=(--profile mining --profile kachat --profile kachat-desktop \
               --profile proxy --profile bot --profile translate \
               down --remove-orphans --rmi local)
         [ "$KEEP_DATA" = "1" ] || down+=(--volumes)

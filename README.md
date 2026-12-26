@@ -10,7 +10,7 @@ bind and which ports to publish before you press Start. **To go public, switch
 on the ports you want in the panel and open them on your router.**
 A stratum bridge is included, so miners and ASICs can point straight at your
 node, with a dashboard for hashrate, workers and blocks found. The
-[K-Digital-Freedom-Indexer](https://github.com/KaspaSilver/K-Digital-Freedom-Indexer), K Nextcloud and
+[K-Digital-Freedom-Indexer](https://github.com/KaspaSilver/K-Digital-Freedom-Indexer) and
 [KaChat Bot](https://github.com/KaspaSilver/KaChat-Bot), which tells your phone when this
 node finds a block, can be switched on from the same panel, each tracking its own source.
 
@@ -141,7 +141,7 @@ sits in, wherever that is:
 bash ~/.kaspa-node/uninstall.sh
 ```
 
-Images the stack pulled (Postgres, nginx, Nextcloud and the others) are removed
+Images the stack pulled (Postgres, nginx and the others) are removed
 only when no other project's container uses them; `--keep-base-images`
 (`-KeepBaseImages`) keeps them all. Docker's build cache is left alone, because
 Docker cannot tell this stack's cache from anyone else's. The uninstaller prints
@@ -347,8 +347,7 @@ profile, so a normal node install never starts a stratum server.
 running *and* synced. Both read live chain data, and a stratum server on a syncing
 node hands miners stale work, and the indexer would index a chain that is not
 there yet. The API refuses to enable them for the same reason, so the greying is
-a courtesy rather than the actual rule. Nextcloud is never gated; it has nothing
-to do with the chain.
+a courtesy rather than the actual rule.
 
 **K-Digital-Freedom-Indexer.** Runs the [K-Digital-Freedom-Indexer](https://github.com/KaspaSilver/K-Digital-Freedom-Indexer)
 and gives you the whole thing here: Overview, Posts, Broadcasts, Chats, Group
@@ -389,40 +388,13 @@ builds it, and its tab shows the folder to pick under **Load unpacked** (or a
 zip to download for another computer), with Update and Rebuild for newer
 commits on `main`.
 
-**K Nextcloud.** A Nextcloud for K: the photo, video and voice messages K
-sends as links, the encrypted contacts backup and the portfolio backup. Its page in the panel does everything, so
-Nextcloud's own pages are never needed:
-
-- **Connect apps**: the server address and username to paste into K, with
-  copy buttons, and app passwords made (shown once) and revoked.
-- **Shared media**: every link an account has made, with thumbnails, and Stop
-  sharing, which K itself cannot do.
-- **K folder**: every file K has backed up (contacts and
-  portfolio backups, sent media), read live, each one downloadable, and
-  deletable one at a time (for good, not to Nextcloud's trash).
-- **Accounts**: one per person, each with its own space.
-
-The first time its switch starts it, it sets itself up (previews for
-photos, iPhone HEIC and video, public links, new accounts empty of
-Nextcloud's sample files) and makes an account called
-`kachat`. It has no port on the machine: publish it on a name of its own under
-Tunnel & domains, and that name only lets through what K uses
-(their files and share links). Nextcloud's web login and pages are not
-on the internet. Its background jobs run from the panel every five minutes.
-
-K-Desktop's live site (`https://desktop.kachat.app`) connects to it
-straight from the browser, so the app password never passes through a server
-K runs. For that, nginx sends CORS headers for exactly that origin, on
-only what the site calls (WebDAV files, the login check, revoking the app
-password, share links, thumbnails), and answers the preflight itself. Any
-other origin gets no CORS headers, and credentials (cookies) are never
-allowed: the site signs in with the app password alone.
-
-It is the official `nextcloud:stable` image with ffmpeg added for video
-thumbnails; updating checks what that tag points at now and rebuilds on it.
-Ported from [Quick Start Home](https://github.com/Shudan10/Home)'s KaChat
-Nextcloud. An install that had the earlier general-purpose Nextcloud keeps its
-files and accounts.
+**K Nextcloud** is no longer part of the panel. On an install that had it, the
+panel removes its containers and images the next time it starts, and keeps its
+data: the volumes `kaspa-node-nextcloud-data` and `kaspa-node-nextcloud-db-data`
+stay until you delete them with
+`docker volume rm kaspa-node-nextcloud-data kaspa-node-nextcloud-db-data`.
+A name it was published on stops pointing at it; the domain stays under
+Tunnel & domains.
 
 Both apps have a **Check for updates** button. Neither publishes releases, so the
 honest question is how far the branch you track has moved: the panel compares the
@@ -461,7 +433,7 @@ conf/proxies.json      proxy host definitions
 conf/mining.json       mining settings from the panel
 conf/bridge.yaml       generated stratum bridge config
 conf/bridge-ports.yml  generated compose override for stratum ports
-conf/apps.json         K-Digital-Freedom-Indexer / K Nextcloud settings from the panel
+conf/apps.json         K-Digital-Freedom-Indexer / K-Desktop / bot settings from the panel
 conf/apps-ports.yml    generated compose override for their ports
 conf/*-build.json      which upstream commit each app image was built from
 conf/cloudflare/       the tunnel: its tokens (0600) and which account it is on
@@ -482,7 +454,6 @@ bind-mounting a RocksDB database into Docker Desktop is painfully slow.
 | `cloudflared` | `cloudflare/cloudflared`  | the Cloudflare Tunnel: public names with no open port (only when Tunnel & domains is on and connected) |
 | `bridge`  | built from the release binary | stratum server for miners (only when mining is on) |
 | `kachat-app` + `kachat-db` | built from K-Digital-Freedom-Indexer | chat/posts indexer and its Postgres (only when KaChat is on) |
-| `nextcloud` + db/redis | `nextcloud:stable` + ffmpeg | K Nextcloud: media links and backups for K (only when it is on) |
 | `libretranslate` | `libretranslate/libretranslate` | translates posts for the indexer, offline (only when Translation is installed) |
 | `kachat-bot` | built from [KaChat-Bot](https://github.com/KaspaSilver/KaChat-Bot) | messages your phone when this node finds a block (only when KaChat Bot is installed) |
 
