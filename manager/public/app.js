@@ -396,12 +396,6 @@ function selectTab(name) {
         item.closest('.nav-row')?.classList.toggle('active', active);
         if (active) title = el('.label', item).textContent;
     }
-    // The System screens live in the top banner, on every page (no sidebar row).
-    for (const item of document.querySelectorAll('.sys-item')) {
-        const active = item.dataset.tab === name;
-        item.classList.toggle('active', active);
-        if (active) title = item.title;
-    }
     for (const tab of document.querySelectorAll('.tab')) {
         tab.classList.toggle('active', tab.id === `tab-${name}`);
     }
@@ -435,7 +429,28 @@ function selectTab(name) {
     if (MOBILE()) closeDrawer();
 }
 
-for (const item of document.querySelectorAll('.nav-item, .sys-item')) {
+// The System group shows named rows when the whole sidebar fits in the window, and one
+// row of icons when they would push the services list past the bottom. Measured, not a
+// fixed height: the list is longer on mainnet than on testnet, and rows come and go.
+function fitSystemGroup() {
+    const sidebar = document.querySelector('.sidebar');
+    const services = document.querySelector('.nav:not(.nav-sys)');
+    if (!sidebar || !services) return;
+    sidebar.classList.remove('sys-compact');
+    if (services.scrollHeight > services.clientHeight + 1) sidebar.classList.add('sys-compact');
+}
+if ('ResizeObserver' in window) {
+    // The sidebar follows the window height; a row or heading changes size when it is
+    // hidden or shown (network view, installed apps).
+    const fitObserver = new ResizeObserver(() => fitSystemGroup());
+    fitObserver.observe(document.querySelector('.sidebar'));
+    for (const n of document.querySelectorAll('.nav:not(.nav-sys) > *')) fitObserver.observe(n);
+} else {
+    window.addEventListener('resize', fitSystemGroup);
+}
+fitSystemGroup();
+
+for (const item of document.querySelectorAll('.nav-item')) {
     item.addEventListener('click', () => {
         selectTab(item.dataset.tab);
         // Back on Overview: the dashboard cycle (if it is on) starts again from here.
@@ -508,12 +523,9 @@ function updateCyclePill() {
     pill.hidden = !cycleEnabled();
     const screens = cycleScreens();
     const i = Math.max(0, screens.indexOf(cycleTab));
-    // A sidebar item's label, or a topbar System button's name (All logs ends every cycle);
-    // never a body-wide lookup, which found the sidebar brand for an unmatched tab (KQS-036).
-    const label =
-        document.querySelector(`.nav-item[data-tab="${cycleTab}"] .label`)?.textContent ??
-        document.querySelector(`.sys-item[data-tab="${cycleTab}"]`)?.title ??
-        cycleTab;
+    // The sidebar item's label (All logs, in the System group, ends every cycle); never a
+    // body-wide lookup, which found the sidebar brand for an unmatched tab (KQS-036).
+    const label = document.querySelector(`.nav-item[data-tab="${cycleTab}"] .label`)?.textContent ?? cycleTab;
     $('cycle-now').textContent = cycleRunning ? `Cycling: ${label} (${i + 1} of ${screens.length})` : 'Cycling paused';
     $('cycle-pause').textContent = cycleRunning ? 'Pause' : 'Resume';
 }
@@ -910,7 +922,8 @@ function applyNetworkView(net) {
 
     // Show/hide each nav row by whether its tab belongs in the testnet view.
     // A `data-testnet-only` item (the .kachat registry) shows only in the testnet view.
-    for (const row of document.querySelectorAll('.nav .nav-row')) {
+    // The System group is on both views, so it is left out.
+    for (const row of document.querySelectorAll('.nav:not(.nav-sys) .nav-row')) {
         const item = el('.nav-item', row);
         const tab = item?.dataset.tab;
         row.hidden = testnet
@@ -920,7 +933,7 @@ function applyNetworkView(net) {
             : item?.hasAttribute('data-testnet-only') ?? false;
     }
     // Hide a group heading when every row under it (up to the next heading) is hidden.
-    for (const title of document.querySelectorAll('.nav .nav-group-title')) {
+    for (const title of document.querySelectorAll('.nav:not(.nav-sys) .nav-group-title')) {
         let anyVisible = false;
         for (let n = title.nextElementSibling; n && !n.classList.contains('nav-group-title'); n = n.nextElementSibling) {
             if (n.classList.contains('nav-row') && !n.hidden) anyVisible = true;

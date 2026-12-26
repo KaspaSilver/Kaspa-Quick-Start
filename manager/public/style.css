@@ -349,6 +349,35 @@ body {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
+/* The System group: pinned between the scrolling services and the footer, and a
+   little tighter than the service rows, so the sidebar keeps its room for those. */
+.nav.nav-sys {
+    flex: 0 0 auto;
+    overflow: visible;
+    border-top: 1px solid var(--line);
+    padding: 4px 10px 8px;
+}
+.nav-sys .nav-group-title { margin: 8px 0 4px; }
+.nav-sys-list { display: flex; flex-direction: column; gap: 1px; }
+.nav-sys .nav-item { padding-block: 7px; font-size: 13.5px; }
+/* When the named rows would push the services list past the bottom of the window
+   (fitSystemGroup in app.js measures it): one row of icons, names in their tooltips.
+   The collapsed rail stays a column, as a row would not fit in it. */
+.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-group-title { display: none; }
+.sidebar.sys-compact:not(.collapsed) .nav-sys { padding: 6px 10px; }
+.sidebar.sys-compact:not(.collapsed) .nav-sys-list { flex-direction: row; justify-content: space-between; gap: 2px; }
+.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-row { flex: 1; padding-right: 0; justify-content: center; }
+.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-item {
+    position: relative;
+    flex: 0 0 auto;
+    justify-content: center;
+    padding: 9px;
+    border-radius: 10px;
+}
+.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-dot,
+.sidebar.sys-compact:not(.collapsed) .nav-sys .label { display: none; }
+.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-count { position: absolute; top: 0; right: -2px; margin: 0; }
+
 .sidebar-foot {
     border-top: 1px solid var(--line);
     padding: 12px 14px;
@@ -2782,43 +2811,9 @@ body.cycling .tab.active { animation: cycle-in 0.55s ease both; }
 .keeper-log summary { cursor: pointer; color: var(--muted); }
 .keeper-log pre { margin-top: 8px; }
 
-/* ------------------------------------------------ topbar system screens -- */
-/* All logs, Update Queue, Experimental, Global settings and Support sit in the
-   top banner on every page (they used to be the sidebar's System group). */
-
-.topbar-sys { display: flex; align-items: center; gap: 2px; margin-left: auto; }
-/* The cycle pill keeps its place in the middle when it shows. */
+/* The cycle pill sits at the right of the topbar when it shows. */
 .topbar-cycle { margin-left: auto; }
-.topbar-cycle:not([hidden]) ~ .topbar-sys { margin-left: 0; }
-
-.topbar-sys .sys-item {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 36px;
-    padding: 0 11px;
-    margin: 0;
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    color: var(--muted);
-    cursor: pointer;
-}
-.topbar-sys .sys-item:hover { background: var(--panel-2); color: var(--text); }
-.topbar-sys .sys-item.active { background: var(--panel-2); color: var(--accent); border-color: var(--line); }
-.topbar-sys .sys-item svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.topbar-sys .sys-label { font-size: 13px; font-weight: 600; white-space: nowrap; }
-.topbar-sys .nav-count { position: absolute; top: -4px; right: -4px; margin: 0; }
-
-/* Named buttons need room; when there is none, the icons alone say the same. */
-@media (max-width: 1280px) {
-    .topbar-sys .sys-label { display: none; }
-    .topbar-sys .sys-item { padding: 0 9px; }
-}
 @media (max-width: 520px) {
-    .topbar-sys { gap: 0; }
-    .topbar-sys .sys-item { padding: 0 7px; }
     #page-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 }
 
