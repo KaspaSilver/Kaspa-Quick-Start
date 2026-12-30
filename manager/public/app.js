@@ -8828,7 +8828,7 @@ $('bot-update').addEventListener('click', async () => {
 // ------------------------------------------------------------------- Arcade ---
 
 // Read-only views of Arcade's boards: the chess leaderboard the K-Digital-Freedom-Indexer replays from
-// #chess-arena and #chess-bots, and the Snake and 2048 scores from #kplay-arcade.
+// #chess-arena and #chess-bots, and the Snake, 2048 and Blocks scores from #kplay-arcade.
 const chessWhen = (ms) => {
     if (!ms) return '–';
     try {
@@ -8855,9 +8855,10 @@ const ARCADE_BOARDS = {
     ],
     snake: [{ id: 'best', label: 'Best scores', period: true }],
     2048: [{ id: 'best', label: 'Best scores', period: true }],
+    blocks: [{ id: 'best', label: 'Best scores', period: true }],
 };
 // The game on screen, and the board last picked for each, so switching game and back keeps it.
-const arcadeView = { game: 'chess', board: { chess: 'duel', snake: 'best', 2048: 'best' } };
+const arcadeView = { game: 'chess', board: { chess: 'duel', snake: 'best', 2048: 'best', blocks: 'best' } };
 // Only the latest pick's answer is drawn: a slow one for the previous pick is dropped.
 let arcadeSeq = 0;
 
@@ -8986,13 +8987,15 @@ function renderChessBots(data) {
         '</div>';
 }
 
+const ARCADE_GAME_NAMES = { snake: 'Snake', 2048: '2048', blocks: 'Blocks' };
+
 // The indexer ranks the board (best score, then the earlier game), so its order is kept.
 function renderArcade(data) {
     const err = $('arcade-error');
     err.textContent = data.error || '';
     err.hidden = !data.error;
 
-    const gameName = data.game === '2048' ? '2048' : 'Snake';
+    const gameName = ARCADE_GAME_NAMES[data.game] || 'Snake';
     const summary = $('arcade-summary');
     const box = $('arcade-board');
     if (!data.installed || data.error) {

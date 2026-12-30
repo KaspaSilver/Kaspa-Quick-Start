@@ -3785,12 +3785,15 @@ route('GET', /^\/api\/chess$/, async (req, res, match, url) => {
     sendJson(res, 200, { installed: true, running: state.running, leaderboard, tournaments, bots, period, error, botsError });
 });
 
-// Arcade boards (Snake, 2048): each address's best verified score, from the stamps in the
-// hidden #kplay-arcade room (K-Digital-Freedom-Indexer docs/KPLAY_ARCADE_LEADERBOARD.md §5). Read-only.
+// Arcade boards (Snake, 2048, Blocks): each address's best verified score, from the stamps in the
+// hidden #kplay-arcade room (K-Digital-Freedom-Indexer docs/KPLAY_ARCADE_LEADERBOARD.md §5, and
+// docs/ARCADE_BLOCKS.md for Blocks). Read-only.
+const ARCADE_GAMES = new Set(['snake', '2048', 'blocks']);
 route('GET', /^\/api\/arcade$/, async (req, res, match, url) => {
     const testnet = url.searchParams.get('net') === 'testnet';
     const origin = testnet ? CHESS_TESTNET_ORIGIN : CHESS_ORIGIN;
-    const game = url.searchParams.get('game') === '2048' ? '2048' : 'snake';
+    const asked = url.searchParams.get('game');
+    const game = ARCADE_GAMES.has(asked) ? asked : 'snake';
     const period = url.searchParams.get('period') === 'month' ? 'month' : 'all';
     const empty = { game, period, since: null, games: 0, players: [] };
     const state = await dockerctl.containerState(testnet ? 'kaspa-node-kachat-testnet' : 'kaspa-node-kachat');
@@ -3804,6 +3807,9 @@ route('GET', /^\/api\/arcade$/, async (req, res, match, url) => {
             board = { game, period, since: d.since ?? null, games: d.games ?? 0, players: d.players ?? [] };
         } else if (r.status === 404) {
             error = 'The indexer answered but not on /arcade/leaderboard. Update K-Digital-Freedom-Indexer to a build with the arcade boards.';
+        } else if (r.status === 400 && game === 'blocks') {
+            // A build from before Blocks turns the game down as unknown (INVALID_GAME).
+            error = 'This K-Digital-Freedom-Indexer has no Blocks board yet. Update it to a build with Blocks: it then checks every Blocks game sent so far, not only new ones.';
         } else {
             error = `The indexer answered ${r.status} for the arcade boards.`;
         }

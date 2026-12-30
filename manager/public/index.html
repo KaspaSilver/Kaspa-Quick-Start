@@ -1304,7 +1304,7 @@
             <button type="button" class="jump" data-goto="kachat-kaposts" data-feature="feature_kaposts"><b>Posts</b><span id="kachat-jump-kaposts">–</span><small>posts</small></button>
             <button type="button" class="jump" data-goto="kachat-broadcasts" data-feature="feature_broadcasts"><b>Public chats</b><span id="kachat-jump-bcast">–</span><small>in 30 days</small></button>
             <button type="button" class="jump" data-goto="kachat-chats" data-feature="chat_indexer"><b>Chats</b><span id="kachat-jump-chats">–</span><small id="kachat-jump-chats-sub">direct and group messages</small></button>
-            <button type="button" class="jump" data-goto="kachat-kaplay" data-feature="feature_kaplay"><b>Arcade</b><span>Boards</span><small>chess, Snake, 2048</small></button>
+            <button type="button" class="jump" data-goto="kachat-kaplay" data-feature="feature_kaplay"><b>Arcade</b><span>Boards</span><small>chess, Snake, 2048, Blocks</small></button>
             <button type="button" class="jump" data-goto="kachat-profiles" data-feature="feature_profiles"><b>Profiles</b><span>Stats</span><small>avatars, bios, links</small></button>
           </div>
         </section>
@@ -1534,7 +1534,7 @@
 
       <!--
         Arcade, the games in K, as one card. Chess: the 1v1 and tournament boards the
-        indexer replays, and the bot boards from #chess-bots. Snake and 2048: each player's best
+        indexer replays, and the bot boards from #chess-bots. Snake, 2048 and Blocks: each player's best
         verified score, from the stamps K sends to the hidden #kplay-arcade room. Read-only: the
         indexer's chess leaderboard and GET /arcade/leaderboard. Below it, the game rooms.
       -->
@@ -1543,7 +1543,7 @@
           <div class="toggle-row">
             <div class="toggle-text">
               <strong>Index Arcade</strong>
-              <span class="muted">Chess 1v1 and tournaments, games against the bots, and the Snake and 2048 scores. Off stops new games being stored; the boards keep what they have.</span>
+              <span class="muted">Chess 1v1 and tournaments, games against the bots, and the Snake, 2048 and Blocks scores. Off stops new games being stored; the boards keep what they have.</span>
             </div>
             <label class="switch"><input type="checkbox" id="kachat-tg-kaplay" aria-label="Index Arcade" data-feature="feature_kaplay" data-label="Arcade"><span class="track"></span></label>
           </div>
@@ -1560,6 +1560,7 @@
             <button type="button" class="arcade-game active" data-game="chess" role="tab" aria-selected="true">Chess</button>
             <button type="button" class="arcade-game" data-game="snake" role="tab" aria-selected="false">Snake</button>
             <button type="button" class="arcade-game" data-game="2048" role="tab" aria-selected="false">2048</button>
+            <button type="button" class="arcade-game" data-game="blocks" role="tab" aria-selected="false">Blocks</button>
           </div>
           <div class="row arcade-pickers">
             <select id="arcade-board-pick" style="width:auto" aria-label="Leaderboard"></select>
