@@ -896,6 +896,9 @@ dialog .row label { flex: 1; min-width: 110px; }
 
 /* Wide tables scroll inside their card rather than the page. */
 .scroll-x { overflow-x: auto; }
+/* Scrolls sideways when what is in it is wider than the card (on a phone), and changes
+   nothing otherwise: unlike .scroll-x, no table in it is held to 720px. */
+.swipe-x { overflow-x: auto; max-width: 100%; }
 /* Scoped to the genuinely wide tables. Applied to every table in a .scroll-x
    it also forced the ports table to 720px, which is why that one scrolled no
    matter how much its content was trimmed. */
@@ -1926,6 +1929,9 @@ details.more > summary:hover { color: var(--text); }
    taller. Nesting them in one item keeps them together. */
 .grid > .col {
     display: grid;
+    /* One track that may be narrower than what is in it: an auto track grew to its
+       widest table, which pushed the whole card past a phone's edge. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
     align-content: start;
     min-width: 0;
@@ -3398,4 +3404,22 @@ body.dag-fullscreen { overflow: hidden; }
         color: var(--danger);
         font-size: 16.5px;
     }
+}
+
+/* ------------------------------------------------------------ phone fit -- */
+/* On a phone nothing may run past the right edge: main clips sideways overflow, so
+   anything wider than the screen was simply cut off, out of reach. */
+@media (max-width: 700px) {
+    /* A card's head row (title, tag, Refresh / a filter / a search) wraps, so its
+       controls drop under the title instead of going off the edge. */
+    .node-head { flex-wrap: wrap; row-gap: 8px; }
+    .node-head h3 { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+    .node-head input, .node-head select { max-width: 100%; min-width: 0; }
+    /* A name beside its field: the field shrinks to what is left of the line, and goes
+       under the name when that is too little. A sized input (size="24") otherwise
+       kept its full width and pushed past the screen. */
+    label.inline { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+    label.inline > input,
+    label.inline > select,
+    label.inline > .pw-field { flex: 1 1 140px; width: 0; min-width: 0; }
 }

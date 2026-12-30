@@ -1167,10 +1167,12 @@
           Add a port for each group of miners. Giving slow and fast machines their
             own port lets each start at a difficulty that suits it.
           </p>
+          <div class="swipe-x">
           <table class="instances">
           <thead><tr><th>Port</th><th>Start difficulty</th><th>Publish</th><th></th></tr></thead>
           <tbody id="instances-body"></tbody>
           </table>
+          </div>
           <div class="row"><button type="button" id="instance-add" class="ghost">Add port</button></div>
           </article>
 
@@ -1571,7 +1573,7 @@
           </div>
           <p class="error" id="arcade-error" hidden></p>
           <p class="muted" id="arcade-summary"></p>
-          <div id="arcade-board"><p class="muted">Loading…</p></div>
+          <div id="arcade-board" class="swipe-x"><p class="muted">Loading…</p></div>
         </article>
 
         <!--
@@ -1631,11 +1633,11 @@
         <div class="grid">
           <article class="card">
             <h3>What people set</h3>
-            <div id="profiles-fields"><p class="muted">Loading…</p></div>
+            <div id="profiles-fields" class="swipe-x"><p class="muted">Loading…</p></div>
           </article>
           <article class="card">
             <h3>Where it comes from</h3>
-            <div id="profiles-platforms"><p class="muted">Loading…</p></div>
+            <div id="profiles-platforms" class="swipe-x"><p class="muted">Loading…</p></div>
           </article>
         </div>
         <article class="card span2">
@@ -3335,10 +3337,12 @@
               covers what the current builds use, so updates stay fast. Only the deeper
               options below it make the next update rebuild from scratch.</li>
           </ul>
+          <div class="swipe-x">
           <table class="kv-table" id="cache-usage">
             <thead><tr><th>What</th><th>Count</th><th>Size</th><th>Can be freed</th></tr></thead>
             <tbody><tr><td colspan="4" class="muted">Not read yet.</td></tr></tbody>
           </table>
+          </div>
           <div class="row">
             <button type="button" id="cache-refresh" class="ghost">Refresh</button>
             <button type="button" class="primary" data-cache-clean="smart">Clean up (keeps updates fast)</button>
@@ -3460,9 +3464,9 @@
             <div class="donate-qr" id="donate-qr"></div>
             <div class="donate-side">
               <div class="address-row">
-                <code class="addr">kaspa:qqdca4tuaq27ac58pvyqddw8mhl0jh8k8cvwg3w62tkea79a62qc57schw07m</code>
+                <code class="addr">kaspa:pp3hffyf7qqgjdxamx5l94kwnue789vt4u2x2pp0m5pykexf7vrcx2nnmll2d</code>
               </div>
-              <button type="button" class="copy-btn" data-copy="kaspa:qqdca4tuaq27ac58pvyqddw8mhl0jh8k8cvwg3w62tkea79a62qc57schw07m">Copy address</button>
+              <button type="button" class="copy-btn" data-copy="kaspa:pp3hffyf7qqgjdxamx5l94kwnue789vt4u2x2pp0m5pykexf7vrcx2nnmll2d">Copy address</button>
             </div>
           </div>
         </article>
