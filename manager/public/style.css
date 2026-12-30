@@ -962,7 +962,11 @@ table.instances td:last-child { width: 40px; text-align: right; }
 .subnav-label { margin-right: 4px; color: var(--muted); font-size: 11px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.12em; }
 /* On a phone each group is one row that swipes sideways, rather than a stack of wrapped pills. */
 @media (max-width: 700px) {
-    .subnav:has(.subnav-group) { flex-direction: column; align-items: stretch; gap: 8px; }
+    /* nowrap matters: a column that may wrap stretches each row to the widest row's own
+       width rather than the screen's, so each row scrolled inside a box wider than the
+       phone, and its last tabs (Uninstall on the Indexer) could never be swiped onto it. */
+    .subnav:has(.subnav-group) { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 8px; }
+    .subnav-group { min-width: 0; max-width: 100%; }
     .subnav-group { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
     .subnav-group::-webkit-scrollbar { display: none; }
     .subnav-group .subtab-btn, .subnav-label { flex: none; }
