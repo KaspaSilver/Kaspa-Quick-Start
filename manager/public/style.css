@@ -370,7 +370,8 @@ body {
     position: relative;
     flex: 0 0 auto;
     justify-content: center;
-    padding: 9px;
+    /* Six icons share the row: 7px round each keeps a clear gap between them. */
+    padding: 7px;
     border-radius: 10px;
 }
 .sidebar.sys-compact:not(.collapsed) .nav-sys .nav-dot,

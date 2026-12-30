@@ -92,7 +92,7 @@ running either way. To return to the regular panel:
 
 1. **System, Experimental, Back to main.** It offers to uninstall the apps only that branch
    can run, then rebuilds the panel from `main`.
-2. Or **Global settings, Update panel** with the branch set to `main`.
+2. Or **System, Updates, Update panel** with the branch set to `main`.
 3. If the panel itself will not open, re-run the installer. It rebuilds the panel from `main`
    and keeps your settings, `.env` and data:
    ```bash

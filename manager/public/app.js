@@ -412,11 +412,9 @@ function selectTab(name) {
     // A section's log streams only while it is on screen.
     syncSvcLog();
     // Read on arrival rather than polled: nothing on it changes by itself.
-    if (name === 'global') {
-        loadGlobal().catch(() => {});
-        // Updates is the first sub-tab, so its app list starts on arrival too.
-        setGlobalAppUpdates(!!$('sub-global-update')?.classList.contains('active'));
-    }
+    if (name === 'global' || name === 'updates') loadGlobal().catch(() => {});
+    // Updates (a System screen): every running app's update row, kept current while it is open.
+    setGlobalAppUpdates(name === 'updates');
     setUpdateQueueView(name === 'queue');
     if (name === 'bot') loadBot().catch(() => {});
     if (name === 'push') loadPush().catch(() => {});
@@ -476,7 +474,7 @@ const CYCLE_FADE_MS = 450;
 // Not shown: settings pages, and the Push Service and Tunnel & domains screens (owner's choice).
 // kassigner and desktop are out by request: a hardware flasher and a static web app, with
 // nothing live to glance at.
-const NOT_CYCLED = new Set(['overview', 'logs', 'experimental', 'global', 'support', 'push', 'proxy', 'kassigner', 'desktop', 'extension']);
+const NOT_CYCLED = new Set(['overview', 'logs', 'experimental', 'global', 'updates', 'support', 'push', 'proxy', 'kassigner', 'desktop', 'extension']);
 const CYCLE_SCROLL_PX_PER_S = 120;       // All logs scrolls at a pace you can follow
 let cycleRunning = false;
 let cycleTimer = null;
@@ -983,7 +981,7 @@ document.addEventListener('click', (event) => {
 // parallel *-testnet units, so both networks run side by side from one panel. The
 // choice is remembered across reloads.
 const NET_VIEW_KEY = 'kqs-network-view';
-const TESTNET_TABS = new Set(['overview', 'kaspad', 'mining', 'kachat', 'names', 'proxy', 'logs', 'global', 'experimental', 'support']);
+const TESTNET_TABS = new Set(['overview', 'kaspad', 'mining', 'kachat', 'names', 'proxy', 'logs', 'global', 'updates', 'experimental', 'support']);
 
 // Tunnel & domains state (filled by loadPublish). Declared up here because
 // applyNetworkView runs at load and re-renders it.
@@ -1190,7 +1188,6 @@ function selectSubtab(section, name) {
     if (name === 'updates') loadReleasePicker().catch(() => {});
     if (name === 'kassigner-updates') loadKassignerReleases().catch(() => {});
     if (name === 'kachat-updates' || name === 'desktop-updates') loadRefPicker(name.split('-')[0]).catch(() => {});
-    setGlobalAppUpdates(name === 'global-update');
     if (name === 'names-rules') loadNamesRules().catch(() => {});
     if (name === 'names-refunds') loadKeeper().catch(() => {});
     if (name === 'global-cache') loadDiskCache().catch(() => {});
@@ -2806,7 +2803,7 @@ function setUpdateStatus(el, state, text) {
     el.textContent = `${prefix}${text}`;
 }
 
-// --- Global settings > Updates: every running app's updates in one list ---
+// --- System > Updates: every running app's updates in one list ---
 
 /**
  * One row per app switched on in the sidebar (and shown in this network view): its build, its
@@ -2840,7 +2837,7 @@ function setGlobalAppUpdates(on) {
     globalAppKey = '';
     renderGlobalAppUpdates();
     globalAppTimer = setInterval(() => {
-        if (!$('sub-global-update')?.classList.contains('active') || !$('tab-global')?.classList.contains('active')) {
+        if (!$('tab-updates')?.classList.contains('active')) {
             return setGlobalAppUpdates(false);
         }
         renderGlobalAppUpdates();
@@ -10442,6 +10439,7 @@ document.addEventListener('click', (event) => {
 setNavHealth('logs', 'none');
 setNavHealth('queue', 'none');
 setNavHealth('global', 'none');
+setNavHealth('updates', 'none');
 setNavHealth('support', 'none');
 
 // One tile per container, all fed by a single multiplexed EventSource. Per-tile
@@ -11431,8 +11429,7 @@ function renderPanelNotice(n) {
 }
 
 $('panel-update-banner-open').addEventListener('click', () => {
-    selectTab('global');
-    selectSubtab($('tab-global'), 'global-update');
+    selectTab('updates');
     // Check the branch the banner was about, so the Updates tab shows the same answer.
     if (panelNotice?.repo && !$('global-repo').dataset.touched) $('global-repo').value = panelNotice.repo;
     if (panelNotice?.ref && !$('global-ref').dataset.touched) $('global-ref').value = panelNotice.ref;
@@ -12044,7 +12041,7 @@ async function loadExperimental(force = false) {
     $('exp-current-text').innerHTML = r.experimental
         ? `This panel runs the experimental branch <code>${escapeHtml(r.current)}</code>${
               r.title ? ` (${escapeHtml(r.title)})` : ''
-          }. Update panel (Global settings) keeps it on this branch.`
+          }. Update panel (System, Updates) keeps it on this branch.`
         : 'This panel runs <code>main</code>, the regular release everyone gets.';
     $('exp-leave').hidden = !r.experimental;
     const installed = r.apps.filter((a) => a.installed);

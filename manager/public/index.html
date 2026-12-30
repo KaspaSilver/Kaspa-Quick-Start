@@ -274,6 +274,13 @@
           </button>
         </div>
         <div class="nav-row">
+          <button class="nav-item" data-tab="updates" title="Updates">
+            <span class="nav-dot none" data-health="updates"></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 01-14.3 4.9M4 12a8 8 0 0114.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></svg>
+            <span class="label">Updates</span>
+          </button>
+        </div>
+        <div class="nav-row">
           <button class="nav-item" data-tab="experimental" title="Experimental">
             <span class="nav-dot none"></span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v6l-5 9a2 2 0 001.8 3h10.4a2 2 0 001.8-3l-5-9V3"/><path d="M7.5 15h9"/></svg>
@@ -379,7 +386,7 @@
       <div class="m-foot" data-holds="foot"></div>
     </section>
 
-    <!-- On every page when the panel's own background check (Global settings > Updates) has
+    <!-- On every page when the panel's own background check (System, Updates) has
          found a newer panel. Only the panel: nothing else is checked on its own. -->
     <div class="panel-update-banner" id="panel-update-banner" role="status" hidden>
       <span class="text">
@@ -3186,17 +3193,79 @@
 </section>
 
     <!-- ---------------------------------------------------------- support -->
+    <!-- ------------------------------------------------------------ updates -->
+    <!--
+      The panel's own update and every running app's, in one place. It used to be
+      Global settings' first sub-tab; it is a System screen of its own now.
+    -->
+    <section id="tab-updates" class="tab">
+        <div class="grid">
+        <article class="card span2">
+          <h3>Update the control panel</h3>
+          <p class="muted">
+            This updates the panel itself, not the node. It downloads the latest
+            files, rebuilds the panel image and restarts it. Your settings,
+            names and chain data are untouched, and the node keeps
+            running throughout.
+          </p>
+          <dl class="kv">
+            <div><dt>Installed</dt><dd id="global-panel-version">–</dd></div>
+            <div><dt>Install directory</dt><dd id="global-stack-dir">–</dd></div>
+          </dl>
+          <label class="inline">Source
+            <input id="global-repo" value="KaspaSilver/Kaspa-Quick-Start" size="30">
+          </label>
+          <label class="inline">Branch or tag
+            <input id="global-ref" value="main" size="16">
+          </label>
+          <div class="row">
+            <button id="global-check-btn" class="ghost">Check for update</button>
+            <!-- Plain until a check finds an update; app.js lights it then. -->
+            <button id="global-update-btn" class="ghost">Update the panel</button>
+          </div>
+          <p class="update-status" id="global-check-status">Not checked yet on this page.</p>
+          <label class="check">
+            <input type="checkbox" id="global-autocheck">
+            Check for panel updates on its own every six hours, and show a banner when one is out
+          </label>
+          <p class="hint">
+            Only the panel is checked on its own. The node, the indexer and the apps
+            are checked when you press their Check buttons.
+          </p>
+          <p class="hint">
+            The panel goes offline for a minute or two while it rebuilds. This
+            page will say so and come back on its own.
+          </p>
+          <div id="global-update-result" class="verdict" hidden></div>
+        </article>
+        <!--
+          Every app switched on in the sidebar, in one list: its build and update status, and its own
+          Check / Update buttons (pressed for you, so it behaves exactly as on the app's Updates tab).
+          Apps that are off are not listed.
+        -->
+        <article class="card span2">
+          <div class="node-head">
+            <h3>Your apps</h3>
+            <button type="button" class="ghost" id="global-apps-check-all" style="margin-left:auto">Check all</button>
+            <!-- Every app a check found an update for, into the Update Queue one after another. -->
+            <button type="button" class="primary" id="global-apps-update-all" disabled>Update all</button>
+          </div>
+          <div class="app-updates" id="global-app-updates"><p class="muted">No apps switched on.</p></div>
+          <p class="hint">Update becomes available once a check finds one, as on each app's own Updates tab. Open goes to that tab. Update all puts every app a check found an update for into the Update Queue, where they run one after another.</p>
+        </article>
+        </div>
+    </section>
+
     <section id="tab-global" class="tab">
       <nav class="subnav" aria-label="Global settings">
-        <button class="subtab-btn active" data-subtab="global-update">Updates</button>
-        <button class="subtab-btn" data-subtab="global-password">Password</button>
+        <button class="subtab-btn active" data-subtab="global-password">Password</button>
         <button class="subtab-btn" data-subtab="global-address">Address</button>
         <button class="subtab-btn" data-subtab="global-log">Panel log</button>
         <button class="subtab-btn" data-subtab="global-cache">Clear cache</button>
         <button class="subtab-btn" data-subtab="global-teardown">Remove everything</button>
       </nav>
 
-      <div id="sub-global-password" class="subtab">
+      <div id="sub-global-password" class="subtab active">
         <div class="grid">
         <article class="card span2" id="password-card">
           <h3>Admin password</h3>
@@ -3256,63 +3325,6 @@
 
       <!-- Updating takes the panel offline for a minute or two, which is not
            something to leave one scroll under a password field. -->
-      <div id="sub-global-update" class="subtab active">
-        <div class="grid">
-        <article class="card span2">
-          <h3>Update the control panel</h3>
-          <p class="muted">
-            This updates the panel itself, not the node. It downloads the latest
-            files, rebuilds the panel image and restarts it. Your settings,
-            names and chain data are untouched, and the node keeps
-            running throughout.
-          </p>
-          <dl class="kv">
-            <div><dt>Installed</dt><dd id="global-panel-version">–</dd></div>
-            <div><dt>Install directory</dt><dd id="global-stack-dir">–</dd></div>
-          </dl>
-          <label class="inline">Source
-            <input id="global-repo" value="KaspaSilver/Kaspa-Quick-Start" size="30">
-          </label>
-          <label class="inline">Branch or tag
-            <input id="global-ref" value="main" size="16">
-          </label>
-          <div class="row">
-            <button id="global-check-btn" class="ghost">Check for update</button>
-            <!-- Plain until a check finds an update; app.js lights it then. -->
-            <button id="global-update-btn" class="ghost">Update the panel</button>
-          </div>
-          <p class="update-status" id="global-check-status">Not checked yet on this page.</p>
-          <label class="check">
-            <input type="checkbox" id="global-autocheck">
-            Check for panel updates on its own every six hours, and show a banner when one is out
-          </label>
-          <p class="hint">
-            Only the panel is checked on its own. The node, the indexer and the apps
-            are checked when you press their Check buttons.
-          </p>
-          <p class="hint">
-            The panel goes offline for a minute or two while it rebuilds. This
-            page will say so and come back on its own.
-          </p>
-          <div id="global-update-result" class="verdict" hidden></div>
-        </article>
-        <!--
-          Every app switched on in the sidebar, in one list: its build and update status, and its own
-          Check / Update buttons (pressed for you, so it behaves exactly as on the app's Updates tab).
-          Apps that are off are not listed.
-        -->
-        <article class="card span2">
-          <div class="node-head">
-            <h3>Your apps</h3>
-            <button type="button" class="ghost" id="global-apps-check-all" style="margin-left:auto">Check all</button>
-            <!-- Every app a check found an update for, into the Update Queue one after another. -->
-            <button type="button" class="primary" id="global-apps-update-all" disabled>Update all</button>
-          </div>
-          <div class="app-updates" id="global-app-updates"><p class="muted">No apps switched on.</p></div>
-          <p class="hint">Update becomes available once a check finds one, as on each app's own Updates tab. Open goes to that tab. Update all puts every app a check found an update for into the Update Queue, where they run one after another.</p>
-        </article>
-        </div>
-      </div>
 
       <!-- Last, and on its own. It deletes the node, its chain data and this
            panel, and it used to sit at the bottom of the same page as the two
