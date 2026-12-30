@@ -388,7 +388,9 @@ const MOBILE = () => window.matchMedia('(max-width: 860px)').matches;
 let lockReason = 'Waiting for the node…';
 
 function selectTab(name) {
-    let title = name;
+    // The dock's list pages are the narrow layout's; on a wide screen the sidebar is.
+    if (name.startsWith('m-') && !MOBILE()) name = 'overview';
+    let title = document.getElementById(`tab-${name}`)?.dataset.title ?? name;
     for (const item of document.querySelectorAll('.nav-item')) {
         const active = item.dataset.tab === name;
         item.classList.toggle('active', active);
@@ -425,6 +427,7 @@ function selectTab(name) {
     // The machine's LAN address sits beside the title on Tunnel & domains.
     $('topbar-lan').hidden = name !== 'proxy';
     if (name === 'proxy') loadLanIp().catch(() => {});
+    markDock(name);
     // On the drawer layout, picking a destination should get out of the way.
     if (MOBILE()) closeDrawer();
 }
@@ -500,7 +503,10 @@ function cycleScreens() {
         const tab = item?.dataset.tab;
         if (!tab || NOT_CYCLED.has(tab) || out.includes(tab)) continue;
         if (!row.querySelector('input[data-service]')?.checked) continue;
-        if (row.offsetParent === null || item.classList.contains('locked')) continue;
+        // On the dock layout the rows sit on list pages that are not on screen, so only
+        // their own hiding counts there.
+        const shown = MOBILE() ? !row.hidden : row.offsetParent !== null;
+        if (!shown || item.classList.contains('locked')) continue;
         out.push(tab);
     }
     out.push('logs');
@@ -639,6 +645,92 @@ $('cycle-enabled')?.addEventListener('change', (e) => {
     else pauseCycle();
     updateCyclePill();
 });
+
+// --- the dock (narrow screens and the installed web app) ---
+
+/*
+ * Five places along the bottom: Apps, Network, Overview, System and Update Queue.
+ * Apps, Network and System are lists, and the rows in them are the sidebar's own,
+ * moved over, so the dots, switches and Install buttons the rest of the panel keeps up
+ * to date are the ones on screen. A wide screen gets them back.
+ */
+const DOCK_LISTS = { apps: 'Apps', network: 'Network', system: 'System' };
+
+/** Which dock button a page belongs under: its sidebar group, or itself. */
+function dockOf(tab) {
+    if (tab === 'overview' || tab === 'queue') return tab;
+    if (tab.startsWith('m-')) return tab.slice(2);
+    return document.querySelector(`.nav-item[data-tab="${CSS.escape(tab)}"]`)?.closest('.nav-group')?.dataset.dock ?? 'overview';
+}
+
+function markDock(tab) {
+    const dock = dockOf(tab);
+    for (const b of document.querySelectorAll('.dock-item')) b.classList.toggle('active', b.dataset.dock === dock);
+    // An app's page, opened from a list, has a way back to it.
+    const back = $('dock-back');
+    const child = !tab.startsWith('m-') && DOCK_LISTS[dock];
+    back.hidden = !child;
+    if (child) {
+        $('dock-back-label').textContent = DOCK_LISTS[dock];
+        back.dataset.to = `m-${dock}`;
+    }
+}
+
+/** The sidebar's groups on the list pages (narrow), or back in the sidebar (wide). */
+function placeNav() {
+    const mobile = MOBILE();
+    const services = document.querySelector('.nav:not(.nav-sys)');
+    const move = (node, home) => {
+        if (node && home && node.parentElement !== home) home.appendChild(node);
+    };
+    // The Mainnet/Testnet switch heads the Apps list, as it decides which apps show.
+    move($('net-view'), mobile ? document.querySelector('[data-holds="net"]') : services);
+    for (const group of document.querySelectorAll('.svc-group')) {
+        move(group, mobile ? document.querySelector(`.m-list[data-holds="${group.dataset.dock}"]`) : services);
+    }
+    move(document.querySelector('.nav-sys-list'), mobile ? document.querySelector('.m-list[data-holds="system"]') : document.querySelector('.nav-sys'));
+    move(document.querySelector('.sidebar-foot'), mobile ? document.querySelector('[data-holds="foot"]') : $('sidebar'));
+    // A list page left open when the window grows has nothing in it any more.
+    const open = document.querySelector('.tab.active')?.id?.replace(/^tab-/, '') ?? 'overview';
+    if (!mobile && open.startsWith('m-')) selectTab('overview');
+    else markDock(open);
+    if (!mobile) fitSystemGroup();
+}
+placeNav();
+// Both: some browsers skip the media query's own event when a window is resized past
+// it, and placeNav does nothing when nothing needs moving.
+window.matchMedia('(max-width: 860px)').addEventListener('change', placeNav);
+window.addEventListener('resize', placeNav);
+
+for (const b of document.querySelectorAll('.dock-item')) {
+    b.addEventListener('click', () => {
+        const to = b.dataset.dock;
+        selectTab(DOCK_LISTS[to] ? `m-${to}` : to);
+        // Back on Overview: the dashboard cycle (if it is on) starts again from here.
+        if (to === 'overview' && cycleEnabled()) startCycle();
+        window.scrollTo({ top: 0 });
+    });
+}
+$('dock-back').addEventListener('click', () => {
+    selectTab($('dock-back').dataset.to);
+    window.scrollTo({ top: 0 });
+});
+
+// A tap anywhere on a list row but its switch or Install button opens it, the arrow
+// at its end included.
+for (const list of document.querySelectorAll('.m-list')) {
+    list.addEventListener('click', (event) => {
+        if (event.target.closest('.switch, .nav-install, .nav-item')) return;
+        event.target.closest('.nav-row')?.querySelector('.nav-item')?.click();
+    });
+}
+
+// The count beside Update Queue, shown on the dock's button too.
+new MutationObserver(() => {
+    const src = $('queue-count');
+    $('dock-queue-count').textContent = src.textContent;
+    $('dock-queue-count').hidden = src.hidden;
+}).observe($('queue-count'), { attributes: true, childList: true, characterData: true, subtree: true });
 if ($('cycle-enabled')) $('cycle-enabled').checked = cycleEnabled();
 // Opened on Overview with the cycle on: start once the sidebar knows which apps are on.
 setTimeout(() => {
@@ -922,8 +1014,9 @@ function applyNetworkView(net) {
 
     // Show/hide each nav row by whether its tab belongs in the testnet view.
     // A `data-testnet-only` item (the .kachat registry) shows only in the testnet view.
-    // The System group is on both views, so it is left out.
-    for (const row of document.querySelectorAll('.nav:not(.nav-sys) .nav-row')) {
+    // The System group is on both views, so it is left out. Wherever the groups are
+    // (the sidebar, or the dock's list pages), this finds them.
+    for (const row of document.querySelectorAll('.svc-group .nav-row')) {
         const item = el('.nav-item', row);
         const tab = item?.dataset.tab;
         row.hidden = testnet
@@ -933,7 +1026,7 @@ function applyNetworkView(net) {
             : item?.hasAttribute('data-testnet-only') ?? false;
     }
     // Hide a group heading when every row under it (up to the next heading) is hidden.
-    for (const title of document.querySelectorAll('.nav:not(.nav-sys) .nav-group-title')) {
+    for (const title of document.querySelectorAll('.svc-group .nav-group-title')) {
         let anyVisible = false;
         for (let n = title.nextElementSibling; n && !n.classList.contains('nav-group-title'); n = n.nextElementSibling) {
             if (n.classList.contains('nav-row') && !n.hidden) anyVisible = true;

@@ -3175,3 +3175,223 @@ body.dag-fullscreen { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
     .rebuild-pulse, #sync-bar.moving { animation: none; }
 }
+
+/* ------------------------------------------------------------------ the dock -- */
+/*
+ * On a narrow screen (a phone, or the installed web app on one) the sidebar gives way
+ * to a dock along the bottom: Apps, Network, Overview, System and Update Queue. Apps,
+ * Network and System open a list page holding the sidebar's own rows, moved there by
+ * placeNav in app.js, not copied.
+ */
+
+/* The sidebar wraps each group so it can be moved as one; on a wide screen that
+   changes nothing about how it looks. */
+.nav-group,
+.net-view { display: flex; flex-direction: column; gap: 3px; }
+.nav-group > .nav-group-title:first-child { margin-top: 16px; }
+
+.dock, .dock-back, .m-list-page { display: none; }
+
+@media (max-width: 860px) {
+    .sidebar, .sidebar-scrim, #sidebar-open { display: none !important; }
+
+    .dock {
+        display: flex;
+        position: fixed;
+        z-index: 30;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        padding: 6px max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+        background: color-mix(in srgb, var(--bg-2) 82%, transparent);
+        -webkit-backdrop-filter: saturate(180%) blur(20px);
+        backdrop-filter: saturate(180%) blur(20px);
+        border-top: 1px solid var(--line);
+    }
+    .dock-item {
+        position: relative;
+        flex: 1 1 0;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+        padding: 4px 0 2px;
+        min-height: 50px;
+        border: 0;
+        border-radius: 10px;
+        background: none;
+        color: var(--muted);
+        font: inherit;
+        font-size: 10.5px;
+        font-weight: 600;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .dock-item svg {
+        width: 25px;
+        height: 25px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+    }
+    .dock-item span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dock-item.active { color: var(--accent); }
+    /* Not the panel's usual button fill: the colour alone says which one is open. */
+    .dock-item:hover:not(:disabled),
+    .dock-back:hover:not(:disabled) { background: none; box-shadow: none; }
+    .dock-count {
+        position: absolute;
+        top: 0;
+        left: calc(50% + 6px);
+        min-width: 18px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--accent);
+        color: var(--on-accent);
+        font-style: normal;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 18px;
+        text-align: center;
+    }
+    .dock-count[hidden] { display: none; }
+
+    /* Messages and the queue's peek float above the dock, not over it. */
+    .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
+    .queue-peek { bottom: calc(76px + env(safe-area-inset-bottom)); right: 16px; }
+
+    /* Room under every page for the dock, so the last card is never under it. */
+    main { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+
+    /* Back to the list a page was opened from. */
+    .topbar { gap: 4px; }
+    .dock-back:not([hidden]) {
+        display: inline-flex;
+        align-items: center;
+        margin-left: -8px;
+        padding: 6px 6px 6px 0;
+        border: 0;
+        background: none;
+        color: var(--accent);
+        font: inherit;
+        font-size: 16px;
+        font-weight: 600;
+        cursor: pointer;
+        flex: 0 0 auto;
+    }
+    .dock-back svg { width: 26px; height: 26px; stroke-width: 2.2; }
+
+    /* ---- the list pages: grouped rows, as in Settings on an iPhone ---- */
+    .m-list-page.active { display: block; }
+    .m-net { margin-bottom: 18px; }
+    .m-net .net-switch { margin: 0; }
+    .m-net .net-tab { padding: 9px 8px; font-size: 14px; }
+    .m-list { display: flex; flex-direction: column; gap: 18px; }
+    .m-list .nav-group {
+        gap: 0;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        overflow: hidden;
+    }
+    /* A group whose rows are all hidden on this network view goes with them. */
+    .m-list .nav-group:not(:has(.nav-row:not([hidden]))) { display: none; }
+    /* Each group's name heads its card (the Apps list has several). */
+    .m-list .nav-group > .nav-group-title:first-child { margin: 0; padding: 12px 16px 6px; }
+    .m-list .nav-row {
+        position: relative;
+        min-height: 54px;
+        padding: 0 14px 0 0;
+        gap: 10px;
+        border-radius: 0;
+        background: none;
+        box-shadow: none;
+    }
+    /* Hairlines between the rows on show, starting under the name as on iOS. */
+    .m-list .nav-row:not([hidden]) ~ .nav-row::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 58px;
+        right: 0;
+        border-top: 1px solid var(--line);
+    }
+    .m-list .nav-row.active,
+    .m-list .nav-row:hover { background: none; box-shadow: none; }
+    .m-list .nav-row:active { background: var(--panel-2); }
+    .m-list .nav-item,
+    .m-list .nav-row.active .nav-item,
+    .m-list .nav-row:hover .nav-item {
+        gap: 12px;
+        min-height: 54px;
+        padding: 0 0 0 14px;
+        border-radius: 0;
+        color: var(--text);
+        font-size: 16.5px;
+        font-weight: 500;
+    }
+    /* Each icon on a tile of the accent colour. */
+    .m-list .nav-item svg,
+    .m-list .nav-row.active .nav-item svg {
+        box-sizing: content-box;
+        width: 19px;
+        height: 19px;
+        flex: 0 0 19px;
+        padding: 6px;
+        border-radius: 8px;
+        background: var(--accent);
+        color: var(--on-accent);
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+    }
+    /* The dot moves to after the name, where it reads as that app's status. System
+       screens are not services, so have none. */
+    .m-list .nav-dot.none { display: none; }
+    .m-list .nav-dot { order: 3; width: 9px; height: 9px; flex-basis: 9px; margin-right: 2px; }
+    .m-list .nav-item .label { order: 2; }
+    /* The arrow goes last in the row, after any switch, as on iOS. Drawn by the row
+       itself, so a tap on it goes on to the row's button (app.js). */
+    .m-list .nav-row::before {
+        content: "";
+        order: 99;
+        flex: 0 0 8px;
+        width: 8px;
+        height: 8px;
+        margin: 0 2px 0 4px;
+        border-top: 2px solid var(--muted);
+        border-right: 2px solid var(--muted);
+        transform: rotate(45deg);
+        opacity: 0.6;
+    }
+    .m-list .nav-install { font-size: 13px; padding: 4px 12px; }
+    /* Update Queue has its own place in the dock. */
+    .m-list .nav-row:has([data-tab="queue"]) { display: none; }
+
+    /* Under the System list: the panel's version, and Sign out as a full-width row. */
+    .m-foot .sidebar-foot {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        margin-top: 22px;
+        padding: 0;
+        border: 0;
+    }
+    .m-foot #logout {
+        order: 3;
+        flex: 1 0 100%;
+        min-height: 50px;
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: var(--panel);
+        color: var(--danger);
+        font-size: 16.5px;
+    }
+}

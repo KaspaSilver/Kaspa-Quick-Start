@@ -110,12 +110,15 @@
         testnet deployment uses. Today this is a view filter (phase 1); the parallel
         testnet stack it is shaped for comes next.
       -->
+      <div class="net-view" id="net-view">
       <div class="net-switch" role="tablist" aria-label="Network">
         <button type="button" class="net-tab active" data-net="mainnet" role="tab" aria-selected="true">Mainnet</button>
         <button type="button" class="net-tab" data-net="testnet" role="tab" aria-selected="false">Testnet</button>
       </div>
       <p class="net-note" id="net-note" hidden>Testnet (10 or 14) runs as its own stack beside mainnet: install each service here.</p>
+      </div>
 
+      <div class="nav-group svc-group" data-group="node" data-dock="apps">
       <p class="nav-group-title">Node</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="kaspad" title="Kaspad">
@@ -128,7 +131,9 @@
           <span class="track"></span>
         </label>
       </div>
+      </div>
 
+      <div class="nav-group svc-group" data-group="mining" data-dock="apps">
       <p class="nav-group-title">Mining</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="mining" data-requires-node title="Mining">
@@ -141,7 +146,9 @@
           <span class="track"></span>
         </label>
       </div>
+      </div>
 
+      <div class="nav-group svc-group" data-group="k" data-dock="apps">
       <p class="nav-group-title">K</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="kachat" data-requires-node title="Indexer">
@@ -211,6 +218,9 @@
           <span class="track"></span>
         </label>
       </div>
+      </div>
+
+      <div class="nav-group svc-group" data-group="apps" data-dock="apps">
       <p class="nav-group-title">Apps</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="kassigner" title="KasSigner">
@@ -223,7 +233,9 @@
           <span class="track"></span>
         </label>
       </div>
+      </div>
 
+      <div class="nav-group svc-group" data-group="network" data-dock="network">
       <p class="nav-group-title">Network</p>
       <div class="nav-row">
         <button class="nav-item" data-tab="proxy" title="Tunnel &amp; domains">
@@ -236,7 +248,7 @@
           <span class="track"></span>
         </label>
       </div>
-
+      </div>
     </nav>
 
     <!--
@@ -245,7 +257,7 @@
     -->
     <nav class="nav nav-sys" aria-label="System">
       <p class="nav-group-title">System</p>
-      <div class="nav-sys-list">
+      <div class="nav-sys-list nav-group" data-group="system" data-dock="system">
         <div class="nav-row">
           <button class="nav-item" data-tab="logs" title="All logs">
             <span class="nav-dot none"></span>
@@ -293,10 +305,46 @@
 
   <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
 
+  <!--
+    A phone's way round the panel, and the installed web app's: on a narrow screen the
+    sidebar gives way to this dock along the bottom. Apps, Network and System open a list
+    page holding the sidebar's own rows (moved there, not copied, so every dot, switch and
+    Install button is still the one the rest of the panel keeps up to date).
+  -->
+  <nav class="dock" id="dock" aria-label="Sections">
+    <button type="button" class="dock-item" data-dock="apps">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>
+      <span>Apps</span>
+    </button>
+    <button type="button" class="dock-item" data-dock="network">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 010 18a15 15 0 010-18z"/></svg>
+      <span>Network</span>
+    </button>
+    <button type="button" class="dock-item active" data-dock="overview">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 001 1h12a1 1 0 001-1V9.5"/><path d="M9.5 21v-6h5v6"/></svg>
+      <span>Overview</span>
+    </button>
+    <button type="button" class="dock-item" data-dock="system">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg>
+      <span>System</span>
+    </button>
+    <button type="button" class="dock-item" data-dock="queue" aria-label="Update Queue" title="Update Queue">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h11M4 12h11M4 18h7M18 14v6M15 17l3 3 3-3"/></svg>
+      <!-- "Update Queue" in full runs past a phone's fifth of the screen. -->
+      <span>Queue</span>
+      <i class="dock-count" id="dock-queue-count" hidden>0</i>
+    </button>
+  </nav>
+
   <div class="content">
     <header class="topbar">
       <button id="sidebar-open" class="icon-button" aria-label="Open menu" title="Menu">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <!-- On the dock layout: back from an app's page to the list it was opened from. -->
+      <button id="dock-back" class="dock-back" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+        <span id="dock-back-label">Apps</span>
       </button>
       <h1 id="page-title">Dashboard</h1>
       <!-- Tunnel & domains only: the address other machines on the network reach this one at. -->
@@ -313,6 +361,23 @@
     </header>
 
     <main>
+
+    <!-- ------------------------------------------------ the dock's list pages -->
+    <!--
+      On the dock layout Apps, Network and System each open one of these, holding the
+      sidebar's own groups (moved in by placeNav in app.js, and moved back on a wide screen).
+    -->
+    <section id="tab-m-apps" class="tab m-list-page" data-title="Apps">
+      <div class="m-net" data-holds="net"></div>
+      <div class="m-list" data-holds="apps"></div>
+    </section>
+    <section id="tab-m-network" class="tab m-list-page" data-title="Network">
+      <div class="m-list" data-holds="network"></div>
+    </section>
+    <section id="tab-m-system" class="tab m-list-page" data-title="System">
+      <div class="m-list" data-holds="system"></div>
+      <div class="m-foot" data-holds="foot"></div>
+    </section>
 
     <!-- On every page when the panel's own background check (Global settings > Updates) has
          found a newer panel. Only the panel: nothing else is checked on its own. -->
