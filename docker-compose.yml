@@ -540,9 +540,10 @@ services:
         max-size: "20m"
         max-file: "3"
 
-  # Testnet-10 is mined on CPUs: kaspanet/cpuminer ("kaspa-miner", maintained by Kaspa
+  # Testnet is mined on CPUs: kaspanet/cpuminer ("kaspa-miner", maintained by Kaspa
   # core for testnets) talks straight to the testnet node's gRPC. The panel writes the
-  # reward address and thread count to .env from Mining (Testnet view).
+  # reward address and thread count to .env from Mining (Testnet view). On Testnet 14
+  # conf/mining-testnet.yml adds --mine-when-not-synced (manager/lib/cpuminer.js).
   cpuminer-testnet:
     image: kaspanet/cpuminer:${CPUMINER_VERSION:-latest}
     container_name: kaspa-node-cpuminer-testnet
@@ -550,10 +551,10 @@ services:
     restart: unless-stopped
     command:
       - --testnet
+      # A full grpc:// URL: kaspa-miner takes a bare address as an IP only, and quits on
+      # a host name such as kaspad-testnet.
       - --kaspad-address
-      - kaspad-testnet
-      - --port
-      - "16210"
+      - grpc://kaspad-testnet:16210
       - --mining-address
       - ${TESTNET_MINING_ADDRESS:-}
       - --threads

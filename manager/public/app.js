@@ -3178,6 +3178,13 @@ async function loadSettings() {
     renderChainSwitch();
 
     for (const flag of FLAGS) $(`cfg-flag-${flag}`).checked = Boolean(c.flags[flag]);
+    // Testnet 14 always runs with it (kaspad-args.js): shown ticked and fixed there, while the
+    // saved choice is kept for Testnet 10 (collectConfig sends it back unchanged).
+    const unsynced = $('cfg-flag-enableUnsyncedMining');
+    const tn14 = testnet && c.network === 'testnet-14';
+    unsynced.disabled = tn14;
+    if (tn14) unsynced.checked = true;
+    $('cfg-unsynced-tn14').hidden = !tn14;
     renderUnsafeRpcNotice();
 
     $('cfg-loglevel').value = c.tuning.logLevel;
@@ -3251,6 +3258,8 @@ const lines = (id) =>
 function collectConfig() {
     const flags = {};
     for (const flag of FLAGS) flags[flag] = $(`cfg-flag-${flag}`).checked;
+    // Fixed on for Testnet 14 (loadSettings): keep what was saved, for Testnet 10.
+    if ($('cfg-flag-enableUnsyncedMining').disabled) flags.enableUnsyncedMining = Boolean(currentConfig?.flags?.enableUnsyncedMining);
     return {
         network: $('cfg-network').value,
         // Owned by the Ports card, which applies immediately; pass the current
@@ -3433,7 +3442,11 @@ const miningQuery = () => (networkView === 'testnet' ? '?net=testnet' : '');
 
 // ---- Testnet: the CPU miner card ----
 async function loadCpuMiner() {
-    const r = await api('/api/cpuminer');
+    // The miner mines whichever chain the testnet node is on.
+    const [r, node] = await Promise.all([api('/api/cpuminer'), api('/api/config-testnet').catch(() => null)]);
+    const tn14 = node?.config?.network === 'testnet-14';
+    $('cpuminer-chain').textContent = tn14 ? 'Testnet 14' : 'Testnet 10';
+    $('cpuminer-tn14').hidden = !tn14;
     const s = r.state ?? {};
     const tag = $('cpuminer-state');
     tag.textContent = !s.installed ? 'not installed' : s.running ? 'mining' : 'stopped';

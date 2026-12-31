@@ -3,6 +3,7 @@ import { pinnedNodeVersion, renderTestnetPortsOverride, unsupportedOptions, writ
 import * as updater from './updater.js';
 import * as lifecycle from './lifecycle.js';
 import { loadAppsConfig } from './apps.js';
+import { writeChainOverride } from './cpuminer.js';
 
 /**
  * Which chain the one testnet node runs: testnet-10 or testnet-14 (TESTNETS).
@@ -16,8 +17,12 @@ import { loadAppsConfig } from './apps.js';
  * The testnet indexer, its Usernames server and a testnet bot are built around testnet-10
  * and keep that chain's data, so they run only while the node is on it: switching away asks
  * for them to be stopped first, and they cannot be started on testnet-14. Mining (the
- * bridge ships in the same release, the CPU miner talks gRPC) runs on either.
+ * bridge ships in the same release, the CPU miner talks gRPC) runs on either; on testnet-14
+ * it mines before the node counts itself synced (cpuminer.js writeChainOverride), and a
+ * switch restarts whichever testnet miner is running so it takes the new chain's command.
  */
+
+const TESTNET_MINERS = ['cpuminer-testnet', 'mining-testnet'];
 
 const TN10_ONLY = ['kachat-testnet', 'kachat-domains-testnet'];
 
@@ -115,6 +120,7 @@ export async function switchChain(network, onLine = () => {}) {
         saveTestnetNodeConfig(c);
         const args = writeTestnetArgsFile(c);
         renderTestnetPortsOverride(c);
+        writeChainOverride(c.network);
         return args;
     };
     onLine(`kaspad (testnet) arguments: ${put(cfg).join(' ')}`);
@@ -136,6 +142,14 @@ export async function switchChain(network, onLine = () => {}) {
             onLine(`The testnet node stays on ${chainLabel(before.network)}.`);
         }
         throw err;
+    }
+    // A miner keeps the command it was started with: restart a running one on the new chain's.
+    for (const key of TESTNET_MINERS) {
+        if (!(await lifecycle.status(key).catch(() => null))?.running) continue;
+        const label = lifecycle.unitFor(key)?.label ?? key;
+        onLine(`Restarting ${label} on ${chainLabel(network)}.`);
+        // The node has moved either way; a miner that does not come back says so on its own.
+        await lifecycle.setRunning(key, true, onLine).catch((e) => onLine(`${label} did not restart: ${e.message} Switch it off and on under Mining.`));
     }
     onLine(
         network === 'testnet-10'

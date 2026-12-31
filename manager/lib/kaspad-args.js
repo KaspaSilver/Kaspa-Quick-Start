@@ -113,7 +113,9 @@ export function buildArgs(cfg, siblings = {}) {
     if (f.perfMetrics) args.push('--perf-metrics');
     if (f.disableUpnp) args.push('--disable-upnp');
     if (f.noDnsSeed) args.push('--nodnsseed');
-    if (f.enableUnsyncedMining) args.push('--enable-unsynced-mining');
+    // Always on Testnet 14: it is thinly mined, so its miners mine before the node counts
+    // itself synced (cpuminer.js writeChainOverride), and the node must take those blocks.
+    if (f.enableUnsyncedMining || cfg.network === 'testnet-14') args.push('--enable-unsynced-mining');
     if (f.sanity) args.push('--sanity');
     if (f.noLogFiles) args.push('--nologfiles');
 

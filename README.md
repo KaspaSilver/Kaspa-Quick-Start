@@ -215,6 +215,9 @@ builds of its own, `vX.Y.Z-tn14.N`, and Updates only offers those). Each chain
 keeps its own data in the volume, so switching back picks up where it left off.
 Testnet 14 uses P2P `16811` and the same RPC ports as Testnet 10. The testnet
 indexer, Usernames and a testnet bot run on Testnet 10 only; mining works on both.
+Testnet 14 has few miners, so its node often counts itself behind: there the CPU
+miner and the testnet bridge start without waiting for sync, and the node runs with
+`--enable-unsynced-mining` to take their blocks (`conf/mining-testnet.yml`).
 
 A fresh install binds only P2P and the wRPC-JSON channel the panel speaks, and
 publishes nothing at all. Each row carries two independent switches, and both

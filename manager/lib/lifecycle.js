@@ -194,22 +194,13 @@ export const UNITS = {
         prepare: async (onLine, { starting = false } = {}) => {
             const cfg = cpuminer.loadConfig();
             cpuminer.writeEnv(cfg);
+            cpuminer.writeChainOverride();
             // Installing only creates the container; the address is needed to mine, and is
             // set on the Mining tab, which opens once it is installed.
             if (!starting) return;
             const { errors } = cpuminer.validate(cfg);
             if (errors.length) throw new Error(`Set the testnet reward address and threads under Mining first. ${errors.join(' ')}`);
-            // The miner needs the testnet node's gRPC listener; make sure it is on.
-            const args = writeTestnetArgsFile(loadTestnetNodeConfig());
-            if (args.changed && (await containerState('kaspa-node-kaspad-testnet')).running) {
-                onLine?.("Turning on the testnet node's gRPC listener for the miner (recreating the testnet node).");
-                renderTestnetPortsOverride(loadTestnetNodeConfig());
-                await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
-                    onLine,
-                    profile: 'testnet',
-                    timeoutMs: 10 * 60_000,
-                });
-            }
+            await refreshTestnetNodeForMining(onLine);
             onLine?.(`Mining to ${cfg.address} with ${cfg.threads} thread${cfg.threads === 1 ? '' : 's'}.`);
         },
         data: 'nothing: the rewards are on the testnet chain, at your address',
@@ -224,9 +215,11 @@ export const UNITS = {
         volumes: ['kaspa-node-bridge-testnet-data'],
         images: [],
         buildable: ['bridge-testnet'],
-        prepare: (onLine) => {
+        prepare: async (onLine, { starting = false } = {}) => {
             onLine?.('Writing the testnet mining config (pointed at the testnet node).');
             writeTestnetBridgeFiles(loadBridgeConfig());
+            cpuminer.writeChainOverride();
+            if (starting) await refreshTestnetNodeForMining(onLine);
         },
         data: "the testnet bridge's own share and block records",
     },
@@ -248,6 +241,24 @@ UNITS.kassigner = {
 };
 
 export const unitFor = (key) => UNITS[key] ?? null;
+
+/**
+ * Before a testnet miner starts: the node's args written afresh, and the node recreated if
+ * they changed. Mining needs its gRPC listener, and on Testnet 14 --enable-unsynced-mining
+ * (kaspad-args.js), which a node set up before that was added does not have yet.
+ */
+async function refreshTestnetNodeForMining(onLine) {
+    const args = writeTestnetArgsFile(loadTestnetNodeConfig());
+    if (args.changed && (await containerState('kaspa-node-kaspad-testnet')).running) {
+        onLine?.("Updating the testnet node's settings for mining (recreating the testnet node).");
+        renderTestnetPortsOverride(loadTestnetNodeConfig());
+        await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
+            onLine,
+            profile: 'testnet',
+            timeoutMs: 10 * 60_000,
+        });
+    }
+}
 
 /**
  * A unit that is not a compose service but still installs, switches and uninstalls like one

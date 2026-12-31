@@ -643,6 +643,10 @@
               <input type="checkbox" id="cfg-flag-enableUnsyncedMining"> Accept submitted blocks while unsynced
               <span class="pill warn">testing</span>
             </label>
+            <p class="hint" id="cfg-unsynced-tn14" hidden>
+              Always on for Testnet 14: it has few miners, so mining there starts before the node
+              counts itself synced.
+            </p>
             <label class="check"><input type="checkbox" id="cfg-flag-sanity"> Extra sanity checks</label>
             <label class="check"><input type="checkbox" id="cfg-flag-noLogFiles"> Do not write log files</label>
             <p class="hint">
@@ -897,16 +901,20 @@
       </nav>
 
       <div id="sub-mining-overview" class="subtab active">
-        <!-- Testnet-10 is mined on CPUs (kaspanet/cpuminer), not ASICs. -->
+        <!-- Testnet is mined on CPUs (kaspanet/cpuminer), not ASICs: Testnet 10 or 14, whichever the node is on. -->
         <article class="card span2" id="cpuminer-card" data-testnet-only>
           <div class="node-head">
-            <h3>CPU miner (testnet-10)</h3>
+            <h3>CPU miner (<span id="cpuminer-chain">testnet</span>)</h3>
             <span id="cpuminer-state" class="tag">off</span>
           </div>
           <p class="muted">
             Testnet is mined with your CPU, not an ASIC. The miner (Kaspa's own
             <code>kaspanet/cpuminer</code>) talks straight to this machine's testnet node and pays
             the rewards to your testnet address. Its switch in the sidebar starts and stops it.
+          </p>
+          <p class="hint" id="cpuminer-tn14" hidden>
+            Testnet 14 is new and has few miners, so the node often counts itself behind. Here
+            the miner starts without waiting for it to sync, and the node takes its blocks.
           </p>
           <div class="grid stats">
             <div class="stat"><span id="cpuminer-hashrate">–</span><small>hashrate</small></div>

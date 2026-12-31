@@ -229,7 +229,8 @@ export const docker = (args, opts) => run('docker', args, opts);
 function composeFiles() {
     const files = ['-f', COMPOSE_FILE];
     if (fs.existsSync(PORTS_OVERRIDE)) files.push('-f', PORTS_OVERRIDE);
-    for (const name of ['bridge-ports.yml', 'apps-ports.yml', 'ports-testnet.yml', 'bridge-ports-testnet.yml']) {
+    // mining-testnet.yml: the testnet miners' Testnet 14 commands (cpuminer.js writeChainOverride).
+    for (const name of ['bridge-ports.yml', 'apps-ports.yml', 'ports-testnet.yml', 'bridge-ports-testnet.yml', 'mining-testnet.yml']) {
         const override = path.join(CONF_DIR, name);
         if (fs.existsSync(override)) files.push('-f', override);
     }
