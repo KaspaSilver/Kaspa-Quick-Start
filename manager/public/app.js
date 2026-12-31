@@ -444,26 +444,6 @@ function selectTab(name) {
     if (MOBILE()) closeDrawer();
 }
 
-// The System group shows named rows when the whole sidebar fits in the window, and one
-// row of icons when they would push the services list past the bottom. Measured, not a
-// fixed height: the list is longer on mainnet than on testnet, and rows come and go.
-function fitSystemGroup() {
-    const sidebar = document.querySelector('.sidebar');
-    const services = document.querySelector('.nav:not(.nav-sys)');
-    if (!sidebar || !services) return;
-    sidebar.classList.remove('sys-compact');
-    if (services.scrollHeight > services.clientHeight + 1) sidebar.classList.add('sys-compact');
-}
-if ('ResizeObserver' in window) {
-    // The sidebar follows the window height; a row or heading changes size when it is
-    // hidden or shown (network view, installed apps).
-    const fitObserver = new ResizeObserver(() => fitSystemGroup());
-    fitObserver.observe(document.querySelector('.sidebar'));
-    for (const n of document.querySelectorAll('.nav:not(.nav-sys) > *')) fitObserver.observe(n);
-} else {
-    window.addEventListener('resize', fitSystemGroup);
-}
-fitSystemGroup();
 
 for (const item of document.querySelectorAll('.nav-item')) {
     item.addEventListener('click', () => {
@@ -706,7 +686,6 @@ function placeNav() {
     const open = document.querySelector('.tab.active')?.id?.replace(/^tab-/, '') ?? 'overview';
     if (!mobile && open.startsWith('m-')) selectTab('overview');
     else markDock(open);
-    if (!mobile) fitSystemGroup();
 }
 placeNav();
 // Both: some browsers skip the media query's own event when a window is resized past

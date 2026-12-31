@@ -160,7 +160,16 @@ body {
     height: 100vh;
     height: 100dvh;
     z-index: 30;
+    /* One scroll for the whole sidebar: services and System alike, each as its named row.
+       The head and the foot stay put (sticky, below). */
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    /* The solid colour under the sticky head and foot, so the rows scroll under them unseen. */
+    --sidebar-floor: var(--bg-2);
 }
+/* In a scrolling column a flex child would otherwise shrink to fit instead of scrolling. */
+.sidebar > * { flex-shrink: 0; }
 /* Width is intentionally not transitioned: animating the width of a flex item
    relayouts the whole content column every frame, which stutters on the
    table-heavy Mining tab. The drawer below animates `transform` instead, which
@@ -190,6 +199,10 @@ body {
     gap: 8px;
     padding: 16px 14px;
     min-height: 64px;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--sidebar-floor);
 }
 
 .brand {
@@ -240,8 +253,8 @@ body {
 }
 
 .nav {
-    flex: 1;
-    overflow-y: auto;
+    /* The sidebar scrolls as a whole, so the list takes its full height and does not scroll itself. */
+    flex: 0 0 auto;
     padding: 6px 10px 16px;
     display: flex;
     flex-direction: column;
@@ -368,8 +381,7 @@ body {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
-/* The System group: pinned between the scrolling services and the footer, spaced
-   like the service rows above it. */
+/* The System group: under the services in the same scroll, spaced like the rows above it. */
 .nav.nav-sys {
     flex: 0 0 auto;
     overflow: visible;
@@ -378,24 +390,6 @@ body {
 }
 .nav-sys .nav-group-title { margin: 10px 0 5px; }
 .nav-sys-list { display: flex; flex-direction: column; gap: 3px; }
-/* When the named rows would push the services list past the bottom of the window
-   (fitSystemGroup in app.js measures it): one row of icons, names in their tooltips.
-   The collapsed rail stays a column, as a row would not fit in it. */
-.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-group-title { display: none; }
-.sidebar.sys-compact:not(.collapsed) .nav-sys { padding: 6px 10px; }
-.sidebar.sys-compact:not(.collapsed) .nav-sys-list { flex-direction: row; justify-content: space-between; gap: 2px; }
-.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-row { flex: 1; padding-right: 0; justify-content: center; }
-.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-item {
-    position: relative;
-    flex: 0 0 auto;
-    justify-content: center;
-    /* Six icons share the row: 7px round each keeps a clear gap between them. */
-    padding: 7px;
-    border-radius: 10px;
-}
-.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-dot,
-.sidebar.sys-compact:not(.collapsed) .nav-sys .label { display: none; }
-.sidebar.sys-compact:not(.collapsed) .nav-sys .nav-count { position: absolute; top: 0; right: -2px; margin: 0; }
 
 .sidebar-foot {
     border-top: 1px solid var(--line);
@@ -2225,6 +2219,15 @@ ul.plain li { margin: 8px 0; color: var(--muted); font-size: 13.5px; }
 @media (max-width: 860px) {
     .sidebar { background: var(--bg-2); }
 }
+/* In the sidebar (not the phone's More page, which has its own) the foot sits at the bottom
+   whatever is scrolled, over the rows. */
+.sidebar > .sidebar-foot {
+    margin-top: auto;
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    background: var(--sidebar-floor);
+}
 
 .nav-row.active .nav-item svg { color: var(--accent); filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent-glow) 55%, transparent)); }
 .sidebar-head .mark { filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent-glow) 55%, transparent)); }
@@ -2241,7 +2244,7 @@ ul.plain li { margin: 8px 0; color: var(--muted); font-size: 13.5px; }
 
 @media (prefers-color-scheme: light) {
     .card { background: var(--panel); box-shadow: 0 1px 2px rgba(12, 26, 28, 0.06), 0 10px 30px -24px rgba(12, 26, 28, 0.35); }
-    .sidebar { background: var(--panel); }
+    .sidebar { background: var(--panel); --sidebar-floor: var(--panel); }
 }
 
 .danger-zone h3 { color: var(--danger); }
