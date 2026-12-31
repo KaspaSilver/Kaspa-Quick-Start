@@ -30,9 +30,20 @@ export function rpcFor(chain) {
 
 /** The release a node on `chain` should run: what it is pinned to if that fits, else the newest that does. */
 async function releaseFor(chain, onLine) {
-    const pinned = pinnedNodeVersion(readEnvFile(), { testnet: chain });
-    if (updater.releaseFits(pinned, chain)) return pinned;
-    const { latest } = await updater.checkLatest({ testnet: chain, chain });
+    const env = readEnvFile();
+    // What .env itself pins, never the compose file's built-in default: with nothing pinned, a
+    // fresh node goes on the newest build for its chain.
+    const pinned = String((chain === 'testnet-14' ? env.KASPAD_TESTNET14_VERSION : env.KASPAD_TESTNET_VERSION || env.KASPAD_VERSION) || '').trim();
+    if (pinned && updater.releaseFits(pinned, chain)) return pinned;
+    let latest;
+    try {
+        ({ latest } = await updater.checkLatest({ testnet: chain, chain }));
+    } catch (err) {
+        // GitHub out of reach: the build this panel knows, rather than no install at all.
+        const fallback = pinnedNodeVersion({}, { testnet: chain });
+        onLine?.(`Could not ask GitHub for the newest ${chainLabel(chain)} build (${err.message}); using ${fallback}.`);
+        return fallback;
+    }
     onLine?.(
         updater.releaseChain(latest)
             ? `${chainLabel(chain)} runs kaspad builds of its own: using ${latest}.`

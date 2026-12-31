@@ -247,7 +247,10 @@ else
     # right set of profiles. This is what guarantees the panel (and every other
     # service, present or future) is actually stopped and removed.
     say "Removing all Kaspa Quick Start containers"
+    # And the panel's short-lived backup helpers (manager/lib/backup.js names them kqs-backup-*),
+    # which mount the data volumes and would keep them from being removed.
     ids="$( { d ps -aq --filter 'name=^kaspa-node-' 2>/dev/null; \
+              d ps -aq --filter 'name=^kqs-backup-' 2>/dev/null; \
               d ps -aq --filter 'label=com.docker.compose.project=kaspa-node' 2>/dev/null; } \
             | sort -u )" || ids=""
     if [ -n "$ids" ]; then
@@ -314,8 +317,18 @@ else
                    printf '%s\n' $STACK_VOLUMES; } | sort -u )" || vols=""
         for volume in $vols; do
             d volume inspect "$volume" >/dev/null 2>&1 || continue
-            d volume rm -f "$volume" >/dev/null 2>&1 && ok "removed volume $volume" || true
+            if d volume rm -f "$volume" >/dev/null 2>&1; then
+                ok "removed volume $volume"
+            else
+                # Most often still mounted by a container outside this stack.
+                warn "could not remove volume $volume (is another container using it?)"
+                VOLUMES_LEFT="${VOLUMES_LEFT:+$VOLUMES_LEFT }$volume"
+            fi
         done
+        if [ -n "${VOLUMES_LEFT:-}" ]; then
+            warn "Remove what is left by hand once nothing uses it:"
+            warn "    $DOCKER_SUDO docker volume rm $VOLUMES_LEFT"
+        fi
     fi
 
     say "Removing the network"
@@ -383,7 +396,10 @@ if [ "$(uname -s)" = Linux ] && grep -qE '"userland-proxy"[[:space:]]*:[[:space:
     warn "To undo it, delete those lines and run: sudo systemctl restart docker"
 fi
 
-if [ "$KEEP_DATA" = "1" ]; then
+if [ "$KEEP_DATA" != "1" ] && [ -n "${VOLUMES_LEFT:-}" ]; then
+    printf '\n%sDone, with data left.%s The containers, images and network are gone, but these volumes\n' "$YLW$B" "$R"
+    printf 'could not be removed (see above): %s. Only Docker itself was left installed.\n\n' "$VOLUMES_LEFT"
+elif [ "$KEEP_DATA" = "1" ]; then
     printf '\n%sDone.%s The containers, images and network are gone; your synced chain,\n' "$GRN$B" "$R"
     printf 'app data and %s were kept. Reinstall any time and it picks up where it left off.\n\n' "$STACK_DIR"
 elif [ -d "$STACK_DIR" ]; then

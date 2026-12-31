@@ -1135,6 +1135,7 @@ function applyTestnetChain(chain, { refresh = true } = {}) {
         /* the choice just won't persist */
     }
     if (!refresh || !changed) return;
+    clearTestnetCards();
     // Re-renders the buttons, the nav and the shared rows for the chain now shown.
     applyNetworkView(networkView);
     if (networkView === 'testnet') refreshKaspadForView();
@@ -1193,6 +1194,10 @@ function refreshKaspadForView() {
     $('update-status').className = 'update-status';
     $('update-status').textContent = 'Not checked yet.';
     $('release-notes').hidden = true;
+    // The release list is the other node's builds too: read again for this one.
+    $('release-pick').dataset.chain = '';
+    $('install-release').disabled = true;
+    if (activeSubtab('kaspad') === 'updates') loadReleasePicker().catch(() => {});
 }
 
 // Sub-tabs marked data-mainnet-only (CSS hides them in the Testnet view) must not
@@ -2746,7 +2751,7 @@ function renderPorts(s) {
     // The switch shows intent; the node's own reading catches up a few seconds
     // later. When it matches -- or the grace window lapses -- the hold is done.
     const effective = (key, axis, serverOn) => {
-        const id = `${networkView}:${key}:${axis}`;
+        const id = `${logView()}:${key}:${axis}`;
         const held = pendingPorts.get(id);
         if (!held) return serverOn;
         if (held.value === serverOn || now > held.until) {
@@ -2823,7 +2828,7 @@ $('ports-body').addEventListener('change', async (event) => {
     // node restarts with the change. renderPorts clears the hold once the node
     // reports the same value, or after this grace window if it never takes.
     // The Testnet view drives the testnet node only; mainnet is never touched from it.
-    const hold = `${networkView}:${key}:${axis}`;
+    const hold = `${logView()}:${key}:${axis}`;
     pendingPorts.set(hold, { value, until: Date.now() + 60_000 });
     event.target.disabled = true;
     try {
@@ -2857,12 +2862,23 @@ document.addEventListener('click', async (event) => {
 });
 
 // The same three actions as the sidebar switch, so the same overlay.
+// In the Testnet view the card is the testnet node on screen (Testnet 10 or 14), never mainnet's.
 for (const button of document.querySelectorAll('[data-node]')) {
     button.addEventListener('click', async () => {
         const action = button.dataset.node;
+        const unit = networkView === 'testnet' ? effectiveService('node') : null;
+        const which = unit ? `the ${chainName(testnetChainView)} node` : 'the node';
+        // Stopping part-way through the UTXO index rebuild throws it away, as the sidebar's Stop says.
+        if (action !== 'start' && indexRebuildShown) {
+            const proceed = await askConfirm(
+                `${which[0].toUpperCase()}${which.slice(1)} is rebuilding its UTXO index. The rebuild is only kept once it finishes, ` +
+                    `so ${action === 'restart' ? 'restarting' : 'stopping'} the node now starts it over from the beginning.\n\n${action === 'restart' ? 'Restart' : 'Stop'} it anyway?`,
+            );
+            if (!proceed) return;
+        }
         await queueAction({
-            title: `${ACTION_VERBS[action] ?? action} the node`,
-            request: (headers) => api(`/api/node/${action}`, { method: 'POST', headers }),
+            title: `${ACTION_VERBS[action] ?? action} ${which}`,
+            request: (headers) => api(unit ? `/api/services/${unit}/${action}` : `/api/node/${action}`, { method: 'POST', headers }),
         });
     });
 }
@@ -3085,8 +3101,8 @@ $('check-update').addEventListener('click', async () => {
     // The answer is about the node that was on screen when asked; after a switch it would
     // let Update act on the other one.
     const view = networkView;
+    const chain = testnetChainView;
     try {
-        const chain = testnetChainView;
         const r = await api(`/api/update/check${view === 'testnet' ? '?net=testnet' : ''}`);
         if (networkView !== view || (view === 'testnet' && testnetChainView !== chain)) return;
         latestRelease = r;
@@ -3107,7 +3123,7 @@ $('check-update').addEventListener('click', async () => {
             $('release-notes-body').textContent = r.notes;
         }
     } catch (e) {
-        if (networkView === view) setUpdateStatus(status, 'error', e.message);
+        if (networkView === view && (view !== 'testnet' || testnetChainView === chain)) setUpdateStatus(status, 'error', e.message);
     }
 });
 
@@ -3169,17 +3185,22 @@ const testnetTag = () => `(${testnetChainView})`;
 
 async function loadReleasePicker({ force = false } = {}) {
     const select = $('release-pick');
+    const view = networkView;
+    const chain = view === 'testnet' ? testnetChainView : null;
+    // Nothing to install until the list for the node on screen is in.
+    $('install-release').disabled = true;
     try {
-        const view = networkView;
         const { releases: all } = await api(`/api/update/releases${force ? '?force=1' : ''}`);
+        // Switched meanwhile: this list is the other node's.
+        if (networkView !== view || (view === 'testnet' && testnetChainView !== chain)) return 0;
         // Only the builds for the chain this node is on: Testnet 14 has its own (-tn14), and
         // they run nothing else (updater.releaseFits).
-        const chain = view === 'testnet' ? testnetChainView : null;
         const own = chain === 'testnet-14' ? 'testnet-14' : null;
         const releases = all.filter((r) => (r.chain ?? null) === own);
         const stable = releases.filter((r) => !r.prerelease);
         const pre = releases.filter((r) => r.prerelease);
         const opts = (list) => list.map((r) => `<option value="${escapeHtml(r.tag)}">${escapeHtml(r.tag)}</option>`).join('');
+        select.dataset.chain = chain ?? 'mainnet';
         select.innerHTML =
             '<option value="">newest release</option>' +
             (stable.length ? `<optgroup label="Releases">${opts(stable)}</optgroup>` : '') +
@@ -3213,10 +3234,17 @@ $('releases-scan').addEventListener('click', async () => {
 $('install-release').addEventListener('click', async () => {
     const version = $('release-pick').value;
     if (!version) return;
+    // The list is for the node it was read for; after a switch it is reloaded before it is used.
+    const chain = networkView === 'testnet' ? testnetChainView : 'mainnet';
+    if ($('release-pick').dataset.chain !== chain) {
+        loadReleasePicker().catch(() => {});
+        return toast('The release list was for the other node. It is reloaded: pick again.', 'bad');
+    }
+    const which = chain === 'mainnet' ? 'kaspad' : `the ${chainName(chain)} kaspad`;
     const running = latestRelease?.current;
     if (
         !await askConfirm(
-            `Install kaspad ${version}?\n\n` +
+            `Install ${which} ${version}?\n\n` +
                 (running ? `You are running ${running}. ` : '') +
                 `The node stops for a moment while it is built. ${updateDataNote(running, version)}`,
         )
@@ -3225,7 +3253,12 @@ $('install-release').addEventListener('click', async () => {
     }
     await queueAction({
         title: `Installing ${networkView === 'testnet' ? `the ${chainName(testnetChainView)} kaspad` : 'kaspad'} ${version}`,
-        request: (headers) => api('/api/update/apply', { method: 'POST', body: { version, testnet: networkView === 'testnet' }, headers }),
+        request: (headers) =>
+            api('/api/update/apply', {
+                method: 'POST',
+                body: { version, testnet: chain !== 'mainnet', ...(chain !== 'mainnet' ? { chain } : {}) },
+                headers,
+            }),
     });
 });
 
@@ -3248,10 +3281,11 @@ const FLAGS = [
 
 async function loadSettings() {
     const testnet = networkView === 'testnet';
+    const chain = testnetChainView;
     const r = await api(testnet ? '/api/config-testnet' : '/api/config');
     // The other node's settings, after a switch: kept, Save would send them to this one.
     if ((networkView === 'testnet') !== testnet) return;
-    if (testnet && r.chain && r.chain !== testnetChainView) return;
+    if (testnet && (testnetChainView !== chain || (r.chain && r.chain !== chain))) return;
     currentConfig = r.config;
     const c = r.config;
 
@@ -3508,6 +3542,9 @@ async function loadCpuMiner() {
     const chain = testnetChainView;
     const r = await api('/api/cpuminer');
     if (networkView !== 'testnet' || testnetChainView !== chain || (r.chain && r.chain !== chain)) return;
+    const fresh = cpuminerDrawn !== chain;
+    cpuminerDrawn = chain;
+    $('cpuminer-save').disabled = false;
     const tn14 = chain === 'testnet-14';
     $('cpuminer-title').textContent = `CPU miner (${chainName(chain)})`;
     $('cpuminer-tn14').hidden = !tn14;
@@ -3524,9 +3561,9 @@ async function loadCpuMiner() {
     note.textContent = !r.config.address
         ? 'Set your testnet reward address and save, then switch the miner on in the sidebar.'
         : `Waiting for the ${chainName(chain)} node to finish syncing; the miner starts hashing once it has.`;
-    // Never overwrite what someone is typing.
-    if (document.activeElement !== $('cpuminer-address')) $('cpuminer-address').value = r.config.address;
-    if (document.activeElement !== $('cpuminer-threads')) $('cpuminer-threads').value = r.config.threads;
+    // Never overwrite what someone is typing (unless it was typed for the other testnet).
+    if (fresh || document.activeElement !== $('cpuminer-address')) $('cpuminer-address').value = r.config.address;
+    if (fresh || document.activeElement !== $('cpuminer-threads')) $('cpuminer-threads').value = r.config.threads;
     $('cpuminer-threads').max = r.cpus;
     $('cpuminer-cores').textContent = `of ${r.cpus} cores`;
     const last = $('cpuminer-last');
@@ -3538,12 +3575,48 @@ async function loadCpuMiner() {
 const fmtSompi = (s) => (Number(s || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
 let twalletAddress = null;
 let twalletChain = 'testnet';
+// The testnet each card shows now (null while it loads): its buttons act on that chain alone.
+let twalletDrawn = null;
+let cpuminerDrawn = null;
+
+/** Clears both cards after a switch, so nothing of the other testnet's is left to act on. */
+function clearTestnetCards() {
+    twalletAddress = null;
+    twalletDrawn = null;
+    cpuminerDrawn = null;
+    twalletChain = chainName(testnetChainView);
+    $('twallet-title').textContent = `Testnet wallet (${twalletChain})`;
+    $('twallet-body').hidden = true;
+    $('twallet-empty').hidden = true;
+    $('twallet-key').hidden = true;
+    $('twallet-key').innerHTML = '';
+    $('twallet-result').hidden = true;
+    $('twallet-to').value = '';
+    $('twallet-amount').value = '';
+    delete $('twallet-amount').dataset.max;
+    $('twallet-state').textContent = 'loading';
+    $('twallet-state').className = 'tag';
+    $('twallet-note').hidden = true;
+    $('cpuminer-title').textContent = `CPU miner (${twalletChain})`;
+    $('cpuminer-address').value = '';
+    $('cpuminer-threads').value = '';
+    $('cpuminer-save').disabled = true;
+}
+
+/** The chain a card's button may act on: the one it shows, if that is still the one on screen. */
+function drawnChain(drawn, resultId) {
+    if (drawn && drawn === testnetChainView && networkView === 'testnet') return drawn;
+    if (resultId) kResult(resultId, 'Still loading this testnet. Try again in a moment.', true);
+    else toast('Still loading this testnet. Try again in a moment.', 'bad');
+    return null;
+}
 
 async function loadTestnetWallet() {
     const chain = testnetChainView;
     const r = await api('/api/testnet-wallet');
     // An answer about the other testnet, after its button was picked.
     if (networkView !== 'testnet' || testnetChainView !== chain || (r.network && r.network !== chain)) return;
+    twalletDrawn = chain;
     $('twallet-title').textContent = `Testnet wallet (${r.label})`;
     twalletChain = r.label;
     $('twallet-empty-chain').textContent = r.label;
@@ -3585,10 +3658,12 @@ async function loadTestnetWallet() {
 
 $('twallet-create')?.addEventListener('click', async () => {
     const button = $('twallet-create');
+    const chain = drawnChain(twalletDrawn);
+    if (!chain) return;
     button.disabled = true;
     $('twallet-error').hidden = true;
     try {
-        await api('/api/testnet-wallet', { method: 'POST' });
+        await api(`/api/testnet-wallet?chain=${chain}`, { method: 'POST' });
         await loadTestnetWallet();
     } catch (e) {
         $('twallet-error').textContent = e.message;
@@ -3599,14 +3674,18 @@ $('twallet-create')?.addEventListener('click', async () => {
 });
 
 $('twallet-use-miner')?.addEventListener('click', async () => {
-    if (!twalletAddress) return;
+    // The address and the miner must be the same testnet's.
+    if (!twalletAddress || !drawnChain(twalletDrawn) || cpuminerDrawn !== twalletDrawn) return;
     $('cpuminer-address').value = twalletAddress;
     $('cpuminer-save').click();
     $('cpuminer-card').scrollIntoView({ block: 'start', behavior: 'smooth' });
 });
 
 $('twallet-max')?.addEventListener('click', async () => {
-    const r = await api('/api/testnet-wallet').catch(() => null);
+    const chain = drawnChain(twalletDrawn, 'twallet-result');
+    if (!chain) return;
+    const r = await api(`/api/testnet-wallet?chain=${chain}`).catch(() => null);
+    if (testnetChainView !== chain) return;
     // A rough figure for the field; the send itself works the exact fee out.
     if (r?.balance) $('twallet-amount').value = String(Math.max(0, (r.balance.spendable - 300_000) / 1e8));
     $('twallet-amount').dataset.max = '1';
@@ -3619,12 +3698,14 @@ $('twallet-send')?.addEventListener('click', async () => {
     const max = $('twallet-amount').dataset.max === '1';
     if (!to || (!amount && !max)) return kResult('twallet-result', 'Fill in the address to send to and the amount.', true);
     const what = max ? 'everything that can be spent' : `${amount} KAS`;
-    if (!(await askConfirm(`Send ${what}?\nTo ${to}\n\nOn ${twalletChain}. A send cannot be taken back.`))) return;
+    const chain = drawnChain(twalletDrawn, 'twallet-result');
+    if (!chain) return;
+    if (!(await askConfirm(`Send ${what}?\nTo ${to}\n\nOn ${chainName(chain)}. A send cannot be taken back.`))) return;
     const button = $('twallet-send');
     button.disabled = true;
     kResult('twallet-result', 'Signing and sending...');
     try {
-        const r = await api('/api/testnet-wallet/send', { method: 'POST', body: { to, amount, max } });
+        const r = await api(`/api/testnet-wallet/send?chain=${chain}`, { method: 'POST', body: { to, amount, max } });
         kResult('twallet-result', `Sent ${fmtSompi(r.sent)} KAS (fee ${fmtSompi(r.fee)} KAS). Transaction ${r.txid}`);
         $('twallet-amount').value = '';
         delete $('twallet-amount').dataset.max;
@@ -3642,11 +3723,14 @@ $('twallet-export')?.addEventListener('click', async () => {
         box.hidden = true;
         return;
     }
+    const chain = drawnChain(twalletDrawn, 'twallet-result');
+    if (!chain) return;
     // The password again, as for the bot wallets (audit #34): a session alone does not hand out a key.
     const current = await askPassword('Show the private key?\nAnyone who sees it can spend this address. Use it to import the address into another Kaspa wallet. Enter the panel password to show it.');
     if (current === null) return;
     try {
-        const r = await api('/api/testnet-wallet/export', { method: 'POST', body: { current } });
+        const r = await api(`/api/testnet-wallet/export?chain=${chain}`, { method: 'POST', body: { current } });
+        if (testnetChainView !== chain) return;
         box.innerHTML = `Private key: <code>${escapeHtml(r.privateKey)}</code> <button type="button" class="ghost mini" data-copy="${escapeHtml(r.privateKey)}">Copy</button>`;
         box.hidden = false;
     } catch (e) {
@@ -3655,10 +3739,12 @@ $('twallet-export')?.addEventListener('click', async () => {
 });
 
 $('twallet-forget')?.addEventListener('click', async () => {
-    const label = twalletChain;
+    const chain = drawnChain(twalletDrawn, 'twallet-result');
+    if (!chain) return;
+    const label = chainName(chain);
     if (!(await askConfirm(`Forget this ${label} address?\nIts key is deleted from this machine. Whatever is on it stays on the chain, and can only be reached again with a copy of the private key. This cannot be undone.`))) return;
     try {
-        await api('/api/testnet-wallet', { method: 'DELETE', body: { confirm: 'forget' } });
+        await api(`/api/testnet-wallet?chain=${chain}`, { method: 'DELETE', body: { confirm: 'forget' } });
         $('twallet-result').hidden = true;
         await loadTestnetWallet();
     } catch (e) {
@@ -3667,10 +3753,12 @@ $('twallet-forget')?.addEventListener('click', async () => {
 });
 
 $('cpuminer-save')?.addEventListener('click', async () => {
+    const chain = drawnChain(cpuminerDrawn);
+    if (!chain) return;
     const body = { address: $('cpuminer-address').value.trim(), threads: Number($('cpuminer-threads').value) };
     $('cpuminer-save').disabled = true;
     try {
-        const r = await api('/api/cpuminer', { method: 'PUT', body });
+        const r = await api(`/api/cpuminer?chain=${chain}`, { method: 'PUT', body });
         toast(r.jobId ? 'Saved. Restarting the miner with the new settings.' : 'Saved.');
         await loadCpuMiner();
     } catch (e) {
@@ -8455,6 +8543,8 @@ function renderServiceRow(key, state) {
     if (tn10Only) {
         button.hidden = true;
         if (label) label.hidden = true;
+        // Not "on" here: Update all and the overview cycle read the switches.
+        if (input) input.checked = false;
         setNavHealth(state?.tab ?? key, 'absent');
         return;
     }

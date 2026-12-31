@@ -419,7 +419,8 @@ function run(base, posixArgs, winArgs, { onLine = () => {}, onDone = () => {} } 
 // someone else's admin password is typed into UAC, the script runs as that admin, and
 // its own default would be the admin's profile, not this user's.
 const runInstall = ({ port, ...handlers } = {}) => {
-  const p = Number(port) > 0 ? String(Number(port)) : null;
+  // Only a whole number from 1 to 65535 is passed on; anything else leaves the port to install.sh.
+  const p = /^\d{1,5}$/.test(String(port ?? '').trim()) && Number(port) >= 1 && Number(port) <= 65535 ? String(Number(port)) : null;
   return run('install', p ? ['--gui-port', p] : [],
     ['-Yes', ...(p ? ['-GuiPort', p] : []), '-Dir', stackDir()], handlers);
 };

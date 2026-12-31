@@ -306,7 +306,9 @@ export async function syncGrpc(onLine = () => {}) {
 
     if (mode() === 'connected') {
         const { t, token } = connected();
-        await cf.putIngress(token, t.accountId, t.tunnelId, ingressFor(loadDomains()));
+        // In the domains lock: putIngress reads the tunnel's routes and writes them back, and a
+        // name added or removed meanwhile would be undone by the copy it read (or come back).
+        await withDomains(() => cf.putIngress(token, t.accountId, t.tunnelId, ingressFor(loadDomains())));
         for (const name of names.filter((n) => !before.includes(n))) {
             onLine(`${name}: its tunnel route now goes to the gRPC listener over HTTP/2.`);
         }

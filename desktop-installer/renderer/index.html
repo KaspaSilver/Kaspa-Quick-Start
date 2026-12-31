@@ -74,7 +74,7 @@
     <div id="idle">
       <p class="intro">This installs Docker if it is not already present, downloads the Kaspa Quick Start stack, and starts the control panel. You will be asked for your password once so it can install what it needs.</p>
       <label class="portrow">Control panel port <input id="port" type="number" min="1" max="65535" value="8420"></label>
-      <div class="porthint">Change this if port 8420 is already used by another app on this machine.</div>
+      <div class="porthint" id="porthint">Change this if port 8420 is already used by another app on this machine.</div>
       <button id="install" class="primary">Install</button>
       <button id="uninstall" class="danger">Uninstall</button>
     </div>

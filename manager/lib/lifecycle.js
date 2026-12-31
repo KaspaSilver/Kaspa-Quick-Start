@@ -307,7 +307,12 @@ async function removeTestnetChainData(spec, { onLine, removed, left }) {
         return;
     }
     if (!empty) {
-        onLine(`Keeping ${TESTNET_DATA_VOLUME}: it still holds another testnet chain (kept for the ${twin.label} node).`);
+        onLine(
+            (await present('container', twin.container))
+                ? `Keeping ${TESTNET_DATA_VOLUME}: it still holds the ${twin.label} chain, for the ${twin.label} node.`
+                : `Keeping ${TESTNET_DATA_VOLUME}: it still holds a ${twin.label} chain from before, though no ${twin.label} node is installed. ` +
+                      `Installing that node picks it up again; uninstalling it then (without keeping data) deletes it.`,
+        );
         return;
     }
     if (await present('container', twin.container)) return;
@@ -528,7 +533,14 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
         onLine(`Keeping ${unit.volumes.length} volume${unit.volumes.length === 1 ? '' : 's'}: ${unit.data}.`);
     } else if (unit.removeData) {
         // Its data is part of a volume it shares (a testnet chain's folder): only that part goes.
-        await unit.removeData({ onLine, removed, left });
+        // Never under a container that is still there: the volume itself could not be removed
+        // while in use, but a folder in it can, and kaspad's database would go from under it.
+        if (left.containers.length) {
+            onLine(`Keeping ${unit.data}: ${left.containers.join(', ')} could not be removed, and may still be using it. Uninstall again to finish.`);
+            left.volumes.push(...unit.volumes);
+        } else {
+            await unit.removeData({ onLine, removed, left });
+        }
     } else {
         for (const volume of unit.volumes) {
             // Never created (installed, never started) is already gone, not a failure.

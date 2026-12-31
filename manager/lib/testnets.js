@@ -96,7 +96,7 @@ const SPECS = {
 };
 
 /** A testnet chain's names and files. Anything that is not one is Testnet 10. */
-export const testnetSpec = (chain) => SPECS[chain] ?? SPECS['testnet-10'];
+export const testnetSpec = (chain) => (Object.hasOwn(SPECS, String(chain)) ? SPECS[chain] : SPECS['testnet-10']);
 
 /** Whether `value` names a testnet chain. */
 export const isTestnetChain = (value) => Object.hasOwn(SPECS, String(value));

@@ -215,13 +215,13 @@ let sending = null;
  */
 export async function send({ to, amount, max = false, chain } = {}) {
     if (sending) throw fail('A send is already on its way. Wait for it to finish.', 409);
-    sending = doSend({ to, amount, max }).finally(() => {
+    sending = doSend({ to, amount, max, chain }).finally(() => {
         sending = null;
     });
     return sending;
 }
 
-async function doSend({ to, amount, max }) {
+async function doSend({ to, amount, max, chain }) {
     const network = chainParam(chain);
     const w = walletFor(network);
     if (!w) throw fail(`Create a ${label(network)} address first.`, 404);
@@ -254,7 +254,14 @@ async function doSend({ to, amount, max }) {
         inputs: inputs.map((u) => ({ txid: u.txid, index: u.index, sequence: 0, sigOpCount: 1, amount: u.amount, script: u.script })),
         outputs,
     });
-    const feeFor = (inputs, outputs) => Math.ceil(K.minimumFee(build(inputs, outputs)) * 1.1);
+    // For picking coins: the fee on compute mass, before the outputs' values are known.
+    const computeFee = (inputs, outputs) => Math.ceil(K.minimumFee(build(inputs, outputs)) * 1.1);
+    // The fee the mempool asks for the finished transaction: on the heaviest of its masses, the
+    // KIP-9 storage mass of its outputs included, so a send with small change is not underpaid.
+    const feeFor = (inputs, outputs) => {
+        const storage = K.storageMass(inputs.map((u) => u.amount), outputs.map((o) => o.value));
+        return Math.ceil(Math.max(K.minimumFee(build(inputs, outputs)), storage * K.RELAY_FEE_PER_GRAM) * 1.1);
+    };
 
     let chosen;
     let outputs;
@@ -263,7 +270,12 @@ async function doSend({ to, amount, max }) {
         // Everything (up to MAX_INPUTS of the largest coins) to one output.
         chosen = utxos.slice(0, MAX_INPUTS);
         const total = chosen.reduce((s, u) => s + u.amount, 0);
-        fee = feeFor(chosen, [{ value: 1, script: toScript }]);
+        fee = computeFee(chosen, [{ value: 1, script: toScript }]);
+        for (let i = 0; i < 8 && total > fee; i++) {
+            const need = feeFor(chosen, [{ value: total - fee, script: toScript }]);
+            if (need <= fee) break;
+            fee = need;
+        }
         if (total <= fee) throw fail(`The balance (${kas(total)} KAS) does not cover the fee (${kas(fee)} KAS).`, 409);
         outputs = [{ value: total - fee, script: toScript }];
     } else {
@@ -273,7 +285,7 @@ async function doSend({ to, amount, max }) {
             if (chosen.length >= MAX_INPUTS) break;
             chosen.push(u);
             total += u.amount;
-            fee = feeFor(chosen, [{ value: want, script: toScript }, { value: 1, script: ownScript }]);
+            fee = computeFee(chosen, [{ value: want, script: toScript }, { value: 1, script: ownScript }]);
             if (total >= want + fee) break;
         }
         if (total < want + fee) {
@@ -285,9 +297,29 @@ async function doSend({ to, amount, max }) {
                 409,
             );
         }
-        const change = total - want - fee;
-        outputs = [{ value: want, script: toScript }];
-        if (change > 0) outputs.push({ value: change, script: ownScript });
+        // The fee again, on the real outputs: the change's storage mass can raise it.
+        let change = total - want - fee;
+        outputs = null;
+        for (let i = 0; i < 8 && !outputs; i++) {
+            const outs = [{ value: want, script: toScript }, ...(change > 0 ? [{ value: change, script: ownScript }] : [])];
+            const need = feeFor(chosen, outs);
+            if (need <= fee) outputs = outs;
+            else {
+                fee = need;
+                change = total - want - fee;
+                if (change < 0) break;
+            }
+        }
+        if (!outputs) {
+            // Change whose own storage mass costs more than it holds: none, and what is left is fee.
+            const bare = feeFor(chosen, [{ value: want, script: toScript }]);
+            if (total - want < bare) {
+                throw fail(`Not enough to send ${kas(want)} KAS plus the ${kas(bare)} KAS fee: ${kas(r.balance.spendable)} KAS can be spent.`, 409);
+            }
+            fee = total - want;
+            change = 0;
+            outputs = [{ value: want, script: toScript }];
+        }
         // A small change output costs a lot of storage mass (KIP-9): give it to the fee instead.
         const tooHeavy = (outs) => K.storageMass(chosen.map((u) => u.amount), outs.map((o) => o.value)) > STORAGE_MASS_LIMIT;
         if (change > 0 && tooHeavy(outputs) && !tooHeavy([outputs[0]]) && change < SOMPI) {

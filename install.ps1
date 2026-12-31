@@ -794,6 +794,10 @@ if (-not $Version) {
 }
 Ok "kaspad $Version"
 
+# Again, right before .env is read and written: the GUI port check and the GitHub lookup above
+# can take a while, and a link planted meanwhile would have this (elevated) run write through
+# it. install.sh does the same in write_env.
+Assert-NoReparsePoint
 $existingHash   = Read-EnvValue $envFile 'ADMIN_PASSWORD_HASH'
 $existingSecret = Read-EnvValue $envFile 'SESSION_SECRET'
 if (-not $existingSecret) { $existingSecret = New-RandomHex 32 }
@@ -852,6 +856,7 @@ Invoke-Compose build manager
 
 function Write-PasswordHash {
     param([string] $Hash)
+    Assert-NoReparsePoint
     $lines = [System.IO.File]::ReadAllLines($envFile) | Where-Object { $_ -notmatch '^ADMIN_PASSWORD_HASH=' }
     Write-TextFile $envFile (($lines + "ADMIN_PASSWORD_HASH=$Hash") -join "`n")
 }

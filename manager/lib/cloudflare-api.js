@@ -79,8 +79,15 @@ export async function call(token, method, path, body) {
  * cryptic failure at the first publish.
  */
 export async function listZones(token) {
-    const zones = await call(token, 'GET', '/zones?per_page=50&status=active');
-    return (zones ?? []).map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id, accountName: z.account?.name }));
+    // Paged: an account with more than one page of domains has the rest on the next ones.
+    const PER_PAGE = 50;
+    const zones = [];
+    for (let page = 1; page <= 40; page++) {
+        const batch = (await call(token, 'GET', `/zones?per_page=${PER_PAGE}&page=${page}&status=active`)) ?? [];
+        zones.push(...batch);
+        if (batch.length < PER_PAGE) break;
+    }
+    return zones.map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id, accountName: z.account?.name }));
 }
 
 /** A tunnel by id, or null when it is gone (deleted in the dashboard, or another account's). */

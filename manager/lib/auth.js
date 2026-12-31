@@ -325,11 +325,21 @@ export async function verifyPasswordAsync(password) {
 // let ~50 wrong tries a minute, spread over 10 addresses, fill it for good, and the owner got
 // "Busy checking other sign-ins" with the right password. Each client now waits behind its
 // own earlier tries only, so a guesser's many parallel requests still go one at a time, and
-// a stranger's queue is never the owner's.
+// a stranger's queue is never the owner's. Two limits keep many clients at once in check: an
+// IPv6 /48 is locked as a whole past PER_NETWORK_FAILS (its 65,536 /64s are not 65,536 fresh
+// allowances), and a client with no wrong answers on record gets a check slot of its own, so
+// guessers filling the shared ones cannot hold the owner's right password back.
 const PER_CLIENT_FAILS = 5;
+// An IPv6 /48 (a whole site, or a tunnel broker's free allocation) holds 65,536 /64s, each its
+// own client above: past this many wrong answers a minute from one /48, all of it is locked too.
+// Higher than one client's, since a carrier may put many people in one /48.
+const PER_NETWORK_FAILS = 20;
 const GLOBAL_SLOW_AFTER = 30;
 const LOCK_MS = 60_000;
 const MAX_CONCURRENT = 2;
+// One more check at a time for a caller with no wrong answers on record (nor its /48), so a crowd
+// of guessers filling the two slots above cannot keep the owner's right password waiting.
+const RESERVED_FOR_CLEAN = 1;
 const THROTTLE_FILE = path.join(CONF_DIR, 'login-throttle.json');
 const failures = new Map(); // client -> { count, first, lockedUntil }
 let globalFails = { count: 0, first: 0 };
@@ -417,23 +427,40 @@ function saveLocks(now = Date.now()) {
     }
 }
 
-/** Seconds to wait before this client may try again, or 0. */
+/** The /48 an IPv6 client key (throttleKey's a:b:c:d::/64) sits in, or null for IPv4. */
+export function networkKey(key) {
+    return String(key).endsWith('::/64') ? `${String(key).split(':').slice(0, 3).join(':')}::/48` : null;
+}
+
+/** Seconds to wait before this client may try again, or 0. Its /48's lock counts too. */
 export function loginBlockedFor(key, now = Date.now()) {
-    const until = failures.get(key)?.lockedUntil || 0;
+    const net = networkKey(key);
+    const until = Math.max(failures.get(key)?.lockedUntil || 0, (net && failures.get(net)?.lockedUntil) || 0);
     return until > now ? Math.ceil((until - now) / 1000) : 0;
 }
 
-/** Records a wrong password; returns how long to hold the answer back (ms). */
-export function recordLoginFailure(key, now = Date.now()) {
+/** Counts a wrong answer against `key`; true when that locks it. */
+function countFailure(key, limit, now) {
     const f = failures.get(key) || { count: 0, first: now, lockedUntil: 0 };
     if (now - f.first > LOCK_MS) Object.assign(f, { count: 0, first: now });
     f.count += 1;
     let locked = false;
-    if (f.count >= PER_CLIENT_FAILS) {
+    if (f.count >= limit) {
         Object.assign(f, { lockedUntil: now + LOCK_MS, count: 0, first: now });
         locked = true;
     }
     failures.set(key, f);
+    return locked;
+}
+
+/** No wrong answers on record for this client or its /48. */
+const cleanClient = (key) => !failures.has(key) && !(networkKey(key) && failures.has(networkKey(key)));
+
+/** Records a wrong password; returns how long to hold the answer back (ms). */
+export function recordLoginFailure(key, now = Date.now()) {
+    let locked = countFailure(key, PER_CLIENT_FAILS, now);
+    const net = networkKey(key);
+    if (net && countFailure(net, PER_NETWORK_FAILS, now)) locked = true;
     if (now - globalFails.first > LOCK_MS) globalFails = { count: 0, first: now };
     globalFails.count += 1;
     // Forget stale clients so the map cannot grow without bound.
@@ -478,8 +505,9 @@ export async function withLoginSlot(fn, key = '*') {
     // One check at a time per client as well, so what one check finds (a wrong answer, a lock)
     // is recorded before that client's next one starts.
     const mine = key !== '*';
+    const limit = MAX_CONCURRENT + (mine && cleanClient(key) ? RESERVED_FOR_CLEAN : 0);
     const deadline = Date.now() + 5000;
-    while (inFlight >= MAX_CONCURRENT || (mine && checking.has(key))) {
+    while (inFlight >= limit || (mine && checking.has(key))) {
         if (Date.now() > deadline) return null;
         await sleep(50);
     }

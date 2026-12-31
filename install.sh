@@ -1012,10 +1012,26 @@ port_held_by_our_manager() {
         | grep -E "^kaspa-node-manager " | grep -qE ":${1}->"
 }
 
+# The panel port, whether from --gui-port, KASPA_GUI_PORT or .env, is a number from 1 to 65535
+# before anything uses it: as a grep pattern and in $(( )) arithmetic, which would run a
+# command written into it (bash evaluates array subscripts there), and in compose's port list.
+check_gui_port() {
+    case "$GUI_PORT" in
+        ''|*[!0-9]*) die "The panel port must be a number from 1 to 65535, not '$GUI_PORT'. Re-run with --gui-port <port>." ;;
+    esac
+    # Leading zeros would read as octal in $(( )); a long string is never a port.
+    if [ "${#GUI_PORT}" -gt 5 ] || [ "$((10#$GUI_PORT))" -lt 1 ] || [ "$((10#$GUI_PORT))" -gt 65535 ]; then
+        die "The panel port must be a number from 1 to 65535, not '$GUI_PORT'. Re-run with --gui-port <port>."
+    fi
+    GUI_PORT="$((10#$GUI_PORT))"
+}
+
 resolve_gui_port() {
+    check_gui_port
     if port_held_by_our_manager "$GUI_PORT"; then return 0; fi
     port_in_use "$GUI_PORT" || return 0
     local original="$GUI_PORT" p="$GUI_PORT" max=$((GUI_PORT + 100))
+    [ "$max" -le 65535 ] || max=65535
     while [ "$p" -le "$max" ]; do
         if ! port_in_use "$p"; then
             GUI_PORT="$p"

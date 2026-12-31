@@ -1211,12 +1211,20 @@ route('POST', /^\/api\/ports-testnet\/(p2p|grpc|borsh|json)$/, async (req, res, 
     const job = startJob(`${spec.label} ${before.name} (${before.port})`, async (onLine) => {
         for (const change of changes) onLine(change);
         renderTestnetPortsOverride(cfg);
-        const state = await lifecycle.status(spec.nodeUnit).catch(() => null);
-        if (state?.running) {
-            onLine(`Recreating the ${spec.label} node with the new ports.`);
-            await lifecycle.setRunning(spec.nodeUnit, true, onLine);
+        const recreate = async (line) => {
+            const state = await lifecycle.status(spec.nodeUnit).catch(() => null);
+            if (state?.running) {
+                line(`Recreating the ${spec.label} node with the new ports.`);
+                await lifecycle.setRunning(spec.nodeUnit, true, line);
+            } else {
+                line(`The ${spec.label} node is not running; the ports apply when it starts.`);
+            }
+        };
+        // As for its settings (and mainnet's): recreating it mid-rebuild would throw the rebuild away.
+        if (await rebuildingIndex(spec.container)) {
+            holdUntilRebuilt(spec.container, `Apply the ${spec.label} node ports saved during the UTXO index rebuild`, recreate, onLine);
         } else {
-            onLine(`The ${spec.label} node is not running; the ports apply when it starts.`);
+            await recreate(onLine);
         }
     });
     sendJson(res, 202, { ok: true, jobId: job.id, changes });
@@ -4540,18 +4548,23 @@ route('POST', /^\/api\/kachat-testnet\/update$/, async (req, res) => {
     sendJson(res, 202, { ok: true, jobId: job.id });
 });
 
-route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, match) => {
+route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop|restart)$/, async (req, res, match) => {
     const unit = lifecycle.unitFor(match[1]);
     if (!unit) return fail(res, 404, 'No such service.');
 
-    const running = match[2] === 'start';
+    // Restart: stop, then start (the Kaspad card's Restart for a testnet node, whose own unit
+    // this is; mainnet's node has /api/node/restart).
+    const restart = match[2] === 'restart';
+    const running = match[2] !== 'stop';
+    if (restart && unit.runnable === false) return fail(res, 409, `${unit.label} has nothing to restart.`);
     // Before the installed check: an older version's Stop removed the proxy's containers, and
     // queueProxyState's `up -d` creates them again (audit #2).
-    if (match[1] === 'proxy') return queueProxyState(res, running);
+    if (match[1] === 'proxy' && !restart) return queueProxyState(res, running);
     const state = await lifecycle.status(match[1]);
     if (!state.installed) return fail(res, 409, `${unit.label} is not installed yet.`);
 
-    const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
+    const job = startJob(`${restart ? 'Restart' : running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
+        if (restart) await lifecycle.setRunning(match[1], false, onLine);
         await lifecycle.setRunning(match[1], running, onLine);
     });
     sendJson(res, 202, { ok: true, jobId: job.id });

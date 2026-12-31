@@ -9,12 +9,24 @@ function show(view) {
   for (const v of VIEWS) $(v).style.display = v === view ? 'block' : 'none';
 }
 
+// A whole number from 1 to 65535: the box's min and max are not checked when it is read, and
+// 99999 or 1.5 would only fail minutes later, after the build.
+const validPort = (v) => /^\d{1,5}$/.test(String(v).trim()) && Number(v) >= 1 && Number(v) <= 65535;
+const PORT_HINT = 'Change this if port 8420 is already used by another app on this machine.';
+
 function beginInstall() {
-  mode = 'install';
-  requestedPort = Number($('port').value) > 0 ? Number($('port').value) : 8420;
   // The box left at its default sends no port, so a reinstall keeps the one the panel
   // may have moved to (install.sh reads it from .env) instead of forcing 8420 back.
   const changed = $('port').value !== $('port').defaultValue;
+  if (changed && !validPort($('port').value)) {
+    show('idle');
+    $('porthint').textContent = 'The port must be a whole number from 1 to 65535.';
+    $('port').focus();
+    return;
+  }
+  $('porthint').textContent = PORT_HINT;
+  mode = 'install';
+  requestedPort = changed ? Number($('port').value) : 8420;
   $('step').textContent = 'Starting up';
   $('log').textContent = '';
   $('dockernote').style.display = 'none';

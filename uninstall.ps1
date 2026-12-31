@@ -108,6 +108,8 @@ $Keep = $KeepData.IsPresent -and -not $DeleteData.IsPresent
 function Say  { param($m) Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   { param($m) Write-Host "  ok $m" -ForegroundColor Green }
 function Warn { param($m) Write-Host "warn $m" -ForegroundColor Yellow }
+# Volumes the data removal could not delete; the closing message says so instead of "all gone".
+$script:VolumesLeft = @()
 
 function Confirm-Step {
     param([string] $Question)
@@ -262,6 +264,9 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Say 'Removing all Kaspa Quick Start containers'
     $ids = @()
     $ids += & docker ps -aq --filter 'name=^kaspa-node-' 2>$null
+    # And the panel's short-lived backup helpers (manager/lib/backup.js names them kqs-backup-*),
+    # which mount the data volumes and would keep them from being removed.
+    $ids += & docker ps -aq --filter 'name=^kqs-backup-' 2>$null
     $ids += & docker ps -aq --filter 'label=com.docker.compose.project=kaspa-node' 2>$null
     $ids = $ids | Where-Object { $_ } | Sort-Object -Unique
     if ($ids.Count -gt 0) {
@@ -332,6 +337,15 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
             if ($LASTEXITCODE -ne 0) { continue }
             & docker volume rm -f $volume 2>&1 | Out-Null
             if ($LASTEXITCODE -eq 0) { Ok "removed volume $volume" }
+            else {
+                # Most often still mounted by a container outside this stack.
+                Warn "could not remove volume $volume (is another container using it?)"
+                $script:VolumesLeft += $volume
+            }
+        }
+        if ($script:VolumesLeft.Count -gt 0) {
+            Warn 'Remove what is left by hand once nothing uses it:'
+            Warn "    docker volume rm $($script:VolumesLeft -join ' ')"
         }
     }
 
@@ -390,7 +404,10 @@ if (Test-Path -LiteralPath $StackDir) {
 Unlock-StackDir
 
 Write-Host ''
-if ($Keep) {
+if (-not $Keep -and $script:VolumesLeft.Count -gt 0) {
+    Write-Host 'Done, with data left. The containers, images and network are gone, but these volumes' -ForegroundColor Yellow
+    Write-Host "could not be removed (see above): $($script:VolumesLeft -join ', '). Only Docker Desktop was left installed." -ForegroundColor Yellow
+} elseif ($Keep) {
     Write-Host 'Done. The containers, images and network are gone; your synced chain,' -ForegroundColor Green
     Write-Host "app data and $StackDir were kept. Reinstall any time and it picks up where it left off." -ForegroundColor Green
 } elseif (Test-Path -LiteralPath $StackDir) {
