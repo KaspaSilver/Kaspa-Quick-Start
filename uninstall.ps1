@@ -10,9 +10,10 @@
     (including the synced blockchain), and the install directory. A later
     reinstall starts clean and re-syncs the chain from scratch (that takes hours).
 
-    Want a reinstall to be instant instead? Pass -KeepData: it keeps the synced
+    Want a reinstall without the re-sync? Pass -KeepData: it keeps the synced
     chain, the app data volumes and the install directory, so a reinstall
-    re-adopts them and the node is already synced.
+    re-adopts them and the node is already synced. The images still go either
+    way, so a reinstall builds or downloads them again.
 
     Docker Desktop itself is deliberately never touched - it is shared
     machine-wide, and removing it would take every unrelated container, image
@@ -80,13 +81,27 @@ if ($OutDir) {
     } catch {
         exit 1
     }
+    # The uninstall that follows in this process is the desktop app's (see Stop-Uninstall).
+    $global:KqsDesktopRun = $true
     return
 }
 
 $ErrorActionPreference = 'Continue'
 
+# How a failure ends this. exit ends the PowerShell process, which is right when it runs
+# from a file, or for the desktop app (its process exists only for this run, and its
+# finally block still leaves the result). Run as `irm ... | iex`, that process is the
+# person's own window, and exit would close it along with the reason it stopped. There a
+# failure throws instead, and the window stays open with the message in it.
+$UseExit = [bool]$PSCommandPath -or [bool](Get-Variable -Name KqsDesktopRun -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+function Stop-Uninstall {
+    Unlock-StackDir
+    if ($UseExit) { exit 1 }
+    throw 'The uninstall stopped. The reason is above.'
+}
+
 # A true uninstall by default: wipe everything so nothing lingers. -KeepData opts
-# into keeping the synced chain + install dir for an instant reinstall. -DeleteData
+# into keeping the synced chain + install dir, so a reinstall needs no re-sync. -DeleteData
 # is accepted for explicitness (it is already the default) and always wins.
 $Keep = $KeepData.IsPresent -and -not $DeleteData.IsPresent
 
@@ -128,7 +143,7 @@ function Lock-StackDir {
         if ($e.InnerException) { $e = $e.InnerException }
         if ($e -is [System.IO.IOException]) { Warn "Another install or uninstall is still running in $StackDir. Wait for it to finish, then run this again." }
         else { Warn "Could not take the lock $($path): $($e.Message)" }
-        exit 1
+        Stop-Uninstall
     }
 }
 
@@ -155,8 +170,7 @@ function Assert-NoReparsePoint {
     if ($hit) {
         Warn "$($hit.FullName) is a junction or symbolic link, which the installer never makes, so nothing was removed."
         Warn 'Remove it (the link only, not what it points to) and run the uninstall again.'
-        Unlock-StackDir
-        exit 1
+        Stop-Uninstall
     }
 }
 
@@ -193,15 +207,15 @@ Write-Host ''
 Write-Host 'Remove the Kaspa one-click node' -ForegroundColor White
 Write-Host "  directory $StackDir" -ForegroundColor DarkGray
 if ($Keep) {
-    Write-Host '  chain + app data and the install directory will be KEPT (a reinstall is instant)' -ForegroundColor DarkGray
+    Write-Host '  chain + app data and the install directory will be KEPT (a reinstall needs no re-sync; images are rebuilt)' -ForegroundColor DarkGray
 } else {
     Write-Host '  EVERYTHING is removed: containers, images, network, the chain + all app' -ForegroundColor Yellow
     Write-Host "  data, and $StackDir. A reinstall re-syncs from scratch (hours)." -ForegroundColor Yellow
-    Write-Host '  run with -KeepData to keep the chain for an instant reinstall' -ForegroundColor DarkGray
+    Write-Host '  run with -KeepData to keep the chain, so a reinstall needs no re-sync' -ForegroundColor DarkGray
 }
 Write-Host ''
 
-if (-not (Confirm-Step 'Proceed?')) { Write-Host 'Nothing was removed.'; exit 0 }
+if (-not (Confirm-Step 'Proceed?')) { Write-Host 'Nothing was removed.'; if ($UseExit) { exit 0 }; return }
 
 # Only in an install's own folder: -Dir can name any folder, and nothing in one that is not
 # an install is deleted or made.
@@ -223,17 +237,16 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     # how a "panel still running after uninstall" happens.
     Warn 'Docker is installed but not reachable (Docker Desktop may be stopped, or it needs elevated access).'
     Warn 'Start Docker Desktop, or open an elevated PowerShell, then re-run the uninstall.'
-    Unlock-StackDir
-    exit 1
+    Stop-Uninstall
 } else {
     # Graceful path: compose down with EVERY profile (kachat-desktop / bot /
     # translate were missing before, so those services were left running).
     $composeFile = Join-Path $StackDir 'docker-compose.yml'
-    if (Test-Path $composeFile) {
+    if (Test-Path -LiteralPath $composeFile) {
         Say 'Stopping the stack (docker compose down)'
         $files = @('-f', $composeFile)
         $ports = Join-Path $StackDir 'conf\ports.yml'
-        if (Test-Path $ports) { $files += @('-f', $ports) }
+        if (Test-Path -LiteralPath $ports) { $files += @('-f', $ports) }
         $down = @('--profile','mining','--profile','kachat','--profile','kachat-desktop',
                   '--profile','proxy',
                   '--profile','bot','--profile','translate',
@@ -267,6 +280,16 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         & docker rmi -f $image 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { Ok "removed image $image" }
     }
+    # And what no name matches: the untagged (<none>) images a rebuild under the same tag
+    # leaves behind. Compose labels everything it builds with the project's name, so those
+    # are found by that label, the same as the volumes below.
+    $labelled = @(& docker images -q --filter 'label=com.docker.compose.project=kaspa-node' 2>$null | Where-Object { $_ } | Sort-Object -Unique)
+    $n = 0
+    foreach ($id in $labelled) {
+        & docker rmi -f $id 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $n++ }
+    }
+    if ($n -gt 0) { Ok "removed $n more image(s) this stack built, untagged ones from rebuilds included" }
 
     if (-not $KeepBaseImages) {
         # Images the stack pulled: the ones it runs as they are, the bases its own
@@ -278,12 +301,11 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         # containerd store record no parent. Removing the base then takes nothing
         # from that image (the layers it shares stay with it), and that project pulls
         # the base again on its next build.
-        $pulled = @('libretranslate/libretranslate:latest', 'nextcloud:stable',
-                    'certbot/certbot:latest', 'nextcloud/aio-imaginary:latest')
-        $pulled += @($all | Where-Object { $_ -match '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' })
+        $pulled = @('nextcloud:stable', 'certbot/certbot:latest', 'nextcloud/aio-imaginary:latest')
+        $pulled += @($all | Where-Object { $_ -match '^(kaspanet/cpuminer:|libretranslate/libretranslate:|nextcloud:[0-9]+$)' })
         $pulled += @('nginx:1.27-alpine', 'cloudflare/cloudflared:2026.10.2',
                      'postgres:17-alpine', 'mariadb:10.11', 'redis:7-alpine',
-                     'node:22-alpine', 'alpine:3.21', 'rust:1.91-alpine3.23', 'rust:1.95-alpine3.23', 'python:3.12-alpine')
+                     'node:22-alpine', 'alpine:3.21', 'alpine:3.23', 'rust:1.91-alpine3.23', 'rust:1.95-alpine3.23', 'python:3.12-alpine')
         foreach ($image in $pulled) {
             & docker image inspect $image 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) { continue }
@@ -337,13 +359,12 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         & docker ps -a --filter 'name=^kaspa-node-' --format '       {{.Names}}  ({{.Status}})' 2>$null | ForEach-Object { Write-Host $_ }
         Warn 'Remove them by hand with:'
         Warn '    docker rm -f $(docker ps -aq --filter name=kaspa-node-)'
-        Unlock-StackDir
-        exit 1
+        Stop-Uninstall
     }
     Ok 'verified: no Kaspa Quick Start containers remain'
 }
 
-if (Test-Path $StackDir) {
+if (Test-Path -LiteralPath $StackDir) {
     if ($Keep) {
         # The directory holds .env, and install re-reads its password hash and
         # session secret. Keeping it (and the data volumes) is what lets a
@@ -357,7 +378,7 @@ if (Test-Path $StackDir) {
             # The lock file is in the folder, and open files cannot be deleted.
             Unlock-StackDir
             try { Remove-TreeItem (Get-Item -LiteralPath $StackDir -Force) } catch { }
-            if (-not (Test-Path $StackDir)) { Ok "removed $StackDir" }
+            if (-not (Test-Path -LiteralPath $StackDir)) { Ok "removed $StackDir" }
             else { Warn "Could not fully remove $StackDir - delete it by hand." }
         } else {
             Warn "$StackDir is not a Kaspa Quick Start install folder (it has no .kqs-install marker), so nothing in it was deleted."
@@ -372,12 +393,12 @@ Write-Host ''
 if ($Keep) {
     Write-Host 'Done. The containers, images and network are gone; your synced chain,' -ForegroundColor Green
     Write-Host "app data and $StackDir were kept. Reinstall any time and it picks up where it left off." -ForegroundColor Green
-} elseif (Test-Path $StackDir) {
+} elseif (Test-Path -LiteralPath $StackDir) {
     Write-Host 'Done. Every container, image, volume and the network are gone.' -ForegroundColor Green
     Write-Host "$StackDir is still there (see above). Only Docker Desktop was left installed." -ForegroundColor Green
 } else {
     Write-Host 'Done. Nothing from the install is left: every container, image, volume,' -ForegroundColor Green
     Write-Host "the network and $StackDir are gone. Only Docker Desktop was left installed." -ForegroundColor Green
-    Write-Host 'Next time, uninstall with -KeepData to keep the chain for an instant reinstall.' -ForegroundColor DarkGray
+    Write-Host 'Next time, uninstall with -KeepData to keep the chain, so a reinstall needs no re-sync.' -ForegroundColor DarkGray
 }
 Write-Host ''

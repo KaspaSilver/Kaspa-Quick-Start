@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { compose, docker, containerState } from './dockerctl.js';
 import { FIRMWARE_DIR, uninstall as uninstallKassigner } from './kassigner.js';
 import { renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
-import { loadTestnetNodeConfig, updateEnvFile } from './store.js';
+import { loadTestnetNodeConfig, readEnvFile, updateEnvFile } from './store.js';
 import { loadBridgeConfig, writeTestnetBridgeFiles } from './bridge.js';
 import * as cpuminer from './cpuminer.js';
 import * as cloudflare from './cloudflare.js';
@@ -32,6 +32,19 @@ import * as cloudflare from './cloudflare.js';
  * rather than their compose keys, because that is what has to be removed and
  * getting it wrong deletes somebody else's data.
  */
+/**
+ * The tag the other network's twin is pinned to, while that twin is installed: mainnet and
+ * testnet build the same kaspad and bridge repositories. A container that runs a tag already
+ * keeps it (composeUninstall's ancestor check); this keeps the one it starts on next, which an
+ * update builds before the container is recreated (a stopped node stays on the old one).
+ */
+async function twinTags(container, repo, network) {
+    if (!(await containerState(container).catch(() => null))?.exists) return [];
+    const env = readEnvFile();
+    const version = (network === 'testnet' ? env.KASPAD_TESTNET_VERSION || env.KASPAD_VERSION : env.KASPAD_VERSION) || 'v2.0.1';
+    return [`kaspa-one-click/${repo}:${String(version).trim()}`];
+}
+
 export const UNITS = {
     // The node itself. Keyed 'node' because that is what its switch is called,
     // and its tab is named separately because that is not the same word.
@@ -46,6 +59,7 @@ export const UNITS = {
         primary: 'kaspa-node-kaspad',
         volumes: ['kaspa-node-data'],
         images: ['kaspa-one-click/kaspad'],
+        keepTags: () => twinTags('kaspa-node-kaspad-testnet', 'kaspad', 'testnet'),
         buildable: ['kaspad'],
         data: 'the entire synced blockchain, which is tens of gigabytes and days of syncing to replace',
     },
@@ -117,6 +131,7 @@ export const UNITS = {
         primary: 'kaspa-node-bridge',
         volumes: ['kaspa-node-bridge-data'],
         images: ['kaspa-one-click/bridge'],
+        keepTags: () => twinTags('kaspa-node-bridge-testnet', 'bridge', 'testnet'),
         buildable: ['bridge'],
         data: "the bridge's own share and block records",
     },
@@ -156,7 +171,10 @@ export const UNITS = {
         containers: ['kaspa-node-kaspad-testnet'],
         primary: 'kaspa-node-kaspad-testnet',
         volumes: ['kaspa-node-testnet-data'],
-        images: [],
+        // Mainnet's node builds this repository too: a tag a mainnet container uses is kept
+        // (composeUninstall's ancestor check), and a Testnet 14 build, which nothing else runs, goes.
+        images: ['kaspa-one-click/kaspad'],
+        keepTags: () => twinTags('kaspa-node-kaspad', 'kaspad', 'mainnet'),
         buildable: ['kaspad-testnet'],
         prepare: (onLine) => {
             const cfg = loadTestnetNodeConfig();
@@ -189,7 +207,7 @@ export const UNITS = {
         containers: [cpuminer.CONTAINER],
         primary: cpuminer.CONTAINER,
         volumes: [],
-        images: [],
+        images: ['kaspanet/cpuminer'],
         buildable: [],
         prepare: async (onLine, { starting = false } = {}) => {
             const cfg = cpuminer.loadConfig();
@@ -213,7 +231,9 @@ export const UNITS = {
         containers: ['kaspa-node-bridge-testnet'],
         primary: 'kaspa-node-bridge-testnet',
         volumes: ['kaspa-node-bridge-testnet-data'],
-        images: [],
+        // Mainnet's bridge builds this repository too; a tag its container uses is kept.
+        images: ['kaspa-one-click/bridge'],
+        keepTags: () => twinTags('kaspa-node-bridge', 'bridge', 'mainnet'),
         buildable: ['bridge-testnet'],
         prepare: async (onLine, { starting = false } = {}) => {
             onLine?.('Writing the testnet mining config (pointed at the testnet node).');
@@ -422,6 +442,11 @@ async function present(kind, name) {
 export async function composeUninstall(unit, { keepData = false, onLine = () => {} } = {}) {
     const removed = { containers: [], volumes: [], images: [] };
 
+    // Which of its containers are here now: compose removes them first, so the by-name pass
+    // below finds nothing, and the summary said 0 containers for every ordinary uninstall.
+    const before = [];
+    for (const name of unit.containers) if (await present('container', name)) before.push(name);
+
     onLine(`Removing the ${unit.label} containers.`);
     await compose(['rm', '-sf', ...unit.services], { onLine, profile: unit.profile, timeoutMs: 10 * 60_000 }).catch(
         (err) => onLine(`compose could not remove them cleanly: ${err.message}`),
@@ -432,7 +457,10 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
     // there means this uninstall did not happen, whatever the summary says.
     const left = { containers: [], volumes: [] };
     for (const name of unit.containers) {
-        if (!(await present('container', name))) continue;
+        if (!(await present('container', name))) {
+            if (before.includes(name)) removed.containers.push(name);
+            continue;
+        }
         await docker(['rm', '-f', name], { timeoutMs: 60_000 })
             .then(() => removed.containers.push(name))
             .catch((err) => {
@@ -471,6 +499,7 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
         throw new Error(`${unit.label} was not fully removed: ${what} could not be deleted. Nothing else was changed; try Uninstall again.`);
     }
 
+    const keep = new Set((await unit.keepTags?.().catch(() => [])) ?? []);
     for (const image of unit.images) {
         // Tagged by ref or version, so every tag of ours goes, and nothing that
         // is not ours is touched. A base image is named with its tag, so only
@@ -491,6 +520,10 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
                 .catch(() => '');
             if (users) {
                 onLine(`Keeping image ${tag}: another container (e.g. the testnet twin) still uses it.`);
+                continue;
+            }
+            if (keep.has(tag)) {
+                onLine(`Keeping image ${tag}: the other network's twin starts on it next.`);
                 continue;
             }
             await docker(['image', 'rm', tag], { timeoutMs: 60_000 })

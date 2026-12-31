@@ -2030,12 +2030,16 @@ route('DELETE', /^\/api\/domains\/([a-f0-9]{12})$/, (req, res, match) =>
         }
 
         const notes = [];
+        // In the domains lock too (cloudflare.withDomains): a setup job adding another name
+        // meanwhile saved the list it had loaded, and this name came back.
         try {
-            await cloudflare.removeName(record, (line) => notes.push(line));
+            await cloudflare.withDomains(async () => {
+                await cloudflare.removeName(record, (line) => notes.push(line));
+                saveDomains(loadDomains().filter((d) => d.id !== record.id));
+            });
         } catch (err) {
             return fail(res, err.status ?? 502, `Cloudflare did not take ${record.domain} off the tunnel: ${err.message}`);
         }
-        saveDomains(loadDomains().filter((d) => d.id !== record.id));
         sendJson(res, 200, { ok: true, notes });
     }),
 );
@@ -3811,8 +3815,11 @@ route('POST', /^\/api\/testnet-wallet\/send$/, async (req, res) => {
     }
 });
 
-// The private key, to import the address elsewhere. Asked for on purpose: a POST, never a GET.
+// The private key, to import the address elsewhere. Asked for on purpose: a POST, never a GET,
+// and with the panel password again, as for the bot wallets (audit #34).
 route('POST', /^\/api\/testnet-wallet\/export$/, async (req, res) => {
+    const body = await readBody(req);
+    if (!(await confirmPassword(req, res, body.current))) return;
     try {
         sendJson(res, 200, testnetWallet.exportKey());
     } catch (e) {
@@ -5170,6 +5177,20 @@ const WEBPUSH_NETS = {
     testnet: { envKey: 'KACHAT_WEBPUSH_VAPID_PRIVATE_KEY_TESTNET', host: 'kachat-app-testnet', unit: 'kachat-testnet' },
 };
 
+/** A VAPID contact as push services take it: mailto:<email> or an https:// address; null when neither. */
+function vapidSubject(text) {
+    const t = String(text).trim();
+    const email = t.replace(/^mailto:/i, '');
+    if (/^[^\s@<>"':/]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$/.test(email)) return `mailto:${email}`;
+    try {
+        const u = new URL(t);
+        if (u.protocol === 'https:' && !u.username && !u.password && !/[\s"'<>]/.test(t)) return u.href.replace(/\/$/, '');
+    } catch {
+        /* neither */
+    }
+    return null;
+}
+
 /** Per network: whether a key is stored, and what the running indexer answers. */
 route('GET', /^\/api\/push\/webpush$/, async (req, res) => {
     const env = readEnvFile();
@@ -5207,11 +5228,17 @@ route('POST', /^\/api\/push\/webpush\/setup$/, async (req, res) => {
     if ((env[N.envKey] || '').trim() && body.rotate !== true) {
         return fail(res, 409, 'This network already has a Web Push key. Rotating it signs every browser up again within a day; say so explicitly.');
     }
+    // The contact push services are given for this server (VAPID "sub"): the owner's own, never
+    // a built-in one. Asked for with the first key; kept for the rest.
+    const given = String(body.subject ?? '').trim();
+    const subject = given ? vapidSubject(given) : String(env.KACHAT_WEBPUSH_VAPID_SUBJECT || '').trim();
+    if (subject === null) return fail(res, 400, 'The contact must be an email address or an https:// address.');
+    if (!subject) return fail(res, 400, 'Enter a contact email first. Push services are given it for this server, and can use it to reach you about it.');
     const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const d = privateKey.export({ format: 'jwk' }).d; // base64url, 32-byte scalar
     updateEnvFile({
         [N.envKey]: d,
-        ...(String(env.KACHAT_WEBPUSH_VAPID_SUBJECT || '').trim() ? {} : { KACHAT_WEBPUSH_VAPID_SUBJECT: 'mailto:kaspasilver@gmail.com' }),
+        ...(subject !== env.KACHAT_WEBPUSH_VAPID_SUBJECT ? { KACHAT_WEBPUSH_VAPID_SUBJECT: subject } : {}),
     });
     log(`webpush: ${body.rotate === true ? 'rotated' : 'generated'} the ${net} VAPID key`);
 
@@ -5804,7 +5831,9 @@ route('GET', /^\/api\/portcheck$/, async (req, res, match, url) => {
 route('POST', /^\/api\/node\/public-check$/, async (req, res) => {
     const cfg = loadNodeConfig();
     const port = ports(cfg).p2p;
-    const exposed = Boolean(cfg.expose.p2p);
+    // Off / local / public, never false: P2P cannot be off, so Boolean() always said published.
+    // Only 'public' publishes it where the router can forward to it.
+    const exposed = cfg.expose.p2p === 'public';
 
     const ip = await network.publicIp();
     if (!ip) return fail(res, 502, 'Could not work out this connection\'s public address.');

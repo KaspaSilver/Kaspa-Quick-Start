@@ -1965,7 +1965,7 @@ for (const input of document.querySelectorAll('[data-service]')) {
 
         // Into the Update Queue; the switch stays held until the job has finished.
         const job = await queueAction({
-            title: `${wanted ? 'Starting' : 'Stopping'} ${name}${unitKey !== service ? ' (testnet-10)' : ''}`,
+            title: `${wanted ? 'Starting' : 'Stopping'} ${name}${unitKey !== service ? ` ${testnetTag()}` : ''}`,
             request: (headers) => request(wanted, headers),
         });
 
@@ -3078,6 +3078,11 @@ $('apply-update').addEventListener('click', async () => {
  * equivalent of choosing a branch, and it is also how you go back to an older
  * version after a bad one.
  */
+// The chain the testnet node is on, as last read from /api/config-testnet (null until then):
+// what job titles call a testnet unit by.
+let testnetChainSeen = null;
+const testnetTag = () => (testnetChainSeen ? `(${testnetChainSeen})` : '(testnet)');
+
 async function loadReleasePicker({ force = false } = {}) {
     const select = $('release-pick');
     try {
@@ -3086,6 +3091,7 @@ async function loadReleasePicker({ force = false } = {}) {
         // Only the builds for the chain this node is on: Testnet 14 has its own (-tn14), and
         // they run nothing else (updater.releaseFits).
         const chain = view === 'testnet' ? ((await api('/api/config-testnet').catch(() => null))?.config?.network ?? 'testnet-10') : null;
+        if (chain) testnetChainSeen = chain;
         const own = chain === 'testnet-14' ? 'testnet-14' : null;
         const releases = all.filter((r) => (r.chain ?? null) === own);
         const stable = releases.filter((r) => !r.prerelease);
@@ -3182,6 +3188,7 @@ async function loadSettings() {
     // saved choice is kept for Testnet 10 (collectConfig sends it back unchanged).
     const unsynced = $('cfg-flag-enableUnsyncedMining');
     const tn14 = testnet && c.network === 'testnet-14';
+    if (testnet && c.network) testnetChainSeen = c.network;
     unsynced.disabled = tn14;
     if (tn14) unsynced.checked = true;
     $('cfg-unsynced-tn14').hidden = !tn14;
@@ -3445,6 +3452,7 @@ async function loadCpuMiner() {
     // The miner mines whichever chain the testnet node is on.
     const [r, node] = await Promise.all([api('/api/cpuminer'), api('/api/config-testnet').catch(() => null)]);
     const tn14 = node?.config?.network === 'testnet-14';
+    if (node?.config?.network) testnetChainSeen = node.config.network;
     $('cpuminer-title').textContent = `CPU miner (${tn14 ? 'Testnet 14' : 'Testnet 10'})`;
     $('cpuminer-tn14').hidden = !tn14;
     const s = r.state ?? {};
@@ -3484,10 +3492,14 @@ async function loadTestnetWallet() {
     $('twallet-empty').hidden = has;
     $('twallet-body').hidden = !has;
     const tag = $('twallet-state');
-    tag.textContent = !has ? 'no address' : r.error ? 'node not answering' : r.synced === false ? 'node syncing' : 'ready';
-    tag.className = `tag ${!has ? 'off' : r.error ? 'bad' : r.synced === false ? '' : 'ok'}`;
+    tag.textContent = r.fileProblem ? 'wallet file problem' : !has ? 'no address' : r.error ? 'node not answering' : r.synced === false ? 'node syncing' : 'ready';
+    tag.className = `tag ${r.fileProblem ? 'bad' : !has ? 'off' : r.error ? 'bad' : r.synced === false ? '' : 'ok'}`;
     if (!has) {
         twalletAddress = null;
+        // A wallet file that cannot be read is said, and Create stays off: it may still hold keys.
+        $('twallet-create').disabled = Boolean(r.fileProblem);
+        $('twallet-error').textContent = r.fileProblem ? r.error : '';
+        $('twallet-error').hidden = !r.fileProblem;
         return;
     }
     if (twalletAddress !== r.address) {
@@ -3571,9 +3583,11 @@ $('twallet-export')?.addEventListener('click', async () => {
         box.hidden = true;
         return;
     }
-    if (!(await askConfirm('Show the private key?\nAnyone who sees it can spend this address. Use it to import the address into another Kaspa wallet.'))) return;
+    // The password again, as for the bot wallets (audit #34): a session alone does not hand out a key.
+    const current = await askPassword('Show the private key?\nAnyone who sees it can spend this address. Use it to import the address into another Kaspa wallet. Enter the panel password to show it.');
+    if (current === null) return;
     try {
-        const r = await api('/api/testnet-wallet/export', { method: 'POST' });
+        const r = await api('/api/testnet-wallet/export', { method: 'POST', body: { current } });
         box.innerHTML = `Private key: <code>${escapeHtml(r.privateKey)}</code> <button type="button" class="ghost mini" data-copy="${escapeHtml(r.privateKey)}">Copy</button>`;
         box.hidden = false;
     } catch (e) {
@@ -4066,7 +4080,7 @@ function renderScan() {
                           ? '<span class="tag">looks like a miner</span>'
                           : '<span class="tag off">not a miner</span>';
                   const link = d.ports.includes(80)
-                      ? `<a href="http://${d.ip}${d.path && d.path !== '/' ? d.path : ''}" target="_blank" rel="noreferrer noopener">${
+                      ? `<a href="http://${escapeHtml(d.ip)}${d.path && d.path !== '/' && d.path.startsWith('/') ? escapeHtml(d.path) : ''}" target="_blank" rel="noreferrer noopener">${
                             d.vendor ? `open ${escapeHtml(d.vendor)} ↗` : 'open its page ↗'
                         }</a>`
                       : '<span class="muted">no web page</span>';
@@ -4201,8 +4215,9 @@ $('mining-check').addEventListener('click', async () => {
 
 async function refreshMiningStats() {
     if (networkView === 'testnet') {
-        loadTestnetWallet().catch(() => {});
-        return void loadCpuMiner().catch(() => {});
+        // Awaited, so the poll's noOverlap holds the next tick back while a slow node answers.
+        await Promise.allSettled([loadTestnetWallet(), loadCpuMiner()]);
+        return;
     }
     if (!miningConfig?.enabled) return;
     try {
@@ -4663,7 +4678,7 @@ function renderPublicCheck(r) {
     $('public-facts').hidden = false;
     // Masked until its eye button is pressed (screen-recording safe).
     $('public-node-ip').innerHTML = r.ip ? `${privateValue(r.ip)} ${revealButton()}` : '–';
-    $('public-port').textContent = r.exposed ? `${r.port}` : `${r.port} (not published to the host)`;
+    $('public-port').textContent = r.exposed ? `${r.port}` : `${r.port} (open to this machine only)`;
     $('public-probe').textContent =
         r.probe?.open === true
             ? `yes: ${r.probe.detail}`
@@ -4685,7 +4700,7 @@ function renderPublicCheck(r) {
     } else {
         help.hidden = false;
         help.innerHTML = !r.exposed
-            ? `Your P2P port is not published to the host. Turn it on under <strong>Ports</strong>, then forward TCP port ${r.port} on your router to this machine.`
+            ? `Your P2P port is open to this machine only. Set it to public under <strong>Ports</strong>, then forward TCP port ${r.port} on your router to this machine.`
             : `The port is published here, so the next step is your router: forward TCP port ${r.port} to this machine. Some home routers also refuse to connect back to your own address, which makes this test read worse than it is. An inbound peer above is the real proof.`;
     }
 
@@ -7283,6 +7298,7 @@ $('kachat-import').addEventListener('click', async () => {
 $('kachat-del-content-btn').addEventListener('click', async () => {
     const tx = $('kachat-del-content').value.trim();
     if (!tx) return toast('Enter a transaction id.', 'bad');
+    if (!await askConfirm(`Delete post ${tx.length > 20 ? `${tx.slice(0, 16)}…` : tx} from the index?\n\nThis removes the indexer's stored copy only. It is still on chain, and a re-index would bring it back. This cannot be undone here.`)) return;
     try {
         const d = await kachat('kaposts/delete', { method: 'POST', body: { tx_id: tx } });
         kResult('kachat-kaposts-del-result', `Deleted ${d.deleted} row${d.deleted === 1 ? '' : 's'}.`);
@@ -7295,6 +7311,7 @@ $('kachat-del-content-btn').addEventListener('click', async () => {
 $('kachat-del-bcast-btn').addEventListener('click', async () => {
     const tx = $('kachat-del-bcast').value.trim();
     if (!tx) return toast('Enter a transaction id.', 'bad');
+    if (!await askConfirm(`Delete public chat ${tx.length > 20 ? `${tx.slice(0, 16)}…` : tx} from the index?\n\nThis removes the indexer's stored copy only. It is still on chain, and a re-index would bring it back. This cannot be undone here.`)) return;
     try {
         const d = await kachat('broadcasts/delete', { method: 'POST', body: { tx_id: tx } });
         kResult('kachat-bcast-del-result', `Deleted ${d.deleted} broadcast${d.deleted === 1 ? '' : 's'}.`);
@@ -7306,6 +7323,9 @@ $('kachat-del-bcast-btn').addEventListener('click', async () => {
 
 $('kachat-purge-channel-btn').addEventListener('click', async () => {
     const channel = $('kachat-purge-channel').value;
+    // With nothing picked the request would carry an empty channel, which the indexer might
+    // read as no filter at all.
+    if (!channel) return toast('Pick a channel first.', 'bad');
     if (!await askConfirm(`Delete every stored public chat in #${channel}?`)) return;
     try {
         const d = await kachat('broadcasts/delete', { method: 'POST', body: { channel } });
@@ -9659,11 +9679,14 @@ async function loadKachatDomains(indexerStatus = null) {
     const tag = $('kd-state');
     if (!tag) return;
     let d;
+    const askedFor = networkView;
     try {
-        d = await api(`/api/kachat-domains?net=${networkView}`);
+        d = await api(`/api/kachat-domains?net=${askedFor}`);
     } catch {
         return;
     }
+    // A slow answer for the view just left must not draw into this one.
+    if (networkView !== askedFor) return;
     kdState = d;
     const sm = d.summary;
     const short = (h) => (h ? `<code title="${escapeHtml(h)}">${escapeHtml(String(h).slice(0, 16))}…</code>` : '–');
@@ -9915,11 +9938,13 @@ async function loadNamesStats() {
     const box = $('kd-stats');
     if (!box) return;
     let d;
+    const view = networkView;
     try {
-        d = await api(`/api/names/stats?net=${networkView}`);
+        d = await api(`/api/names/stats?net=${view}`);
     } catch {
         d = { available: false, message: 'Stats are not available right now.' };
     }
+    if (networkView !== view) return;
     if (!d.available) {
         box.innerHTML = '';
         $('kd-stats-note').textContent = d.message || '';
@@ -10055,6 +10080,8 @@ async function loadWebPush() {
     const box = $('webpush-rows');
     if (!box) return;
     const d = await api('/api/push/webpush');
+    const subject = $('webpush-subject');
+    if (subject && document.activeElement !== subject) subject.value = d.subject.replace(/^mailto:/i, '');
     box.innerHTML = Object.entries(d.nets)
         .map(
             ([net, r]) =>
@@ -10079,7 +10106,9 @@ $('webpush-rows')?.addEventListener('click', async (event) => {
     }
     btn.disabled = true;
     try {
-        const r = await api('/api/push/webpush/setup', { method: 'POST', body: { net, rotate } });
+        const subject = $('webpush-subject').value.trim();
+        if (!subject) throw new Error('Enter a contact email first.');
+        const r = await api('/api/push/webpush/setup', { method: 'POST', body: { net, rotate, subject } });
         kResult('webpush-result', r.applied === 'next start' ? `The ${net} key is stored. The indexer is not running; it reads the key when it starts.` : `The ${net} key is stored. The indexer is restarting to read it (System, Update Queue).`, false);
     } catch (e) {
         kResult('webpush-result', e.message, true);
@@ -12019,12 +12048,15 @@ function migrationCard(r, p, short) {
 async function loadNamesRules() {
     const box = $('names-rules');
     let r;
+    const view = networkView;
     try {
-        r = await api(`/api/names/rules?net=${networkView}`);
+        r = await api(`/api/names/rules?net=${view}`);
     } catch (e) {
+        if (networkView !== view) return;
         box.innerHTML = `<p class="error">${escapeHtml(e.message)}</p>`;
         return;
     }
+    if (networkView !== view) return;
     const p = r.params || {};
     const period = spanOf(p.periodMs);
     const maxYears = Number(p.maxYears) || 0;

@@ -202,7 +202,7 @@ function readJsonFile(file) {
     try {
         raw = fs.readFileSync(file, 'utf8');
     } catch (e) {
-        return e.code === 'ENOENT' ? { missing: true } : { why: `unreadable (${e.code || e.message})` };
+        return e.code === 'ENOENT' ? { missing: true } : { unreadable: true, why: `unreadable (${e.code || e.message})` };
     }
     if (!raw.trim()) return { empty: true, why: 'empty' };
     try {
@@ -237,6 +237,13 @@ export function readJson(file, fallback) {
         warnOnce(`${file} is empty and there is no good ${path.basename(file)}.bak; its settings are back to defaults.`);
         return structuredClone(fallback);
     }
+    // Could not be read at all (a permission change, a file-share hiccup): its content may be
+    // perfectly good, so it is neither set aside nor written over. Defaults stand in for now,
+    // and writeJson refuses to save over it until it can be read again.
+    if (got.unreadable) {
+        warnOnce(`${file} is ${got.why}, and there is no good ${path.basename(file)}.bak. Its settings read as defaults until it can be read again; nothing is saved over it meanwhile.`);
+        return structuredClone(fallback);
+    }
     // Damaged with nothing to fall back on. Refusing to start would leave the owner with no
     // panel to fix anything from, and handing back defaults would have the next save write
     // them over the only copy. So the damaged file is set aside under its own name, kept for
@@ -257,6 +264,9 @@ export function writeJson(file, value, { mode } = {}) {
     // good one: a broken file must never overwrite the last good copy. Best
     // effort; the write itself is already safe without it.
     const current = readJsonFile(file);
+    // A file that cannot be read may still hold the owner's settings; a save would replace
+    // them with whatever readJson's defaults made of it.
+    if (current.unreadable) throw new Error(`Not saving ${path.basename(file)}: it is ${current.why}, and saving would replace what is in it.`);
     if (current.ok) {
         try {
             writeFileAtomic(`${file}.bak`, current.raw, { mode: mode ?? modeOf(file) });
@@ -340,8 +350,21 @@ function readEnvRaw() {
     let disk = null;
     try {
         disk = fs.readFileSync(ENV_FILE, 'utf8');
-    } catch {
-        return { raw: '', disk: null, good: false };
+    } catch (e) {
+        // Missing or unreadable: the .bak is the last good text either way. `readError` tells
+        // updateEnvFile not to write over a .env it could not read (it may be perfectly good).
+        let bak = null;
+        try {
+            bak = fs.readFileSync(ENV_BAK, 'utf8');
+        } catch {
+            /* no copy */
+        }
+        const readError = e.code || 'EIO';
+        if (envLooksGood(bak)) {
+            warnOnce(`${ENV_FILE} is ${readError === 'ENOENT' ? 'missing' : `unreadable (${readError})`}; using ${ENV_BAK}, the copy from before the panel's last change.`);
+            return { raw: bak, disk: null, good: false, readError };
+        }
+        return { raw: '', disk: null, good: false, readError };
     }
     if (envLooksGood(disk)) return { raw: disk, disk, good: true };
     let bak = null;
@@ -385,8 +408,13 @@ export function updateEnvFile(updates) {
         if (/[\r\n\0]/.test(String(value))) throw new Error(`Refusing to write ${key}: the value contains a line break.`);
     }
     const current = readEnvRaw();
+    // Written from nothing, a .env that only failed to read would come back holding just
+    // these keys: the password hash, the session secret and the database passwords gone.
+    if (current.readError && current.readError !== 'ENOENT') {
+        throw new Error(`Not changing .env: it could not be read (${current.readError}), and writing it now would lose what is in it.`);
+    }
     const raw = current.raw;
-    const lines = raw.split(/\r?\n/);
+    const lines = raw ? raw.split(/\r?\n/) : [];
     const remaining = new Map(Object.entries(updates));
 
     const next = lines.map((line) => {

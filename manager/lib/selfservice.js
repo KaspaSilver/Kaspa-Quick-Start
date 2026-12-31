@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { docker } from './dockerctl.js';
-import { COMPOSE_FILE, CONF_DIR, PORTS_OVERRIDE, STACK_HOST, STACK_LOCAL } from './paths.js';
+import { composeFileList, docker } from './dockerctl.js';
+import { STACK_HOST, STACK_LOCAL } from './paths.js';
 import { github } from './github.js';
 import { nextcloudBaseImages } from './nextcloud-cleanup.js';
 
@@ -350,13 +350,9 @@ export async function compareToInstalled({ repo, base, head }) {
  * Linux container.
  */
 function composeFileArgs() {
-    const files = [COMPOSE_FILE];
-    if (fs.existsSync(PORTS_OVERRIDE)) files.push(PORTS_OVERRIDE);
-    for (const name of ['bridge-ports.yml', 'apps-ports.yml']) {
-        const override = path.join(CONF_DIR, name);
-        if (fs.existsSync(override)) files.push(override);
-    }
-    return files.map((f) => `-f "${f}"`).join(' ');
+    return composeFileList()
+        .map((f) => `-f "${f}"`)
+        .join(' ');
 }
 
 export async function updatePanel({ repo = 'KaspaSilver/Kaspa-Quick-Start', ref = 'main' } = {}) {

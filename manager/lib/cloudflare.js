@@ -218,11 +218,28 @@ async function route(record, domains, { t, token }, onLine) {
 }
 
 /**
+ * Changes to domains.json, one at a time. Each loads the list, waits on Cloudflare for seconds,
+ * then saves what it loaded: two at once each saved their own copy, and a name removed while a
+ * setup job was adding another came back, its tunnel route with it. Callers outside this module
+ * that change the list (removing a name) run inside this too.
+ */
+let domainsQueue = Promise.resolve();
+export function withDomains(fn) {
+    const turn = domainsQueue.then(fn, fn);
+    domainsQueue = turn.catch(() => {});
+    return turn;
+}
+
+/**
  * A new public name: `kachat` on example.com becomes kachat.example.com, pointed
  * into the tunnel. Returns the domain record; nginx serves it once a service is
  * put on it.
  */
-export async function addName({ subdomain, zoneId }, onLine = () => {}) {
+export function addName({ subdomain, zoneId }, onLine = () => {}) {
+    return withDomains(() => addNameNow({ subdomain, zoneId }, onLine));
+}
+
+async function addNameNow({ subdomain, zoneId }, onLine) {
     const ctx = connected();
     const zone = ctx.t.zones.find((z) => z.id === zoneId);
     if (!zone) throw err400('Pick one of your domains.');
@@ -242,7 +259,11 @@ export async function addName({ subdomain, zoneId }, onLine = () => {}) {
 }
 
 /** Tries a name that could not be put on the tunnel again (after its old DNS record was removed, say). */
-export async function retryName(id, onLine = () => {}) {
+export function retryName(id, onLine = () => {}) {
+    return withDomains(() => retryNameNow(id, onLine));
+}
+
+async function retryNameNow(id, onLine) {
     const ctx = connected();
     const domains = loadDomains();
     const record = domains.find((d) => d.id === id);
@@ -428,18 +449,20 @@ export async function connect(rawToken, onLine = () => {}) {
 
     // Every name the panel holds, into this tunnel. One that cannot go (another
     // account's domain, a record somebody else made) is marked and said, not fatal.
-    const domains = loadDomains();
-    for (const record of domains) {
-        // Records from another tunnel point there, not here.
-        if (record.zoneId && !t.zones.some((z) => z.id === record.zoneId)) delete record.zoneId;
-        await route(record, domains, { t, token }, onLine).catch((err) => {
-            record.tunnel = 'pending';
-            record.problem = err.message;
-        });
-        if (record.problem) onLine(`! ${record.problem}`);
-    }
-    saveDomains(domains);
-    await cf.putIngress(token, accountId, tunnel.id, ingressFor(domains));
+    await withDomains(async () => {
+        const domains = loadDomains();
+        for (const record of domains) {
+            // Records from another tunnel point there, not here.
+            if (record.zoneId && !t.zones.some((z) => z.id === record.zoneId)) delete record.zoneId;
+            await route(record, domains, { t, token }, onLine).catch((err) => {
+                record.tunnel = 'pending';
+                record.problem = err.message;
+            });
+            if (record.problem) onLine(`! ${record.problem}`);
+        }
+        saveDomains(domains);
+        await cf.putIngress(token, accountId, tunnel.id, ingressFor(domains));
+    });
 
     onLine('Starting the connector...');
     await startConnector(onLine);
@@ -458,24 +481,26 @@ export async function connect(rawToken, onLine = () => {}) {
 export async function disconnect(onLine = () => {}) {
     const t = loadConfig();
     const token = apiToken();
-    const domains = loadDomains();
-    if (token && t.tunnelId) {
-        for (const d of domains.filter((x) => x.tunnel === 'on')) {
-            const zone = d.zoneId ? { id: d.zoneId } : zoneFor(d.domain, t.zones);
-            const rm = zone
-                ? await cf.removeRecord(token, zone.id, d.domain, t.tunnelId).catch((err) => ({ removed: false, reason: err.message }))
-                : { removed: false, reason: 'it is not on this account' };
-            onLine(rm.removed ? `Removed ${d.domain} from DNS.` : `Left ${d.domain} in DNS: ${rm.reason}.`);
+    await withDomains(async () => {
+        const domains = loadDomains();
+        if (token && t.tunnelId) {
+            for (const d of domains.filter((x) => x.tunnel === 'on')) {
+                const zone = d.zoneId ? { id: d.zoneId } : zoneFor(d.domain, t.zones);
+                const rm = zone
+                    ? await cf.removeRecord(token, zone.id, d.domain, t.tunnelId).catch((err) => ({ removed: false, reason: err.message }))
+                    : { removed: false, reason: 'it is not on this account' };
+                onLine(rm.removed ? `Removed ${d.domain} from DNS.` : `Left ${d.domain} in DNS: ${rm.reason}.`);
+            }
+            await cf.putIngress(token, t.accountId, t.tunnelId, [], { drop: domains.map((d) => d.domain) }).catch(() => {});
+        } else if (hasToken()) {
+            onLine('This tunnel was set up in the Cloudflare dashboard, so its routes and DNS records stay there until you remove them.');
         }
-        await cf.putIngress(token, t.accountId, t.tunnelId, [], { drop: domains.map((d) => d.domain) }).catch(() => {});
-    } else if (hasToken()) {
-        onLine('This tunnel was set up in the Cloudflare dashboard, so its routes and DNS records stay there until you remove them.');
-    }
-    for (const d of domains) {
-        d.tunnel = 'pending';
-        delete d.problem;
-    }
-    saveDomains(domains);
+        for (const d of domains) {
+            d.tunnel = 'pending';
+            delete d.problem;
+        }
+        saveDomains(domains);
+    });
 
     onLine('Stopping the connector...');
     await removeConnector(onLine);

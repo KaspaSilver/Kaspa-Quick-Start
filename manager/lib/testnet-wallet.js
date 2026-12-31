@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import * as K from './kaspa-tx.js';
+import { ports } from './kaspad-args.js';
 import { CONF_DIR } from './paths.js';
 import { rpcTestnet } from './rpc.js';
 import { loadTestnetNodeConfig, writeFileAtomic } from './store.js';
@@ -33,21 +34,57 @@ const STORAGE_MASS_LIMIT = 100_000;
 const PENDING_MS = 10 * 60_000;
 const SOMPI = 100_000_000;
 
+const fail = (message, status = 400) => Object.assign(new Error(message), { status });
+
+const WALLET_BAK = `${WALLET_FILE}.bak`;
+
 const chain = () => loadTestnetNodeConfig().network || 'testnet-10';
 
-function readAll() {
+/** The node this wallet reads: the Testnet view's own, on the chain it is on now. */
+function testnetNode() {
+    rpcTestnet.setUrl(`ws://kaspad-testnet:${ports(loadTestnetNodeConfig()).json}`);
+    return rpcTestnet;
+}
+
+/** One file's wallets, or why not: missing (no wallets yet) or broken (unreadable, not JSON). */
+function readFile(file) {
+    let raw;
     try {
-        return JSON.parse(fs.readFileSync(WALLET_FILE, 'utf8'));
-    } catch {
-        return {};
+        raw = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+        return e.code === 'ENOENT' ? { missing: true } : { broken: `could not be read (${e.code || e.message})` };
     }
+    try {
+        const value = JSON.parse(raw);
+        if (value && typeof value === 'object' && !Array.isArray(value)) return { value };
+    } catch {
+        /* below */
+    }
+    return { broken: 'is not valid JSON' };
+}
+
+/**
+ * Every chain's wallet. Only a file that is not there at all means "none yet": one that cannot
+ * be read or parsed falls back to the copy from before the last save, else is refused, so a
+ * Create never writes a fresh key over keys that are still in it.
+ */
+function readAll() {
+    const got = readFile(WALLET_FILE);
+    if (got.value) return got.value;
+    if (got.missing) return {};
+    const bak = readFile(WALLET_BAK);
+    if (bak.value) return bak.value;
+    throw fail(`The testnet wallet file (conf/testnet-wallet.json) ${got.broken}. Nothing is changed until it is put right: it may still hold your keys.`, 500);
 }
 
 function writeAll(all) {
-    writeFileAtomic(WALLET_FILE, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+    // Each write is atomic, so the .bak is a second copy of the same keys rather than the state
+    // before: a key made in the last save is in both, and a later damaged file loses nothing.
+    const text = `${JSON.stringify(all, null, 2)}\n`;
+    writeFileAtomic(WALLET_FILE, text, { mode: 0o600 });
+    writeFileAtomic(WALLET_BAK, text, { mode: 0o600 });
 }
 
-const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 
 function walletFor(network) {
     const w = readAll()[network];
@@ -97,7 +134,7 @@ const keyOf = (e) => `${e.outpoint.transactionId}:${e.outpoint.index}`;
 async function read(network, w) {
     let info;
     try {
-        info = await rpcTestnet.call('getServerInfo', {});
+        info = await testnetNode().call('getServerInfo', {});
     } catch {
         throw fail('The testnet node is not answering. Start it under Kaspad (Testnet view).', 503);
     }
@@ -107,7 +144,7 @@ async function read(network, w) {
     if (info.hasUtxoIndex === false) {
         throw fail('The testnet node runs without its UTXO index, so it cannot tell balances. Turn it on under Kaspad, Settings.', 503);
     }
-    const { entries = [] } = await rpcTestnet.call('getUtxosByAddresses', { addresses: [w.address] });
+    const { entries = [] } = await testnetNode().call('getUtxosByAddresses', { addresses: [w.address] });
     const daa = Number(info.virtualDaaScore ?? 0);
     const now = Date.now();
     for (const [k, at] of pending) if (now - at > PENDING_MS) pending.delete(k);
@@ -140,7 +177,12 @@ async function read(network, w) {
 /** What the Mining tab's wallet card shows. Never throws: a node problem comes back as `error`. */
 export async function status() {
     const network = chain();
-    const w = walletFor(network);
+    let w;
+    try {
+        w = walletFor(network);
+    } catch (e) {
+        return { network, label: label(network), address: null, error: e.message, fileProblem: true };
+    }
     const out = { network, label: label(network), address: w?.address ?? null };
     if (!w) return out;
     try {
@@ -194,7 +236,12 @@ async function doSend({ to, amount, max }) {
     const want = max ? null : parseKas(amount);
 
     const r = await read(network, w);
-    if (!r.synced) throw fail(`The testnet node is still syncing ${label(network)}, so its balance may be out of date. Send once it has caught up.`, 409);
+    // Testnet 10 waits for the node to catch up. A Testnet 14 node, on a chain few people mine,
+    // often counts itself unsynced at the tip for good (the reason its miners mine regardless),
+    // so there a send goes ahead: coins the node does not have yet are simply refused by it.
+    if (!r.synced && network !== 'testnet-14') {
+        throw fail(`The testnet node is still syncing ${label(network)}, so its balance may be out of date. Send once it has caught up.`, 409);
+    }
     const utxos = [...r.spendable].sort((a, b) => b.amount - a.amount);
     if (!utxos.length) {
         throw fail(r.balance.maturing ? 'Everything here is newly mined and still maturing: mining rewards can be spent after about 100 seconds.' : 'There is nothing to send yet.', 409);
@@ -255,7 +302,7 @@ async function doSend({ to, amount, max }) {
     const transaction = K.toRpc(tx, K.signAll(tx, priv));
     let result;
     try {
-        result = await rpcTestnet.call('submitTransaction', { transaction, allowOrphan: false });
+        result = await testnetNode().call('submitTransaction', { transaction, allowOrphan: false });
     } catch (e) {
         throw fail(`The node refused the transaction: ${e.message}`, 502);
     }

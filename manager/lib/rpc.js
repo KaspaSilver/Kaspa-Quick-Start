@@ -26,6 +26,9 @@ class WrpcClient {
     #url = null;
     #socket = null;
     #connecting = null;
+    // The socket #connecting waits on. A socket's late events (the close of one replaced by
+    // setUrl, or of one that timed out) must touch only that socket, never its successor.
+    #connectingSocket = null;
     #nextId = 1;
     #pending = new Map();
 
@@ -37,17 +40,21 @@ class WrpcClient {
 
     #teardown(reason) {
         const socket = this.#socket;
+        const opening = this.#connectingSocket;
         this.#socket = null;
         this.#connecting = null;
+        this.#connectingSocket = null;
         for (const { reject, timer } of this.#pending.values()) {
             clearTimeout(timer);
             reject(reason);
         }
         this.#pending.clear();
-        try {
-            socket?.close();
-        } catch {
-            /* already closing */
+        for (const s of [socket, opening]) {
+            try {
+                s?.close();
+            } catch {
+                /* already closing */
+            }
         }
     }
 
@@ -61,9 +68,19 @@ class WrpcClient {
                 socket = new WebSocket(this.#url);
             } catch (err) {
                 this.#connecting = null;
+                this.#connectingSocket = null;
                 reject(new RpcError(`cannot open ${this.#url}: ${err.message}`));
                 return;
             }
+
+            this.#connectingSocket = socket;
+            const stillConnecting = () => this.#connectingSocket === socket;
+            const abandon = () => {
+                if (!stillConnecting()) return false;
+                this.#connecting = null;
+                this.#connectingSocket = null;
+                return true;
+            };
 
             const timer = setTimeout(() => {
                 try {
@@ -71,14 +88,22 @@ class WrpcClient {
                 } catch {
                     /* noop */
                 }
-                this.#connecting = null;
+                abandon();
                 reject(new RpcError(`timed out connecting to ${this.#url}`));
             }, CONNECT_TIMEOUT_MS);
 
             socket.addEventListener('open', () => {
                 clearTimeout(timer);
+                // Given up on already (timed out, or the endpoint changed): not ours to keep.
+                if (!abandon()) {
+                    try {
+                        socket.close();
+                    } catch {
+                        /* noop */
+                    }
+                    return;
+                }
                 this.#socket = socket;
-                this.#connecting = null;
                 resolve(socket);
             });
 
@@ -101,15 +126,14 @@ class WrpcClient {
 
             socket.addEventListener('error', () => {
                 clearTimeout(timer);
-                if (this.#connecting) {
-                    this.#connecting = null;
-                    reject(new RpcError(`websocket error talking to ${this.#url}`));
-                }
+                if (abandon()) reject(new RpcError(`websocket error talking to ${this.#url}`));
             });
 
             socket.addEventListener('close', () => {
                 clearTimeout(timer);
-                this.#teardown(new RpcError('rpc connection closed'));
+                // Only the connection in use ends the calls waiting on it.
+                if (socket === this.#socket) this.#teardown(new RpcError('rpc connection closed'));
+                else if (abandon()) reject(new RpcError(`rpc connection to ${this.#url} closed while opening`));
             });
         });
 

@@ -340,17 +340,30 @@ const MAX_WAIT_MS = 15_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The proxy's address on the stack network, refreshed in the background.
+// A failed lookup keeps the last good answer: emptied, every tunnel visitor was keyed as the
+// proxy itself for up to a minute, and five wrong passwords from anyone locked out everyone.
 let proxyAddresses = new Set();
+let lastLookup = 0;
 async function refreshProxyAddress() {
+    lastLookup = Date.now();
     try {
         const found = await dns.lookup('proxy', { all: true });
-        proxyAddresses = new Set(found.map((a) => a.address));
+        if (found.length) proxyAddresses = new Set(found.map((a) => a.address));
     } catch {
-        proxyAddresses = new Set();
+        /* keep what was there */
     }
 }
 refreshProxyAddress();
 setInterval(refreshProxyAddress, 60_000).unref?.();
+
+// A peer on a private network that is not the proxy as last seen may be a recreated proxy on
+// a new address (it has no fixed one): look again now rather than at the next minute. At most
+// every 5 seconds, so a stream of such peers costs one lookup.
+const PRIVATE_V4 = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
+function recheckProxySoon(peer) {
+    if (!PRIVATE_V4.test(peer) || Date.now() - lastLookup < 5000) return;
+    refreshProxyAddress().catch(() => {});
+}
 
 const bare = (ip) => String(ip || '').replace(/^::ffff:/, '');
 
@@ -370,7 +383,10 @@ export function throttleKey(ip) {
 
 export function clientKey(req) {
     const peer = bare(req.socket?.remoteAddress) || 'unknown';
-    if (!proxyAddresses.has(peer)) return throttleKey(peer);
+    if (!proxyAddresses.has(peer)) {
+        recheckProxySoon(peer);
+        return throttleKey(peer);
+    }
     const xff = String(req.headers['x-forwarded-for'] || '')
         .split(',')
         .map((s) => s.trim())

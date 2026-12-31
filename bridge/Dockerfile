@@ -11,7 +11,7 @@ ARG KASPAD_VERSION=v2.0.1
 ARG REPO_URL=https://github.com/kaspanet/rusty-kaspa
 
 # ---------------------------------------------------------------- amd64 path --
-FROM alpine:3.21 AS bin-amd64
+FROM alpine:3.23 AS bin-amd64
 ARG KASPAD_VERSION
 ARG REPO_URL
 RUN apk add --no-cache curl unzip ca-certificates
@@ -45,7 +45,9 @@ RUN cargo build -p kaspa-stratum-bridge --release --bin stratum-bridge \
 FROM bin-${TARGETARCH} AS binary
 
 # -------------------------------------------------------------------- runtime --
-FROM alpine:3.21 AS runtime
+# The same Alpine release as the arm64 build stage (rust:...-alpine3.23): that binary is
+# linked against its musl and libstdc++, so it must run on the release it was built on.
+FROM alpine:3.23 AS runtime
 ARG KASPAD_VERSION
 RUN apk --no-cache add ca-certificates tini libgcc libstdc++ \
     && addgroup -S kaspa \

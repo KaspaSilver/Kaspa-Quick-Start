@@ -120,14 +120,17 @@ irm https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/uninsta
 ```
 
 Both do exactly the same thing and take the same options. By default this is a
-**true uninstall — nothing from the install is left behind**: the containers, the
+**true uninstall: nothing from the install is left behind**. The containers, the
 built images, the network, every data volume (including the synced blockchain),
 and the install directory are all removed. A later reinstall starts clean and
 re-syncs the chain from scratch (that takes hours).
 
-If you'd rather a reinstall be **instant**, add `--keep-data` (Linux/macOS) or
-`-KeepData` (Windows) — it keeps the synced chain, the app data and the install
-directory, so a reinstall re-adopts them and your node is already synced:
+If you'd rather a reinstall **skip the re-sync**, add `--keep-data` (Linux/macOS)
+or `-KeepData` (Windows). It keeps the synced chain, the app data and the install
+directory, so a reinstall re-adopts them and your node is already synced. The
+images are removed either way, so a reinstall still builds or downloads them
+again: on amd64 that takes minutes, while on arm64 (Apple Silicon, Raspberry Pi)
+the node compiles from source again, which takes 30 to 60 minutes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/uninstall.sh | bash -s -- --keep-data
@@ -503,7 +506,8 @@ screen, when you press Install on Kaspad.
 --dir <path>          install location (default ~/.kaspa-node): a new or empty folder, or an earlier install
 --gui-port <port>     control panel port (default 8420)
 --bind <address>      address the panel listens on (default 127.0.0.1)
---password <pass>     require a password to open the panel
+--password <pass>     require a password to open the panel (visible to other local users
+                      while it runs; KASPA_ADMIN_PASSWORD in the environment is not)
 --no-password         drop a password set by an earlier run (the panel then asks for a new one)
 --version <vX.Y.Z>    install a specific kaspad release
 --stack-repo <o/r>    repository to fetch the stack from (default KaspaSilver/Kaspa-Quick-Start)
@@ -537,8 +541,27 @@ proxy host (HTTPS) over a wider bind. If you do widen it (Global settings →
 "Reachable from other machines", or the installer):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install.sh | bash -s -- --password 'something-long' --bind 0.0.0.0
+printf 'Panel password: '; stty -echo; read -r KASPA_ADMIN_PASSWORD; stty echo; echo
+export KASPA_ADMIN_PASSWORD
+curl -fsSL https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install.sh | bash -s -- --bind 0.0.0.0
+unset KASPA_ADMIN_PASSWORD
 ```
+
+On Windows, the same from PowerShell (`KASPA_MANAGER_BIND` is what `-Bind` falls
+back to, so the piped one-liner needs no arguments):
+
+```powershell
+$env:KASPA_ADMIN_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Panel password' -AsSecureString)).Password
+$env:KASPA_MANAGER_BIND = '0.0.0.0'
+irm https://raw.githubusercontent.com/KaspaSilver/Kaspa-Quick-Start/main/install.ps1 | iex
+Remove-Item Env:KASPA_ADMIN_PASSWORD, Env:KASPA_MANAGER_BIND
+```
+
+The password is read without echoing and handed over in the environment, so it
+stays out of your shell history and out of the process list. `--password '...'`
+(`-Password` on Windows) still works, but anything on a command line is saved in
+your shell history and, while the installer runs, visible to every other user on
+the machine (`ps`, `/proc/<pid>/cmdline`).
 
 Or keep it loopback-only and forward the port over SSH, which needs no open port
 at all:

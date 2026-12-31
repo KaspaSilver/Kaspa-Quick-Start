@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { NGINX_CONF_D, NGINX_SNIPPETS } from './paths.js';
 import { docker, PROXY_CONTAINER } from './dockerctl.js';
 import { htpasswdLine } from './auth.js';
@@ -95,10 +96,29 @@ export function rateLimitOf(proxy) {
 // Target kinds that never share a name with anything, by the label used in errors.
 const OWN_NAME = { grpc: 'Kaspad gRPC', manager: 'This control panel' };
 
+// The group nginx's workers run as in nginx:alpine (user nginx, 101:101).
+const NGINX_GID = 101;
+
+/** An allow entry nginx takes: an IPv4 or IPv6 address, with a prefix that fits it. */
+function allowEntryOk(entry) {
+    const [addr, prefix, extra] = String(entry).trim().split('/');
+    if (extra !== undefined) return false;
+    const family = net.isIP(addr);
+    if (!family) return false;
+    if (prefix === undefined) return true;
+    if (!/^\d{1,3}$/.test(prefix)) return false;
+    return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
 /** Throws on anything that would let a value escape into the nginx grammar. */
 export function validateProxy(proxy, { existing = [], panelHasPassword = true, names = null } = {}) {
     const errors = [];
     const domain = String(proxy.domain || '').trim().toLowerCase();
+    // What is checked is what gets saved and rendered: a value checked trimmed but written as
+    // sent (a host of "lan-box ") produced a file nginx refused, and every name went down.
+    proxy.domain = domain;
+    if (proxy.target?.kind === 'custom') proxy.target.host = String(proxy.target.host || '').trim();
+    if (Array.isArray(proxy.allowlist)) proxy.allowlist = proxy.allowlist.map((e) => String(e).trim()).filter(Boolean);
 
     // Publishing the panel is the one way to undo the "it is only on loopback"
     // assumption that lets it run without a password. nginx reaches the manager
@@ -190,7 +210,7 @@ export function validateProxy(proxy, { existing = [], panelHasPassword = true, n
     }
 
     for (const entry of proxy.allowlist ?? []) {
-        if (!/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(String(entry).trim())) errors.push(`"${entry}" is not a valid IP or CIDR.`);
+        if (!allowEntryOk(entry)) errors.push(`"${entry}" is not a valid IP or CIDR.`);
     }
 
     if (proxy.id && !ID_RE.test(proxy.id)) errors.push('Invalid proxy id.');
@@ -233,7 +253,7 @@ export function upstreamFor(proxy, nodeConfig) {
         default:
             return {
                 scheme: proxy.target.scheme || 'http',
-                host: proxy.target.host,
+                host: String(proxy.target.host ?? '').trim(),
                 port: Number(proxy.target.port),
                 websocket: Boolean(proxy.websocket),
                 grpc: false,
@@ -979,7 +999,16 @@ server {
     for (const proxy of proxies) {
         const htpasswd = path.join(NGINX_SNIPPETS, `${proxy.id}.htpasswd`);
         if (proxy.auth?.enabled && proxy.auth.htpasswd) {
-            writeFileAtomic(htpasswd, `${proxy.auth.htpasswd}\n`);
+            // 0640 and nginx's group (101 in nginx:alpine): its workers read the file themselves,
+            // and nobody else on the host needs these hashes, which are quick to crack.
+            writeFileAtomic(htpasswd, `${proxy.auth.htpasswd}\n`, { mode: 0o640 });
+            try {
+                fs.chownSync(htpasswd, 0, NGINX_GID);
+            } catch {
+                // Not root, or a filesystem without owners: nginx could not read a 0640 file
+                // there, and a password it cannot read answers every visitor with an error.
+                fs.chmodSync(htpasswd, 0o644);
+            }
         } else if (fs.existsSync(htpasswd)) {
             fs.rmSync(htpasswd);
         }

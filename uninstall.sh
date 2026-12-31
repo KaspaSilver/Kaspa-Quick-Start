@@ -9,9 +9,11 @@
 # (including the synced blockchain), and the install directory. A later reinstall
 # starts clean and re-syncs the chain from scratch (that takes hours).
 #
-# Want a reinstall to be instant instead? Pass --keep-data: it keeps the synced
+# Want a reinstall without the re-sync? Pass --keep-data: it keeps the synced
 # chain, the app data volumes and the install directory, so a reinstall re-adopts
-# them and the node is already synced.
+# them and the node is already synced. The images still go either way, so a
+# reinstall builds or downloads them again (on arm64 the node compiles from
+# source, 30 to 60 minutes).
 #
 # Docker itself is deliberately never touched. It is shared machine-wide, and
 # uninstalling it would take every unrelated container, image and volume with
@@ -46,7 +48,7 @@ else
 fi
 ASSUME_YES="${KASPA_YES:-0}"
 # A true uninstall by default: wipe everything, so nothing lingers. --keep-data
-# opts into keeping the synced chain + install dir for an instant reinstall.
+# opts into keeping the synced chain + install dir, so a reinstall needs no re-sync.
 KEEP_DATA=0
 KEEP_BASE_IMAGES=0
 # The loop below consumes the arguments; the "re-run with sudo" hint needs them.
@@ -66,8 +68,10 @@ Usage: uninstall.sh [options]
   --dir <path>          Install directory (default: the install this script is
                         in, else ~/.kaspa-node)
   --keep-data           Keep the synced blockchain, the app data volumes and the
-                        install directory, so a reinstall is instant (already
-                        synced). Without this, uninstall removes everything.
+                        install directory, so a reinstall needs no re-sync. The
+                        images are removed either way and are built or
+                        downloaded again on reinstall. Without this, uninstall
+                        removes everything.
   --delete-data         Full wipe (the default): also removes the chain, the data
                         volumes and the install directory. Accepted for clarity.
   --keep-base-images    Keep the images the stack pulled (postgres, nginx
@@ -171,7 +175,15 @@ lock_stack_dir() {
     fi
     LOCK_HELD="$lock"
     trap release_lock EXIT
-    { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$lock/pid" 2>/dev/null || true
+    write_lock_pid "$lock"
+}
+
+# As install.sh does it (see its write_lock_pid): this may be root in a folder its user
+# controls, so only into a real folder this run's own account owns, and only as a new file.
+write_lock_pid() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    [ -n "$(find "$1" -maxdepth 0 -uid "$(id -u)" 2>/dev/null)" ] || return 0
+    ( set -C; { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$1/pid" ) 2>/dev/null || true
 }
 
 release_lock() {
@@ -190,11 +202,11 @@ main() {
 printf '\n%sRemove the Kaspa one-click node%s\n' "$B" "$R"
 printf '%s  directory %s%s\n' "$DIM" "$STACK_DIR" "$R"
 if [ "$KEEP_DATA" = "1" ]; then
-    printf '%s  chain + app data and %s will be KEPT (a reinstall is instant)%s\n\n' "$DIM" "$STACK_DIR" "$R"
+    printf '%s  chain + app data and %s will be KEPT (a reinstall needs no re-sync; images are rebuilt)%s\n\n' "$DIM" "$STACK_DIR" "$R"
 else
     printf '%s  EVERYTHING is removed: containers, images, network, the chain +%s\n' "$YLW" "$R"
     printf '%s  all app data, and %s. A reinstall re-syncs from scratch (hours).%s\n' "$YLW" "$STACK_DIR" "$R"
-    printf '%s  run with --keep-data to keep the chain for an instant reinstall%s\n\n' "$DIM" "$R"
+    printf '%s  run with --keep-data to keep the chain, so a reinstall needs no re-sync%s\n\n' "$DIM" "$R"
 fi
 
 confirm "Proceed?" || { echo "Nothing was removed."; exit 0; }
@@ -255,6 +267,14 @@ else
         [ -n "$image" ] || continue
         d rmi -f "$image" >/dev/null 2>&1 && ok "removed image $image" || true
     done < <(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^kaspa-(one-click|quick-start)/' || true)
+    # And what no name matches: the untagged (<none>) images a rebuild under the same tag
+    # leaves behind. Compose labels everything it builds with the project's name, so those
+    # are found by that label, the same as the volumes below.
+    n=0
+    for id in $(d images -q --filter 'label=com.docker.compose.project=kaspa-node' 2>/dev/null | sort -u || true); do
+        d rmi -f "$id" >/dev/null 2>&1 && n=$((n + 1)) || true
+    done
+    [ "$n" = 0 ] || ok "removed $n more image(s) this stack built, untagged ones from rebuilds included"
 
     if [ "$KEEP_BASE_IMAGES" = "0" ]; then
         # Images the stack pulled: the ones it runs as they are, the bases its own
@@ -266,13 +286,13 @@ else
         # containerd store record no parent. Removing the base then takes nothing
         # from that image (the layers it shares stay with it), and that project pulls
         # the base again on its next build.
-        for image in libretranslate/libretranslate:latest nextcloud:stable \
+        for image in nextcloud:stable \
                      certbot/certbot:latest nextcloud/aio-imaginary:latest \
                      $(d images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
-                         | grep -E '^(kaspanet/cpuminer:|nextcloud:[0-9]+$)' || true) \
+                         | grep -E '^(kaspanet/cpuminer:|libretranslate/libretranslate:|nextcloud:[0-9]+$)' || true) \
                      nginx:1.27-alpine cloudflare/cloudflared:2026.10.2 \
                      postgres:17-alpine mariadb:10.11 redis:7-alpine \
-                     node:22-alpine alpine:3.21 rust:1.91-alpine3.23 rust:1.95-alpine3.23 python:3.12-alpine; do
+                     node:22-alpine alpine:3.21 alpine:3.23 rust:1.91-alpine3.23 rust:1.95-alpine3.23 python:3.12-alpine; do
             d image inspect "$image" >/dev/null 2>&1 || continue
             if [ -n "$(d ps -aq --filter "ancestor=$image" 2>/dev/null)" ]; then
                 ok "kept image $image (another project's containers use it)"
@@ -372,7 +392,7 @@ elif [ -d "$STACK_DIR" ]; then
 else
     printf '\n%sDone.%s Nothing from the install is left: every container, image, volume,\n' "$GRN$B" "$R"
     printf 'the network and %s are gone. Only Docker itself was left installed.\n' "$STACK_DIR"
-    printf '%sNext time, uninstall with --keep-data to keep the chain for an instant reinstall.%s\n\n' "$DIM" "$R"
+    printf '%sNext time, uninstall with --keep-data to keep the chain, so a reinstall needs no re-sync.%s\n\n' "$DIM" "$R"
 fi
 
 }

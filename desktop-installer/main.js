@@ -73,13 +73,29 @@ function start() {
     return true;
   });
 
+  // Only this machine's own panel. Parsed rather than matched: a pattern that checks only
+  // how the string starts lets http://localhost:1@evil.example (a user name, then the real
+  // host) through.
   ipcMain.handle('panel:open', (_e, url) => {
-    if (typeof url === 'string' && /^https?:\/\/localhost:\d+/.test(url)) shell.openExternal(url);
+    const target = panelUrl(url);
+    if (target) shell.openExternal(target);
   });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+}
+
+// The URL as it will be opened, or null unless it is http(s) on localhost or 127.0.0.1,
+// with no user name or password in it.
+function panelUrl(url) {
+  if (typeof url !== 'string') return null;
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') return null;
+  if (u.username || u.password) return null;
+  return u.href;
 }
 
 app.on('window-all-closed', () => {

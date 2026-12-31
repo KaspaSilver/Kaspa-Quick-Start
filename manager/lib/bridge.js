@@ -112,6 +112,8 @@ export function validateBridgeConfig(input) {
         // The bridge serves its dashboard on 3030 and a Prometheus endpoint per
         // instance from 2114 up; a stratum listener on those would collide.
         if (port === DASHBOARD_PORT) errors.push(`Port ${port} is used by the bridge dashboard.`);
+        // Where the testnet bridge publishes its dashboard on the host (writeTestnetBridgeFiles).
+        if (port === DASHBOARD_PORT + TESTNET_STRATUM_OFFSET) errors.push(`Port ${port} is where the testnet bridge's dashboard is published. Pick another.`);
         if (port >= 2114 && port <= 2114 + 8) errors.push(`Port ${port} is reserved for the bridge's metrics endpoints.`);
         if (port + TESTNET_STRATUM_OFFSET === DASHBOARD_PORT) {
             errors.push(`Port ${port} would put testnet mining on ${DASHBOARD_PORT}, the testnet bridge's dashboard.`);

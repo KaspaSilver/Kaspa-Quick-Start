@@ -323,7 +323,9 @@ services:
   # this stack's private network only the webserver and the admin API can reach
   # it, and it needs no authentication because nothing else can.
   libretranslate:
-    image: libretranslate/libretranslate:latest
+    # Pinned like the other pulled images, so an install gets the release it was tested
+    # with. LIBRETRANSLATE_VERSION in .env overrides it.
+    image: libretranslate/libretranslate:${LIBRETRANSLATE_VERSION:-v1.11.0}
     container_name: kaspa-node-libretranslate
     hostname: libretranslate
     profiles: ["translate"]
@@ -545,7 +547,8 @@ services:
   # reward address and thread count to .env from Mining (Testnet view). On Testnet 14
   # conf/mining-testnet.yml adds --mine-when-not-synced (manager/lib/cpuminer.js).
   cpuminer-testnet:
-    image: kaspanet/cpuminer:${CPUMINER_VERSION:-latest}
+    # Pinned to a release; CPUMINER_VERSION in .env overrides it.
+    image: kaspanet/cpuminer:${CPUMINER_VERSION:-v0.2.7}
     container_name: kaspa-node-cpuminer-testnet
     profiles: ["testnet-cpuminer"]
     restart: unless-stopped

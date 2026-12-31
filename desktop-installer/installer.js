@@ -332,9 +332,18 @@ function run(base, posixArgs, winArgs, { onLine = () => {}, onDone = () => {} } 
   // One place that every output path feeds (the pkexec pipe on Linux, the tailed
   // log file on macOS/Windows), so the panel URL and the Docker cue are caught
   // whichever way a line arrives.
+  // The panel's address is the one on the script's own summary line ("Control panel
+  // http://localhost:N", the same in install.sh and install.ps1), and nothing after it can
+  // change it: the script then prints the panel's `docker logs`, where a localhost address
+  // with some other port (one inside the container) would otherwise win. Before that line,
+  // the latest address seen, as a fallback.
+  let panelUrlFinal = false;
   const handleLine = (line) => {
     const m = line.match(/https?:\/\/localhost:\d+/);
-    if (m) panelUrl = m[0];
+    if (m && !panelUrlFinal) {
+      panelUrl = m[0];
+      panelUrlFinal = /^\s*Control panel\s/.test(line.replace(/\x1b\[[0-9;]*m/g, ''));
+    }
     // The moment the script reaches Docker Desktop, open it ourselves from the
     // user's session so it actually appears and the daemon can come up.
     if (needsDockerDesktop && !dockerOpened && /Starting Docker Desktop|Waiting for the Docker daemon/i.test(line)) {

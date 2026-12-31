@@ -20,7 +20,7 @@ param(
     # Loopback by default. The panel ships without a password, and it drives the
     # Docker socket, so binding it anywhere reachable would hand the host to
     # whoever finds the port. -Password is what makes a wider bind reasonable.
-    [string] $Bind       = '127.0.0.1',
+    [string] $Bind       = $(if ($env:KASPA_MANAGER_BIND) { $env:KASPA_MANAGER_BIND } else { '127.0.0.1' }),
     [string] $Password   = $env:KASPA_ADMIN_PASSWORD,
     [switch] $NoPassword,
     [string] $Version    = $env:KASPA_VERSION,
@@ -79,6 +79,10 @@ if ($OutDir) {
     } catch {
         exit 1
     }
+    # For the install that follows in this same process: it is the desktop app's (see Die),
+    # and it is for this user, who may not be the administrator it runs as (Get-OtherUser).
+    $global:KqsDesktopRun = $true
+    $global:KqsDesktopUser = $OutUser
     return
 }
 
@@ -93,10 +97,23 @@ $ManagerImage = 'kaspa-one-click/manager:1'
 $SelfDir = $null
 if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) { $SelfDir = Split-Path -Parent $PSCommandPath }
 
+# How a failure ends this. exit ends the PowerShell process, which is right when it runs
+# from a file, or for the desktop app (its process exists only for this run, and its
+# finally block still leaves the result). Run as `irm ... | iex`, that process is the
+# person's own window, and exit would close it along with the reason it stopped. There a
+# failure throws instead, and the window stays open with the message in it.
+$UseExit = [bool]$PSCommandPath -or [bool](Get-Variable -Name KqsDesktopRun -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+
 function Say  { param($m) Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   { param($m) Write-Host "  ok $m" -ForegroundColor Green }
 function Warn { param($m) Write-Host "warn $m" -ForegroundColor Yellow }
-function Die  { param($m) Write-Host "fail $m" -ForegroundColor Red; Unlock-StackDir; exit 1 }
+function Die  {
+    param($m)
+    Write-Host "fail $m" -ForegroundColor Red
+    Unlock-StackDir
+    if ($UseExit) { exit 1 }
+    throw 'The install stopped. The reason is above.'
+}
 
 # One install or uninstall at a time in a folder: two at once would remove and copy the same
 # folders and build together, and the desktop app's run carries on after its window is
@@ -215,7 +232,7 @@ function Update-SessionPath {
         (Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin'),
         (Join-Path $env:ProgramFiles 'Docker\Docker')
     )) {
-        if ((Test-Path $bin) -and (";$env:Path;" -notlike "*;$bin;*")) {
+        if ((Test-Path -LiteralPath $bin) -and (";$env:Path;" -notlike "*;$bin;*")) {
             $env:Path = "$env:Path;$bin"
         }
     }
@@ -326,7 +343,7 @@ function Install-Docker {
     if ($LASTEXITCODE -ne 0) { Warn "winget exited with $LASTEXITCODE - continuing." }
 
     $exe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-    if (Test-Path $exe) {
+    if (Test-Path -LiteralPath $exe) {
         Say 'Starting Docker Desktop'
         Start-Process -FilePath $exe | Out-Null
     } else {
@@ -343,20 +360,78 @@ function Enable-DockerAutostart {
     # -Autostart is Docker's own flag for starting minimised, so no window pops
     # up at every login.
     $exe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-    if (-not (Test-Path $exe) -and ${env:ProgramFiles(x86)}) {
+    if (-not (Test-Path -LiteralPath $exe) -and ${env:ProgramFiles(x86)}) {
         $exe = Join-Path ${env:ProgramFiles(x86)} 'Docker\Docker\Docker Desktop.exe'
     }
-    if (-not (Test-Path $exe)) {
+    if (-not (Test-Path -LiteralPath $exe)) {
         Warn "Could not find Docker Desktop to set it to start at login. Turn on Settings > General > 'Start Docker Desktop when you sign in' yourself."
         return
     }
+    # For the person installing, which is not always this account: see Get-OtherUser. Their
+    # Run key is in their own hive, loaded under HKEY_USERS while they are signed in.
+    $other = Get-OtherUser
+    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $whom = 'you sign in'
+    if ($other) {
+        $hive = "Registry::HKEY_USERS\$($other.Sid.Value)"
+        if (-not (Test-Path -LiteralPath $hive)) {
+            Warn "Could not set Docker Desktop to start when $($other.Name) signs in: their settings are not loaded (they are not signed in). Signed in as them, turn on Docker Desktop > Settings > General > 'Start Docker Desktop when you sign in'."
+            return
+        }
+        $run = "$hive\Software\Microsoft\Windows\CurrentVersion\Run"
+        $whom = "$($other.Name) signs in"
+    }
     try {
-        $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        New-ItemProperty -Path $run -Name 'Docker Desktop' -Value "`"$exe`" -Autostart" `
+        if (-not (Test-Path -LiteralPath $run)) { New-Item -Path $run -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -LiteralPath $run -Name 'Docker Desktop' -Value "`"$exe`" -Autostart" `
             -PropertyType String -Force -ErrorAction Stop | Out-Null
-        Ok 'Docker Desktop is set to start when you sign in'
+        Ok "Docker Desktop is set to start when $whom"
     } catch {
         Warn "Could not set Docker to start at login. Turn on Settings > General > 'Start Docker Desktop when you sign in' yourself."
+    }
+}
+
+# The account this install is for, when that is not the one this runs as: run by the desktop
+# app, someone else's administrator password may have been typed into UAC, and then this
+# runs as that administrator, whose HKCU and group memberships are not the person's. The app
+# names its own user (-OutUser, a SID or DOMAIN\name), in the call that makes the log folder
+# (kept for this run) or here. $null when it is this same account, or nobody was named.
+# Worked out once.
+$script:OtherUserKnown = $false
+$script:OtherUser = $null
+function Get-OtherUser {
+    if ($script:OtherUserKnown) { return $script:OtherUser }
+    $script:OtherUserKnown = $true
+    $who = $OutUser
+    if (-not $who) { $who = Get-Variable -Name KqsDesktopUser -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+    if (-not $who) { return $null }
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    try {
+        $sid = if ($who -like 'S-1-*') { New-Object $sidType $who } else { (New-Object System.Security.Principal.NTAccount $who).Translate($sidType) }
+    } catch {
+        Warn "Could not look up the account $($who), so Docker's per-user settings are made for this account instead."
+        return $null
+    }
+    if ($sid.Value -eq [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { return $null }
+    $name = $sid.Value
+    try { $name = $sid.Translate([System.Security.Principal.NTAccount]).Value } catch { }
+    $script:OtherUser = [pscustomobject]@{ Sid = $sid; Name = $name }
+    return $script:OtherUser
+}
+
+# Docker Desktop runs only for members of docker-users. Its installer adds the account that
+# ran it, which here may be the administrator who approved UAC rather than the person, so
+# they are added too. It takes effect the next time they sign in.
+function Grant-DockerUsers {
+    $other = Get-OtherUser
+    if (-not $other) { return }
+    try {
+        Add-LocalGroupMember -Group 'docker-users' -Member $other.Sid.Value -ErrorAction Stop
+        Ok "Added $($other.Name) to the docker-users group (it takes effect the next time they sign in)"
+    } catch {
+        if ("$($_.FullyQualifiedErrorId)" -like 'MemberExists*') { return }
+        Warn "Could not add $($other.Name) to the docker-users group, which Docker Desktop needs: $($_.Exception.Message)"
+        Warn "In an administrator PowerShell, run: net localgroup docker-users `"$($other.Name)`" /add"
     }
 }
 
@@ -376,7 +451,7 @@ function Initialize-Docker {
             }
             Say 'Docker is installed but not responding - trying to start Docker Desktop'
             $exe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-            if (Test-Path $exe) { Start-Process -FilePath $exe | Out-Null }
+            if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe | Out-Null }
             if (-not (Wait-Docker 180)) { Die "Docker is installed but its engine did not start.`n$script:VIRT_HELP" }
         } else {
             if ($SkipDockerInstall) { Die 'Docker is not available and -SkipDockerInstall was given.' }
@@ -398,6 +473,7 @@ function Initialize-Docker {
     # Runs whether Docker was already here or we just installed it, so the daemon
     # (and therefore the whole stack) is back on its own after any reboot.
     Enable-DockerAutostart
+    Grant-DockerUsers
 }
 
 # ---------------------------------------------------------------- stack ----
@@ -416,7 +492,7 @@ function Invoke-Compose {
     param([Parameter(ValueFromRemainingArguments = $true)] $ComposeArgs)
     $files = @('-f', (Join-Path $StackDir 'docker-compose.yml'))
     $ports = Join-Path $StackDir 'conf\ports.yml'
-    if (Test-Path $ports) { $files += @('-f', $ports) }
+    if (Test-Path -LiteralPath $ports) { $files += @('-f', $ports) }
     # docker compose writes all its build and pull progress to stderr, which
     # under 'Stop' would abort the install mid-build. Invoke-Native relaxes that
     # for the call; the exit code below is the real success test.
@@ -512,7 +588,7 @@ function Remove-TreeItem {
 # The indexer's run-*.sh as they are now, to tell whether a refresh changed them.
 # Nothing when there are none yet.
 function Get-KachatScriptsStamp {
-    $files = @(Get-ChildItem -Path (Join-Path $StackDir 'kachat') -Filter 'run-*.sh' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $StackDir 'kachat') -Filter 'run-*.sh' -File -ErrorAction SilentlyContinue | Sort-Object Name)
     return (($files | ForEach-Object { "$($_.Name)=$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }) -join ';')
 }
 
@@ -549,8 +625,8 @@ function Get-Stack {
         Invoke-Native { & tar -xzf $archive -C $tmp }
         if ($LASTEXITCODE -ne 0) { Die 'Could not unpack the downloaded archive.' }
         # GitHub wraps the archive in a <repo>-<ref>\ directory.
-        $found = Get-ChildItem -Path $tmp -Directory |
-                 Where-Object { Test-Path (Join-Path $_.FullName 'docker-compose.yml') } |
+        $found = Get-ChildItem -LiteralPath $tmp -Directory |
+                 Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'docker-compose.yml') } |
                  Select-Object -First 1
         if (-not $found) { Die "The archive from $StackRepo@$StackRef did not contain the stack." }
         $src = $found.FullName
@@ -564,26 +640,26 @@ function Get-Stack {
     # generated vhosts - wiping either would cost the user real work.
     foreach ($item in @('docker-compose.yml', 'kaspad', 'manager', 'bridge', 'kachat', 'kassigner', 'uninstall.sh', 'uninstall.ps1', 'README.md')) {
         $from = Join-Path $src $item
-        if (-not (Test-Path $from)) { continue }
+        if (-not (Test-Path -LiteralPath $from)) { continue }
         $to = Join-Path $StackDir $item
         Remove-Tree $to
-        Copy-Item $from $to -Recurse -Force
+        Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
     }
     # Whatever branch the panel was on (System > Experimental), it now runs the one installed
     # here: forget an experimental branch's description and record this ref as the panel's.
     $exp = Join-Path $StackDir 'EXPERIMENTAL.json'
-    if (Test-Path $exp) { Remove-Item $exp -Force }
-    if (Test-Path (Join-Path $src 'EXPERIMENTAL.json')) { Copy-Item (Join-Path $src 'EXPERIMENTAL.json') $exp -Force }
+    if (Test-Path -LiteralPath $exp) { Remove-Item -LiteralPath $exp -Force }
+    if (Test-Path -LiteralPath (Join-Path $src 'EXPERIMENTAL.json')) { Copy-Item -LiteralPath (Join-Path $src 'EXPERIMENTAL.json') -Destination $exp -Force }
     New-Item -ItemType Directory -Force -Path (Join-Path $StackDir 'conf') | Out-Null
-    Set-Content -Path (Join-Path $StackDir 'conf\panel-ref') -Value $StackRef -NoNewline -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $StackDir 'conf\panel-ref') -Value $StackRef -NoNewline -Encoding ascii
     # The commit just installed, for the panel's own update check. Unknown (a local
     # checkout, or GitHub's API unreachable) means no update is ever claimed.
     $installed = Join-Path $StackDir 'conf\panel-installed'
     if ($sha) {
         # LF line endings: the panel reads it on Linux.
         Write-TextFile $installed "repo=$StackRepo`nref=$StackRef`nsha=$sha`n"
-    } elseif (Test-Path $installed) {
-        Remove-Item $installed -Force
+    } elseif (Test-Path -LiteralPath $installed) {
+        Remove-Item -LiteralPath $installed -Force
     }
 
     # The manager writes nginx's configuration into these as soon as it boots,
@@ -598,7 +674,7 @@ function Get-Stack {
     # It seeds what the panel defaults to: P2P, and the wRPC-JSON channel the
     # panel speaks. gRPC and wRPC Borsh stay unbound until something asks.
     $argsFile = Join-Path $StackDir 'conf\kaspad.args'
-    if (-not (Test-Path $argsFile)) {
+    if (-not (Test-Path -LiteralPath $argsFile)) {
         Write-TextFile $argsFile @'
 # Seeded by install.ps1; regenerated by the control panel when you change settings.
 # --appdir, --yes and --utxoindex are added by the container entrypoint; the
@@ -617,7 +693,7 @@ function Get-Stack {
     # No published ports. The node talks out to the network either way; letting
     # the world talk back is a decision made in the panel.
     $portsFile = Join-Path $StackDir 'conf\ports.yml'
-    if (-not (Test-Path $portsFile)) {
+    if (-not (Test-Path -LiteralPath $portsFile)) {
         Write-TextFile $portsFile @'
 # Regenerated by the control panel whenever you change which ports are public.
 services:
@@ -632,7 +708,7 @@ services:
     # checkout made without .gitattributes gives them CRLF, and a CRLF run-*.sh
     # fails on its first line, so the indexer crash-loops.
     $lfScripts = @(Join-Path $StackDir 'kaspad\entrypoint.sh')
-    $lfScripts += @(Get-ChildItem -Path (Join-Path $StackDir 'kachat') -Filter '*.sh' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $lfScripts += @(Get-ChildItem -LiteralPath (Join-Path $StackDir 'kachat') -Filter '*.sh' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     foreach ($lf in $lfScripts) {
         if (Test-Path -LiteralPath $lf) { Write-TextFile $lf ([System.IO.File]::ReadAllText($lf)) }
     }
@@ -676,7 +752,7 @@ function New-RandomHex {
 
 function Read-EnvValue {
     param([string] $Path, [string] $Key)
-    if (-not (Test-Path $Path)) { return '' }
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
     foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
         if ($line -match "^$Key=(.*)$") { return $Matches[1] }
     }
@@ -700,11 +776,11 @@ Get-Stack
 # changes the panel port, its bind and the kaspad version itself, and a
 # reinstall must not quietly undo those (kachat-audits KQS-004).
 $envFile = Join-Path $StackDir '.env'
-if (Test-Path $envFile) {
+if (Test-Path -LiteralPath $envFile) {
     $v = Read-EnvValue $envFile 'GUI_PORT'
     if ($v -and -not $PSBoundParameters.ContainsKey('GuiPort') -and -not $env:KASPA_GUI_PORT) { $GuiPort = [int]$v }
     $v = Read-EnvValue $envFile 'MANAGER_BIND'
-    if ($v -and -not $PSBoundParameters.ContainsKey('Bind')) { $Bind = $v }
+    if ($v -and -not $PSBoundParameters.ContainsKey('Bind') -and -not $env:KASPA_MANAGER_BIND) { $Bind = $v }
     $v = Read-EnvValue $envFile 'KASPAD_VERSION'
     if ($v -and -not $Version) { $Version = $v }
 }
@@ -730,7 +806,7 @@ if (-not $existingSecret) { $existingSecret = New-RandomHex 32 }
 $envHeader = '# Generated by install.ps1. Delete this file only if you also remove the stack.'
 $installerKeys = '^(STACK_DIR|KASPAD_VERSION|KASPAD_REPO_URL|UPSTREAM_REPO|GUI_PORT|MANAGER_BIND|HTTP_PORT|HTTPS_PORT|SESSION_SECRET|ADMIN_PASSWORD_HASH)='
 $keptLines = @()
-if (Test-Path $envFile) {
+if (Test-Path -LiteralPath $envFile) {
     $keptLines = @([System.IO.File]::ReadAllLines($envFile) | Where-Object {
         $_ -notmatch $installerKeys -and $_ -ne $envHeader -and $_.Trim() -ne '' -and $_ -notmatch '^# Generated by install\.(sh|ps1)\.'
     })

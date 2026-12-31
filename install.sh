@@ -180,6 +180,40 @@ if [ "$(id -u)" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 fi
 
+# Run from the desktop app on macOS this is root (`do shell script ... with administrator
+# privileges`), but Docker Desktop belongs to one person: its settings, its window and the
+# docker CLI's files in ~/.docker are theirs. This is the person signed in at the screen,
+# so those steps run as them (as_mac_user). All empty when this is not root on macOS, or
+# nobody is signed in, and then everything runs as before.
+MAC_USER=""
+MAC_UID=""
+MAC_GID=""
+MAC_HOME=""
+if [ "$PLATFORM" = macos ] && [ "$(id -u)" -eq 0 ]; then
+    MAC_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+    case "$MAC_USER" in "" | root | loginwindow | _mbsetupuser | *[!A-Za-z0-9._-]*) MAC_USER="" ;; esac
+    if [ -n "$MAC_USER" ]; then
+        MAC_UID="$(id -u "$MAC_USER" 2>/dev/null || true)"
+        MAC_GID="$(id -g "$MAC_USER" 2>/dev/null || true)"
+        # dscl puts a value with a space in it on a line of its own, after the key.
+        MAC_HOME="$(dscl . -read "/Users/$MAC_USER" NFSHomeDirectory 2>/dev/null \
+            | awk 'NR == 1 { sub(/^NFSHomeDirectory:[ ]*/, ""); v = $0; next } { sub(/^ /, ""); v = v $0 } END { print v }' || true)"
+        case "$MAC_HOME" in /?*) ;; *) MAC_HOME="/Users/$MAC_USER" ;; esac
+        case "$MAC_UID:$MAC_GID" in *[!0-9:]* | :* | *:) MAC_USER=""; MAC_UID=""; MAC_GID=""; MAC_HOME="" ;; esac
+        [ "$MAC_UID" != 0 ] || { MAC_USER=""; MAC_UID=""; MAC_GID=""; MAC_HOME=""; }
+    fi
+fi
+
+# Runs a command as that person, in their own login session, so an app it opens appears on
+# their screen and a file it writes stays theirs. As this user when there is no such person.
+as_mac_user() {
+    if [ -n "$MAC_USER" ]; then
+        launchctl asuser "$MAC_UID" sudo -u "$MAC_USER" -H "$@"
+    else
+        "$@"
+    fi
+}
+
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not installed."; }
 need curl
 need tar
@@ -189,6 +223,58 @@ need tar
 # Docker may be installed but only reachable as root (fresh Linux install, user
 # not yet in the docker group). Track that once and reuse it everywhere.
 DOCKER_SUDO=""
+
+# Root's docker CLI keeps its own files (buildx's builders and activity records, contexts)
+# under DOCKER_CONFIG, which is ~/.docker by default. `do shell script` keeps the person's
+# HOME, so that was their ~/.docker, and root-owned files left there stop Docker Desktop and
+# their own docker commands from updating them. So on macOS, run as root for someone signed
+# in, root's docker gets a private folder for this run (removed at the end, by on_exit),
+# and talks to the engine the person's own docker CLI points at (use_mac_docker_host).
+# A DOCKER_CONFIG or DOCKER_HOST the caller set is left alone.
+ROOT_DOCKER_CONFIG=""
+CALLER_DOCKER_HOST=$([ -n "${DOCKER_HOST:-}" ] && echo 1 || echo 0)
+
+setup_mac_root_docker() {
+    [ -n "$MAC_USER" ] && [ -z "${DOCKER_CONFIG:-}" ] || return 0
+    ROOT_DOCKER_CONFIG="$(umask 077; mktemp -d /tmp/kqs-docker.XXXXXXXX)" \
+        || die "Could not make a private folder for the docker command's settings."
+    # Plugins (compose, buildx) are found where Docker Desktop and Homebrew put them, and in
+    # the person's own ~/.docker/cli-plugins, which Docker Desktop fills with links.
+    local home_json; home_json="$(printf '%s' "$MAC_HOME" | sed 's/[\\"]/\\&/g')"
+    printf '{\n  "cliPluginsExtraDirs": [\n    "/Applications/Docker.app/Contents/Resources/cli-plugins",\n    "/opt/homebrew/lib/docker/cli-plugins",\n    "/usr/local/lib/docker/cli-plugins",\n    "%s/.docker/cli-plugins"\n  ]\n}\n' \
+        "$home_json" > "$ROOT_DOCKER_CONFIG/config.json" \
+        || die "Could not write the docker command's settings in $ROOT_DOCKER_CONFIG."
+    export DOCKER_CONFIG="$ROOT_DOCKER_CONFIG"
+    reclaim_mac_docker_dir
+}
+
+# The engine the person's own docker CLI talks to (its current context), for root's, which
+# has none of their contexts. Asked again before each probe: Docker Desktop's first run is
+# what moves them to its own context, and its socket in their home.
+use_mac_docker_host() {
+    [ -n "$ROOT_DOCKER_CONFIG" ] && [ "$CALLER_DOCKER_HOST" = 0 ] || return 0
+    local cli host
+    cli="$(command -v docker 2>/dev/null)" || return 0
+    host="$(sudo -u "$MAC_USER" -H env -u DOCKER_HOST -u DOCKER_CONFIG -u DOCKER_CONTEXT \
+        "$cli" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null | head -n1 || true)"
+    if [ -n "$host" ]; then export DOCKER_HOST="$host"; fi
+}
+
+# Earlier versions ran root's docker against the person's ~/.docker and left root-owned
+# files in it. Hand those back. The same care as fetch_stack's chown: only their own real
+# folder, find never follows a link (the start folder included), -execdir works on the bare
+# name inside a folder find has already opened, and -h changes a link, not its target.
+reclaim_mac_docker_dir() {
+    local d="$MAC_HOME/.docker"
+    [ -d "$d" ] && [ ! -L "$d" ] || return 0
+    [ -n "$(find "$d" -maxdepth 0 -uid "$MAC_UID" 2>/dev/null)" ] || return 0
+    [ -n "$(find "$d" -uid 0 -print 2>/dev/null | head -n1)" ] || return 0
+    if env PATH=/usr/bin:/bin:/usr/sbin:/sbin find "$d" -uid 0 -execdir chown -h "$MAC_UID:$MAC_GID" {} + 2>/dev/null; then
+        ok "Gave $MAC_USER back the files in $d that an earlier run left owned by root"
+    else
+        warn "Some files in $d are owned by root. If Docker Desktop reports a permission error, run: sudo chown -R $MAC_USER \"$d\""
+    fi
+}
 
 # `docker info` is not guaranteed to come back. Docker Desktop accepts a
 # connection long before it can answer one, so the call can block for minutes
@@ -234,6 +320,7 @@ docker_ok() {
 resolve_docker_access() {
     command -v docker >/dev/null 2>&1 || return 1
     DOCKER_SUDO=""
+    use_mac_docker_host
     docker_ok && return 0
     # Only Linux has a root-owned daemon socket a plain user may not reach yet.
     # On macOS the daemon belongs to the user, so sudo cannot help. Asking
@@ -388,15 +475,18 @@ install_docker_macos() {
         # else's folder, and the image would then mount as "Docker 1" beside it.
         local mnt; mnt="$(mktemp -d)"
         hdiutil attach "$dmg" -nobrowse -quiet -mountpoint "$mnt" || die "Could not mount Docker.dmg"
-        $SUDO "$mnt/Docker.app/Contents/MacOS/install" --accept-license \
+        # Run as root, --user names the person it is for: Docker's installer then does the
+        # privileged setup for them, instead of for root.
+        $SUDO "$mnt/Docker.app/Contents/MacOS/install" --accept-license ${MAC_USER:+"--user=$MAC_USER"} \
             || { hdiutil detach "$mnt" -quiet || true; die "Docker Desktop installation failed."; }
         hdiutil detach "$mnt" -quiet || true
         rmdir "$mnt" 2>/dev/null || true
         rm -f "$dmg"
+        rmdir "$(dirname "$dmg")" 2>/dev/null || true
     fi
 
     say "Starting Docker Desktop"
-    open -a Docker || warn "Could not start Docker Desktop automatically. Open it from Applications."
+    as_mac_user open -a Docker || warn "Could not start Docker Desktop automatically. Open it from Applications."
 }
 
 # Make sure the Docker daemon comes back by itself after a reboot. This runs on
@@ -425,14 +515,16 @@ enable_docker_autostart_linux() {
 # The macOS equivalent: flip Docker Desktop's "start when you sign in" setting so
 # the daemon is back after a reboot without opening the app by hand. plutil ships
 # with the base system and edits JSON safely; a failure here is never fatal.
+# Run as root (the desktop app), the settings are the signed-in person's, in their home,
+# and plutil runs as them, so the file it writes back stays theirs.
 enable_docker_autostart_macos() {
-    local changed=0 f
+    local changed=0 f home="${MAC_HOME:-$HOME}"
     for f in \
-        "$HOME/Library/Group Containers/group.com.docker/settings-store.json" \
-        "$HOME/Library/Group Containers/group.com.docker/settings.json"; do
+        "$home/Library/Group Containers/group.com.docker/settings-store.json" \
+        "$home/Library/Group Containers/group.com.docker/settings.json"; do
         [ -f "$f" ] || continue
-        if plutil -replace autoStart -bool true "$f" >/dev/null 2>&1 \
-           || plutil -insert autoStart -bool true "$f" >/dev/null 2>&1; then
+        if as_mac_user plutil -replace autoStart -bool true "$f" >/dev/null 2>&1 \
+           || as_mac_user plutil -insert autoStart -bool true "$f" >/dev/null 2>&1; then
             changed=1
         fi
     done
@@ -560,7 +652,7 @@ ensure_docker() {
                 # and its first run waits on the person: the same 8 minutes as after
                 # installing it. Without Docker.app (only a docker command, from
                 # Homebrew or Colima) there is nothing to wait for.
-                if open -a Docker >/dev/null 2>&1; then
+                if as_mac_user open -a Docker >/dev/null 2>&1; then
                     wait_for_docker 480 || die "$(docker_start_help)"
                 fi
             else
@@ -694,8 +786,17 @@ lock_stack_dir() {
             || die "Could not take the lock $lock. If no other install or uninstall is running, delete it and run this again."
     fi
     LOCK_HELD="$lock"
-    trap release_lock EXIT
-    { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$lock/pid" 2>/dev/null || true
+    write_lock_pid "$lock"
+}
+
+# The pid file goes in a folder the folder's owner can reach, and this may be root (the
+# desktop app): a link planted at .kqs-lock or at .kqs-lock/pid would have root write
+# through it. So only into a real folder this run's own account owns (the mkdir above made
+# it), and only as a new file (noclobber), never through a name that already exists.
+write_lock_pid() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    [ -n "$(find "$1" -maxdepth 0 -uid "$(id -u)" 2>/dev/null)" ] || return 0
+    ( set -C; { printf '%s\n' "$$"; ps -p "$$" -o lstart= 2>/dev/null || true; } > "$1/pid" ) 2>/dev/null || true
 }
 
 release_lock() {
@@ -703,6 +804,16 @@ release_lock() {
     # Unless a later run decided this one had stopped and took the lock over.
     case "$(sed -n 1p "$LOCK_HELD/pid" 2>/dev/null || true)" in "$$" | "") rm -rf "$LOCK_HELD" 2>/dev/null || true ;; esac
     LOCK_HELD=""
+}
+
+# However the run ends: the lock goes, and so do the folders it made for itself (the
+# download, and root's private docker settings on macOS).
+FETCH_TMP=""
+on_exit() {
+    release_lock
+    if [ -n "$FETCH_TMP" ]; then rm -rf "$FETCH_TMP" 2>/dev/null || true; fi
+    if [ -n "$ROOT_DOCKER_CONFIG" ]; then rm -rf "$ROOT_DOCKER_CONFIG" 2>/dev/null || true; fi
+    return 0
 }
 
 fetch_stack() {
@@ -713,7 +824,8 @@ fetch_stack() {
         src_dir="$SELF_DIR"
         say "Using the stack files next to this script ($src_dir)"
     else
-        tmp="$(mktemp -d)"
+        tmp="$(mktemp -d)" || die "Could not make a folder to download the stack into."
+        FETCH_TMP="$tmp"
         # The exact commit, so the panel knows which version it runs and can tell when a
         # newer one is out. Downloaded by that commit, so the two cannot differ. Without
         # it (GitHub's API unreachable) the branch is downloaded as before.
@@ -851,6 +963,8 @@ services:
       []
 YAML
     fi
+    # The download is copied in by now.
+    if [ -n "$FETCH_TMP" ]; then rm -rf "$FETCH_TMP"; FETCH_TMP=""; fi
     ok "Stack files are in $STACK_DIR"
 }
 
@@ -1014,9 +1128,11 @@ printf '\n%sKaspa one-click node%s\n' "$B" "$R"
 printf '%sinstall dir%s %s\n' "$DIM" "$R" "$STACK_DIR"
 printf '%spanel%s       http://localhost:%s\n\n' "$DIM" "$R" "$GUI_PORT"
 
+trap on_exit EXIT
 check_stack_dir
 mkdir -p "$STACK_DIR" || die "Could not make $STACK_DIR."
 lock_stack_dir
+setup_mac_root_docker
 ensure_docker
 fetch_stack
 adopt_existing_env
