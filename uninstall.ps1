@@ -125,7 +125,7 @@ $StackDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSP
 # K Nextcloud's two, which older versions made and the panel now keeps on update.
 $StackVolumes = @('kaspa-node-data', 'kaspa-node-bridge-data', 'kaspa-node-kachat-db-data', 'kaspa-node-kachat-app-data',
                   'kaspa-node-nextcloud-db-data', 'kaspa-node-nextcloud-data', 'kaspa-node-libretranslate-models',
-                  'kaspa-node-testnet-data', 'kaspa-node-bridge-testnet-data', 'kaspa-node-kachat-db-testnet-data',
+                  'kaspa-node-testnet-data', 'kaspa-node-bridge-testnet-data', 'kaspa-node-bridge-testnet14-data', 'kaspa-node-kachat-db-testnet-data',
                   'kaspa-node-kachat-app-testnet-data', 'kaspa-node-kachat-names-db-data', 'kaspa-node-kachat-names-db-testnet-data')
 
 # One install or uninstall at a time in a folder, the same lock install.ps1 takes (see its

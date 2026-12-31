@@ -70,6 +70,7 @@ import * as push from './lib/push.js';
 import * as lifecycle from './lib/lifecycle.js';
 import { removeNextcloudLeftovers } from './lib/nextcloud-cleanup.js';
 import * as testnetChain from './lib/testnet-chain.js';
+import { allTestnets, chainParam, isTestnetChain, testnetSpec } from './lib/testnets.js';
 import * as cloudflare from './lib/cloudflare.js';
 import * as host from './lib/host.js';
 import * as bot from './lib/bot.js';
@@ -737,7 +738,8 @@ function dagBlock(b) {
 }
 
 route('GET', /^\/api\/dag\/blocks$/, async (req, res, match, url) => {
-    const client = url.searchParams.get('net') === 'testnet' ? rpcTestnet : rpc;
+    // ?net=testnet reads the testnet node the Testnet view shows (?chain=testnet-10|testnet-14).
+    const client = url.searchParams.get('net') === 'testnet' ? testnetChain.rpcFor(chainFrom(url)) : rpc;
     const ready = await dagReady(client);
     if (!ready.ok) return sendJson(res, 200, { available: false, reason: ready.reason });
     let since = url.searchParams.get('since') || '';
@@ -1070,42 +1072,48 @@ route('POST', /^\/api\/ports\/(p2p|grpc|borsh|json)$/, async (req, res, match) =
     sendJson(res, 202, { ok: true, jobId: job.id, changes });
 });
 
-// Testnet-10 node ports: its own config (conf/node-testnet.json) and override
-// (conf/ports-testnet.yml), so the Testnet view's Ports table never touches -- or
-// restarts -- the mainnet node.
-const KASPAD_TESTNET_CONTAINER = 'kaspa-node-kaspad-testnet';
-// The Testnet view's Kaspad tab: the testnet node's own status and settings.
-// Nothing here reads or writes the mainnet node.
+// The testnet nodes, one per chain (lib/testnets.js): Testnet 10's kaspad-testnet and Testnet
+// 14's kaspad-testnet14, side by side. Every testnet route takes ?chain=testnet-10|testnet-14
+// (the Testnet view's chain buttons), Testnet 10 when it names none. Each node has its own
+// config (conf/node-testnet.json, node-testnet14.json) and ports override, so the Testnet view
+// never touches -- or restarts -- the mainnet node, nor the other testnet's.
+const KASPAD_TESTNET_CONTAINER = testnetSpec('testnet-10').container;
+/** The testnet chain a request is about. */
+const chainFrom = (url) => chainParam(url.searchParams.get('chain'));
+// The Testnet 10 node's wRPC address (the testnet bot reads it too).
 const testnetRpcUrl = (cfg = loadTestnetNodeConfig()) => `ws://kaspad-testnet:${ports(cfg).json}`;
-// The testnet node's own log-reconstructed sync progress (RPC reports blockCount 0 for the
-// whole header and UTXO-set phases, so blocks/headers would sit at 0%).
-const testnetSync = createSyncTracker('kaspa-node-kaspad-testnet');
-// The testnet volume has no size breakdown: its rebuild shows CPU and disk writes only.
-const testnetRebuild = createRebuildMonitor(KASPAD_TESTNET_CONTAINER, 'testnet-10');
-let testnetStartedAt = null;
+// Per node: its own log-reconstructed sync progress (RPC reports blockCount 0 for the whole
+// header and UTXO-set phases, so blocks/headers would sit at 0%), and its index rebuild (the
+// testnet volume has no size breakdown: a rebuild shows CPU and disk writes only).
+const testnetNodes = Object.fromEntries(
+    allTestnets().map((t) => [t.chain, { spec: t, sync: createSyncTracker(t.container), rebuild: createRebuildMonitor(t.container, t.chain), startedAt: null }]),
+);
 
-route('GET', /^\/api\/status-testnet$/, async (req, res) => {
-    const cfg = loadTestnetNodeConfig();
-    rpcTestnet.setUrl(testnetRpcUrl(cfg));
-    const state = await dockerctl.containerState(KASPAD_TESTNET_CONTAINER);
+route('GET', /^\/api\/status-testnet$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const node = testnetNodes[chain];
+    const cfg = loadTestnetNodeConfig(chain);
+    const client = testnetChain.rpcFor(chain);
+    const state = await dockerctl.containerState(node.spec.container);
     const [snapshot, published] = await Promise.all([
-        statusSnapshot(state, rpcTestnet),
-        dockerctl.publishedPorts(KASPAD_TESTNET_CONTAINER).catch(() => []),
+        statusSnapshot(state, client),
+        dockerctl.publishedPorts(node.spec.container).catch(() => []),
     ]);
     const synced = Boolean(snapshot.sync?.isSynced ?? snapshot.info?.isSynced ?? false);
     const dag = snapshot.dag;
     // A recreated testnet node starts a fresh sync session.
-    if (state.startedAt && state.startedAt !== testnetStartedAt) {
-        if (testnetStartedAt !== null) testnetSync.reset();
-        testnetStartedAt = state.startedAt;
+    if (state.startedAt && state.startedAt !== node.startedAt) {
+        if (node.startedAt !== null) node.sync.reset();
+        node.startedAt = state.startedAt;
     }
     const peers = Array.isArray(snapshot.peers?.peerInfo) ? snapshot.peers.peerInfo : [];
     const inbound = peers.filter((p) => p.isOutbound === false).length;
     sendJson(res, 200, {
         testnet: true,
+        chain,
         container: state,
         rpc: { reachable: snapshot.reachable, error: snapshot.error, info: snapshot.info, dag, synced },
-        sync: withRebuildProgress(testnetSync.snapshot({ synced }), testnetRebuild, {
+        sync: withRebuildProgress(node.sync.snapshot({ synced }), node.rebuild, {
             running: state.running,
             bytes: null,
             synced,
@@ -1126,44 +1134,47 @@ route('GET', /^\/api\/status-testnet$/, async (req, res) => {
     });
 });
 
-route('GET', /^\/api\/config-testnet$/, async (req, res) => {
-    const cfg = loadTestnetNodeConfig();
+route('GET', /^\/api\/config-testnet$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const cfg = loadTestnetNodeConfig(chain);
     sendJson(res, 200, {
         config: cfg,
-        // The chains it can run, one at a time; moving between them is POST .../network.
+        chain,
+        // Every testnet, each on its own node (the chain buttons pick which one shows).
         networks: Object.fromEntries(TESTNETS.map((k) => [k, { ...NETWORKS[k] }])),
         argsPreview: ['--appdir=/data', '--yes', '--utxoindex', ...buildArgs(cfg, { indexer: true })],
-        nodeVersion: pinnedNodeVersion(readEnvFile(), { testnet: true }),
+        nodeVersion: pinnedNodeVersion(readEnvFile(), { testnet: chain }),
         optionMin: NODE_OPTION_MIN,
         testnet: true,
     });
 });
 
-route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
+route('PUT', /^\/api\/config-testnet$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const spec = testnetSpec(chain);
     const body = await readBody(req);
-    // Same validation as mainnet, on the chain it is on whatever the form sent: moving to
-    // the other testnet is a rebuild of its own (POST /api/config-testnet/network).
-    const { cfg, errors } = sanitizeNodeConfig({ ...(body.config ?? {}), network: testnetChain.testnetChain() });
-    errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile(), { testnet: true })));
+    // Same validation as mainnet, on this node's chain whatever the form sent.
+    const { cfg, errors } = sanitizeNodeConfig({ ...(body.config ?? {}), network: chain });
+    errors.push(...optionVersionErrors(cfg, pinnedNodeVersion(readEnvFile(), { testnet: chain })));
     if (errors.length) return fail(res, 400, 'The configuration has problems.', { details: errors });
     // Published ports are managed from the Ports table; keep them.
-    cfg.expose = loadTestnetNodeConfig().expose ?? cfg.expose;
+    cfg.expose = loadTestnetNodeConfig(chain).expose ?? cfg.expose;
     saveTestnetNodeConfig(cfg);
-    const job = startJob('Apply testnet node configuration', async (onLine) => {
+    const job = startJob(`Apply ${spec.label} node configuration`, async (onLine) => {
         const args = writeTestnetArgsFile(cfg);
         renderTestnetPortsOverride(cfg);
-        onLine(`kaspad (testnet) arguments: ${args.join(' ')}`);
+        onLine(`kaspad (${chain}) arguments: ${args.join(' ')}`);
         const recreate = async (line) => {
-            const state = await lifecycle.status('node-testnet').catch(() => null);
+            const state = await lifecycle.status(spec.nodeUnit).catch(() => null);
             if (state?.running) {
-                line('Recreating the testnet node with the new settings.');
-                await lifecycle.setRunning('node-testnet', true, line);
+                line(`Recreating the ${spec.label} node with the new settings.`);
+                await lifecycle.setRunning(spec.nodeUnit, true, line);
             } else {
-                line('The testnet node is not running; the settings apply when it starts.');
+                line(`The ${spec.label} node is not running; the settings apply when it starts.`);
             }
         };
-        if (await rebuildingIndex(KASPAD_TESTNET_CONTAINER)) {
-            holdUntilRebuilt(KASPAD_TESTNET_CONTAINER, 'Apply the testnet node settings saved during the UTXO index rebuild', recreate, onLine);
+        if (await rebuildingIndex(spec.container)) {
+            holdUntilRebuilt(spec.container, `Apply the ${spec.label} node settings saved during the UTXO index rebuild`, recreate, onLine);
         } else {
             await recreate(onLine);
         }
@@ -1171,29 +1182,17 @@ route('PUT', /^\/api\/config-testnet$/, async (req, res) => {
     sendJson(res, 202, { ok: true, jobId: job.id, config: cfg });
 });
 
-// Moves the testnet node between testnet-10 and testnet-14 (lib/testnet-chain.js): a rebuild
-// on that chain's kaspad. Each chain keeps its own data in the volume.
-route('POST', /^\/api\/config-testnet\/network$/, async (req, res) => {
-    const body = await readBody(req);
-    const network = String(body.network ?? '');
-    const problems = await testnetChain.switchBlockers(network);
-    if (problems.length) return fail(res, 409, problems[0], { details: problems });
-    // Recreating the node mid-rebuild would throw the rebuild away.
-    if (await rebuildingIndex(KASPAD_TESTNET_CONTAINER)) {
-        return fail(res, 409, 'The testnet node is rebuilding its UTXO index. Switch once it has finished.');
-    }
-    const job = startJob(`Move the testnet node to ${testnetChain.chainLabel(network)}`, (onLine) => testnetChain.switchChain(network, onLine));
-    sendJson(res, 202, { ok: true, jobId: job.id, network });
-});
-
-route('GET', /^\/api\/ports-testnet$/, async (req, res) => {
-    const cfg = loadTestnetNodeConfig();
-    const published = await dockerctl.publishedPorts(KASPAD_TESTNET_CONTAINER).catch(() => []);
+route('GET', /^\/api\/ports-testnet$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const cfg = loadTestnetNodeConfig(chain);
+    const published = await dockerctl.publishedPorts(testnetSpec(chain).container).catch(() => []);
     // The testnet indexer always dials wRPC Borsh, so that listener stays bound.
-    sendJson(res, 200, { network: cfg.network, portMatrix: portMatrix(cfg, { indexer: true }), published });
+    sendJson(res, 200, { network: cfg.network, chain, portMatrix: portMatrix(cfg, { indexer: true }), published });
 });
 
-route('POST', /^\/api\/ports-testnet\/(p2p|grpc|borsh|json)$/, async (req, res, match) => {
+route('POST', /^\/api\/ports-testnet\/(p2p|grpc|borsh|json)$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const spec = testnetSpec(chain);
     const key = match[1];
     const body = await readBody(req);
     const wanted = {
@@ -1203,21 +1202,21 @@ route('POST', /^\/api\/ports-testnet\/(p2p|grpc|borsh|json)$/, async (req, res, 
     if (wanted.local === undefined && wanted.public === undefined) {
         return fail(res, 400, 'Send local and/or public as booleans.');
     }
-    const cfg = loadTestnetNodeConfig();
+    const cfg = loadTestnetNodeConfig(chain);
     const before = portMatrix(cfg).find((e) => e.key === key);
     const changes = setPortState(cfg, key, wanted);
     if (!changes.length) return sendJson(res, 200, { ok: true, unchanged: true });
 
     saveTestnetNodeConfig(cfg);
-    const job = startJob(`Testnet ${before.name} (${before.port})`, async (onLine) => {
+    const job = startJob(`${spec.label} ${before.name} (${before.port})`, async (onLine) => {
         for (const change of changes) onLine(change);
         renderTestnetPortsOverride(cfg);
-        const state = await lifecycle.status('node-testnet').catch(() => null);
+        const state = await lifecycle.status(spec.nodeUnit).catch(() => null);
         if (state?.running) {
-            onLine('Recreating the testnet node with the new ports.');
-            await lifecycle.setRunning('node-testnet', true, onLine);
+            onLine(`Recreating the ${spec.label} node with the new ports.`);
+            await lifecycle.setRunning(spec.nodeUnit, true, onLine);
         } else {
-            onLine('The testnet node is not running; the ports apply when it starts.');
+            onLine(`The ${spec.label} node is not running; the ports apply when it starts.`);
         }
     });
     sendJson(res, 202, { ok: true, jobId: job.id, changes });
@@ -1453,8 +1452,8 @@ route('POST', /^\/api\/jobs\/([a-z0-9-]+)\/cancel$/, async (req, res, match) => 
 
 route('GET', /^\/api\/update\/check$/, async (req, res, match, url) => {
     const includePrereleases = url.searchParams.get('prereleases') === '1';
-    // ?net=testnet compares against the testnet-10 node's own version.
-    const testnet = url.searchParams.get('net') === 'testnet';
+    // ?net=testnet compares against that testnet node's own version (?chain=, Testnet 10 by default).
+    const testnet = url.searchParams.get('net') === 'testnet' ? chainFrom(url) : false;
     try {
         sendJson(res, 200, await updater.checkLatest({ includePrereleases, testnet }));
     } catch (err) {
@@ -1462,11 +1461,12 @@ route('GET', /^\/api\/update\/check$/, async (req, res, match, url) => {
     }
 });
 
-route('POST', /^\/api\/update\/apply$/, async (req, res) => {
+route('POST', /^\/api\/update\/apply$/, async (req, res, match, url) => {
     const body = await readBody(req);
     let version = String(body.version || '').trim();
-    // `testnet: true` updates only the testnet-10 node (its own version pin).
-    const testnet = body.testnet === true;
+    // `testnet: true` updates only one testnet node (its own version pin): the chain the body
+    // or ?chain= names, Testnet 10 when neither does.
+    const testnet = body.testnet === true ? (isTestnetChain(body.chain) ? body.chain : chainFrom(url)) : false;
 
     // Never install a version the user pasted without confirming it exists
     // upstream; this is the one place the stack pulls code from the internet.
@@ -1485,7 +1485,7 @@ route('POST', /^\/api\/update\/apply$/, async (req, res) => {
         return fail(res, 400, `${version} is not a release of ${info.repo}.`);
     }
     // Testnet-14 has builds of its own, which run nothing else (updater.releaseFits).
-    const chain = testnet ? testnetChain.testnetChain() : loadNodeConfig().network;
+    const chain = testnet || loadNodeConfig().network;
     if (!updater.releaseFits(version, chain)) {
         return fail(res, 400, `${version} is not a build for ${NETWORKS[chain]?.label ?? chain}. Choose one made for the chain this node is on.`);
     }
@@ -1495,7 +1495,7 @@ route('POST', /^\/api\/update\/apply$/, async (req, res) => {
 
     // Pinning back to a release older than a setting in use would leave a node that
     // refuses to start; say which setting to switch off first.
-    const blocking = unsupportedOptions(testnet ? loadTestnetNodeConfig() : loadNodeConfig(), version);
+    const blocking = unsupportedOptions(testnet ? loadTestnetNodeConfig(testnet) : loadNodeConfig(), version);
     if (blocking.length) {
         return fail(
             res,
@@ -1506,7 +1506,7 @@ route('POST', /^\/api\/update\/apply$/, async (req, res) => {
         );
     }
 
-    const job = startJob(`Update ${testnet ? 'the testnet kaspad' : 'kaspad'} to ${version}`, (onLine) =>
+    const job = startJob(`Update ${testnet ? `the ${testnetSpec(testnet).label} kaspad` : 'kaspad'} to ${version}`, (onLine) =>
         updater.applyUpdate(version, onLine, { testnet }),
     );
     sendJson(res, 202, { ok: true, jobId: job.id, version });
@@ -2320,7 +2320,7 @@ function isPrivateIp(ip) {
 }
 
 // Never a custom target, even if the compose file cannot be read.
-const STACK_NAMES = ['manager', 'proxy', 'cloudflared', 'kaspad', 'kaspad-testnet', 'bridge', 'bridge-testnet', 'kachat-app', 'kachat-app-testnet', 'kachat-db', 'kachat-db-testnet', 'kachat-desktop', 'kachat-bot', 'libretranslate', 'cpuminer-testnet', 'kachat-names', 'kachat-names-testnet', 'kachat-names-db', 'kachat-names-db-testnet'];
+const STACK_NAMES = ['manager', 'proxy', 'cloudflared', 'kaspad', 'kaspad-testnet', 'bridge', 'bridge-testnet', 'kachat-app', 'kachat-app-testnet', 'kachat-db', 'kachat-db-testnet', 'kachat-desktop', 'kachat-bot', 'libretranslate', 'cpuminer-testnet', 'kaspad-testnet14', 'bridge-testnet14', 'cpuminer-testnet14', 'kachat-names', 'kachat-names-testnet', 'kachat-names-db', 'kachat-names-db-testnet'];
 
 /**
  * Every name the stack's network answers to: each service, its hostname and its container
@@ -2562,37 +2562,38 @@ async function networkHashesPerSecond(stats) {
     return { value: 0, source: null };
 }
 
-// ---- Testnet-10 mining (bridge-testnet): status and stats only. Its config is the
-// mainnet bridge config rendered against kaspad-testnet with stratum ports +100
-// (writeTestnetBridgeFiles), so there is nothing of its own to edit here. Counters
-// are not accumulated or persisted: that state belongs to the mainnet bridge.
-const BRIDGE_TESTNET_CONTAINER = 'kaspa-node-bridge-testnet';
-const TESTNET_STRATUM_OFFSET = 100;
-
-async function testnetMiningStatus() {
+// ---- Testnet mining (bridge-testnet, bridge-testnet14): status and stats only. Each one's
+// config is the mainnet bridge config rendered against its chain's node with stratum ports
+// + 100 (Testnet 10) or + 200 (Testnet 14) (writeTestnetBridgeFiles), so there is nothing of
+// its own to edit here. Counters are not accumulated or persisted: that state belongs to the
+// mainnet bridge.
+async function testnetMiningStatus(chain = 'testnet-10') {
+    const spec = testnetSpec(chain);
     const cfg = bridge.loadBridgeConfig();
     const [state, nodeState, snapshot] = await Promise.all([
-        dockerctl.containerState(BRIDGE_TESTNET_CONTAINER),
-        dockerctl.containerState(KASPAD_TESTNET_CONTAINER),
-        nodeSnapshot(rpcTestnet),
+        dockerctl.containerState(spec.bridge.container),
+        dockerctl.containerState(spec.container),
+        nodeSnapshot(testnetChain.rpcFor(chain)),
     ]);
-    const stats = state.running ? await bridge.fetchStats(bridge.TESTNET_STATS_URL) : null;
+    const stats = state.running ? await bridge.fetchStats(bridge.testnetStatsUrl(chain)) : null;
     const synced = Boolean(snapshot.sync?.isSynced ?? snapshot.info?.isSynced ?? false);
     const reason = !nodeState.running
-        ? 'The testnet node is not running.'
+        ? `The ${spec.label} node is not running.`
         : !snapshot.reachable
-          ? 'The testnet node is still starting up.'
-          : !synced
-            ? 'The testnet node is still syncing.'
+          ? `The ${spec.label} node is still starting up.`
+          : // Testnet 14 mines before its node counts itself synced (its miners' flags).
+            !synced && chain !== 'testnet-14'
+            ? `The ${spec.label} node is still syncing.`
             : null;
     return {
         testnet: true,
-        stratumOffset: TESTNET_STRATUM_OFFSET,
+        chain,
+        stratumOffset: spec.bridge.stratumOffset,
         // Shown for the stratum ports; `enabled` follows the testnet bridge itself.
         config: { ...cfg, enabled: state.exists },
         container: state,
         stats,
-        version: await dockerctl.imageVersion(BRIDGE_TESTNET_CONTAINER).catch(() => null),
+        version: await dockerctl.imageVersion(spec.bridge.container).catch(() => null),
         blockers: [],
         readiness: { ready: !reason, reason },
         publicIp: await network.publicIp(),
@@ -2607,26 +2608,29 @@ route('GET', /^\/api\/network\/lan$/, async (req, res) => {
     sendJson(res, 200, { ip: lan?.ip ?? null, iface: lan?.iface ?? null });
 });
 
-// ---- Testnet-10 CPU miner (the Testnet view's Mining tab) -------------------
-route('GET', /^\/api\/cpuminer$/, async (req, res) => {
-    const [state, stats] = await Promise.all([lifecycle.status('cpuminer-testnet'), cpuminer.stats()]);
-    sendJson(res, 200, { config: cpuminer.loadConfig(), cpus: cpuminer.cpuCount(), state, stats });
+// ---- Testnet CPU miners (the Testnet view's Mining tab), one per chain (?chain=) ----------
+route('GET', /^\/api\/cpuminer$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const [state, stats] = await Promise.all([lifecycle.status(testnetSpec(chain).cpu.unit), cpuminer.stats(chain)]);
+    sendJson(res, 200, { chain, config: cpuminer.loadConfig(chain), cpus: cpuminer.cpuCount(), state, stats });
 });
 
-route('PUT', /^\/api\/cpuminer$/, async (req, res) => {
+route('PUT', /^\/api\/cpuminer$/, async (req, res, match, url) => {
+    const chain = chainFrom(url);
+    const spec = testnetSpec(chain);
     const body = await readBody(req);
     const { cfg, errors } = cpuminer.validate(body);
     if (errors.length) return fail(res, 400, errors.join(' '));
-    cpuminer.saveConfig(cfg);
-    const state = await lifecycle.status('cpuminer-testnet');
+    cpuminer.saveConfig(cfg, chain);
+    const state = await lifecycle.status(spec.cpu.unit);
     if (!state?.running) return sendJson(res, 200, { ok: true, config: cfg });
     // Running: recreate it on the new address / threads.
-    const job = startJob('Apply testnet miner settings', (onLine) => lifecycle.setRunning('cpuminer-testnet', true, onLine));
+    const job = startJob(`Apply ${spec.label} miner settings`, (onLine) => lifecycle.setRunning(spec.cpu.unit, true, onLine));
     sendJson(res, 202, { ok: true, config: cfg, jobId: job.id });
 });
 
 route('GET', /^\/api\/mining$/, async (req, res, match, url) => {
-    if (url.searchParams.get('net') === 'testnet') return sendJson(res, 200, await testnetMiningStatus());
+    if (url.searchParams.get('net') === 'testnet') return sendJson(res, 200, await testnetMiningStatus(chainFrom(url)));
     const cfg = bridge.loadBridgeConfig();
     const [state, stats, version] = await Promise.all([
         dockerctl.containerState(dockerctl.BRIDGE_CONTAINER),
@@ -2818,9 +2822,10 @@ route('POST', /^\/api\/mining\/scan$/, async (req, res) => {
 
 route('GET', /^\/api\/mining\/stats$/, async (req, res, match, url) => {
     if (url.searchParams.get('net') === 'testnet') {
-        const state = await dockerctl.containerState(BRIDGE_TESTNET_CONTAINER);
+        const chain = chainFrom(url);
+        const state = await dockerctl.containerState(testnetSpec(chain).bridge.container);
         if (!state.running) return sendJson(res, 200, { enabled: state.exists, reachable: false, workers: [], blocks: [] });
-        return sendJson(res, 200, { enabled: true, ...(await bridge.fetchStats(bridge.TESTNET_STATS_URL)) });
+        return sendJson(res, 200, { enabled: true, ...(await bridge.fetchStats(bridge.testnetStatsUrl(chain))) });
     }
     const cfg = bridge.loadBridgeConfig();
     if (!cfg.enabled) return sendJson(res, 200, { enabled: false, reachable: false, workers: [], blocks: [] });
@@ -3791,25 +3796,26 @@ route('GET', /^\/api\/chess$/, async (req, res, match, url) => {
 });
 
 // The testnet wallet on Mining (Testnet view): one address per testnet chain, its balance,
-// and send. Testnet coins only; lib/testnet-wallet.js has the why and the limits.
+// and send. Testnet coins only; lib/testnet-wallet.js has the why and the limits. Every route
+// is about the chain ?chain= names (the Testnet view's chain buttons), Testnet 10 by default.
 const walletError = (res, e) => fail(res, e.status ?? 500, e.message);
 
-route('GET', /^\/api\/testnet-wallet$/, async (req, res) => {
-    sendJson(res, 200, await testnetWallet.status());
+route('GET', /^\/api\/testnet-wallet$/, async (req, res, match, url) => {
+    sendJson(res, 200, await testnetWallet.status(chainFrom(url)));
 });
 
-route('POST', /^\/api\/testnet-wallet$/, async (req, res) => {
+route('POST', /^\/api\/testnet-wallet$/, async (req, res, match, url) => {
     try {
-        sendJson(res, 201, testnetWallet.create());
+        sendJson(res, 201, testnetWallet.create(chainFrom(url)));
     } catch (e) {
         walletError(res, e);
     }
 });
 
-route('POST', /^\/api\/testnet-wallet\/send$/, async (req, res) => {
+route('POST', /^\/api\/testnet-wallet\/send$/, async (req, res, match, url) => {
     const body = await readBody(req);
     try {
-        sendJson(res, 200, await testnetWallet.send({ to: body.to, amount: body.amount, max: body.max === true }));
+        sendJson(res, 200, await testnetWallet.send({ to: body.to, amount: body.amount, max: body.max === true, chain: chainFrom(url) }));
     } catch (e) {
         walletError(res, e);
     }
@@ -3817,22 +3823,22 @@ route('POST', /^\/api\/testnet-wallet\/send$/, async (req, res) => {
 
 // The private key, to import the address elsewhere. Asked for on purpose: a POST, never a GET,
 // and with the panel password again, as for the bot wallets (audit #34).
-route('POST', /^\/api\/testnet-wallet\/export$/, async (req, res) => {
+route('POST', /^\/api\/testnet-wallet\/export$/, async (req, res, match, url) => {
     const body = await readBody(req);
     if (!(await confirmPassword(req, res, body.current))) return;
     try {
-        sendJson(res, 200, testnetWallet.exportKey());
+        sendJson(res, 200, testnetWallet.exportKey(chainFrom(url)));
     } catch (e) {
         walletError(res, e);
     }
 });
 
-route('DELETE', /^\/api\/testnet-wallet$/, async (req, res) => {
+route('DELETE', /^\/api\/testnet-wallet$/, async (req, res, match, url) => {
     const body = await readBody(req);
     // Forgetting the key loses what is on it, so the request has to say so.
     if (body.confirm !== 'forget') return fail(res, 400, 'Confirm with "forget".');
     try {
-        sendJson(res, 200, testnetWallet.remove());
+        sendJson(res, 200, testnetWallet.remove(chainFrom(url)));
     } catch (e) {
         walletError(res, e);
     }
@@ -4381,13 +4387,9 @@ route('GET', /^\/api\/services$/, async (req, res) => {
 route('POST', /^\/api\/services\/([a-z0-9-]+)\/install$/, async (req, res, match) => {
     const unit = lifecycle.unitFor(match[1]);
     if (!unit) return fail(res, 404, 'No such service.');
-    const body = await readBody(req).catch(() => ({}));
-    // The testnet indexer, Usernames and a testnet bot run on testnet-10 only (lib/testnet-chain.js).
-    const refusal = testnetChain.tn10OnlyRefusal(match[1]);
-    if (refusal) return fail(res, 409, refusal);
-    // The testnet node is installed on the chain its install button names: testnet-10 or testnet-14.
-    const testnetNetwork = match[1] === 'node-testnet' ? String(body?.network || 'testnet-10') : null;
-    if (testnetNetwork && !TESTNETS.includes(testnetNetwork)) return fail(res, 400, `Unknown testnet "${testnetNetwork}".`);
+    // Each testnet node is installed on its own chain (node-testnet: Testnet 10, node-testnet14:
+    // Testnet 14), on the kaspad release made for it (lib/testnet-chain.js).
+    const testnetNetwork = allTestnets().find((t) => t.nodeUnit === match[1])?.chain ?? null;
 
     if (unit.runnable === false) {
         // Not a container: installing it means fetching and verifying the
@@ -4548,9 +4550,6 @@ route('POST', /^\/api\/services\/([a-z0-9-]+)\/(start|stop)$/, async (req, res, 
     if (match[1] === 'proxy') return queueProxyState(res, running);
     const state = await lifecycle.status(match[1]);
     if (!state.installed) return fail(res, 409, `${unit.label} is not installed yet.`);
-    // Stopping is always allowed; starting a testnet-10-only service needs the node on testnet-10.
-    const refusal = running ? testnetChain.tn10OnlyRefusal(match[1]) : null;
-    if (refusal) return fail(res, 409, refusal);
 
     const job = startJob(`${running ? 'Start' : 'Stop'} ${unit.label}`, async (onLine) => {
         await lifecycle.setRunning(match[1], running, onLine);
@@ -6218,6 +6217,91 @@ async function runBootJobs() {
         log(`could not compare kaspad against its arguments: ${err.message}`);
     }
     if (proxyEnabled()) await closeOldPorts().catch((e) => log('could not close the old proxy ports:', e.message));
+    await moveOldTestnet14Containers().catch((e) => log(`testnet: the old Testnet 14 containers were not moved: ${e.message}`));
+}
+
+/**
+ * An older version ran one testnet node, on Testnet 10 or Testnet 14, under Testnet 10's names
+ * (kaspad-testnet, and its miners cpuminer-testnet and bridge-testnet). Each chain has its own
+ * now. Its settings were moved at start (migrateSingleTestnetNode); this moves the containers:
+ * one that runs Testnet 14 (a -tn14 image, or the CPU miner's Testnet 14 flag) is removed and
+ * created again as Testnet 14's (kaspad-testnet14, cpuminer-testnet14, bridge-testnet14), and
+ * started if it was running. The chain data stays where it is: both nodes mount the one volume.
+ */
+async function moveOldTestnet14Containers() {
+    const s10 = testnetSpec('testnet-10');
+    const s14 = testnetSpec('testnet-14');
+    const isTn14Image = (st) => updater.releaseChain(String(st.image ?? '').split(':').pop()) === 'testnet-14';
+    const moves = [];
+    const node = await dockerctl.containerState(s10.container);
+    if (node.exists && isTn14Image(node)) moves.push({ from: s10.nodeUnit, to: s14.nodeUnit, running: node.running });
+    const bridgeState = await dockerctl.containerState(s10.bridge.container);
+    if (bridgeState.exists && isTn14Image(bridgeState)) moves.push({ from: s10.bridge.unit, to: s14.bridge.unit, running: bridgeState.running });
+    const cpu = await dockerctl.containerState(s10.cpu.container);
+    if (cpu.exists) {
+        const args = await dockerctl
+            .docker(['inspect', '--format', '{{join .Args " "}}', s10.cpu.container], { timeoutMs: 30_000 })
+            .then((r) => r.stdout)
+            .catch(() => '');
+        if (/--mine-when-not-synced/.test(args)) moves.push({ from: s10.cpu.unit, to: s14.cpu.unit, running: cpu.running });
+    }
+    if (!moves.length) return;
+    startJob('Give Testnet 14 its own node and miners', async (onLine) => {
+        onLine('Testnet 10 and Testnet 14 now run side by side, each on a node of its own. The testnet node here ran Testnet 14, so it becomes the Testnet 14 node.');
+        for (const m of moves) {
+            const from = lifecycle.unitFor(m.from);
+            const to = lifecycle.unitFor(m.to);
+            if ((await dockerctl.containerState(to.primary)).exists) {
+                onLine(`${to.label} is already installed; ${from.label} is left as it is.`);
+                continue;
+            }
+            onLine(`Moving ${from.label} to ${to.label}.`);
+            await dockerctl.compose(['rm', '-sf', ...from.services], { onLine, profile: from.profile, timeoutMs: 10 * 60_000 });
+            await to.prepare?.(onLine);
+            // Its image is already here (the old container ran it): create, never rebuild.
+            await dockerctl
+                .compose(['create', '--no-build', ...to.services], { onLine, profile: to.profile, timeoutMs: 20 * 60_000 })
+                .catch(() => dockerctl.compose(['create', ...to.services], { onLine, profile: to.profile, timeoutMs: 120 * 60_000 }));
+            if (m.running) await lifecycle.setRunning(m.to, true, onLine);
+        }
+        onLine('Done. Pick Testnet 14 under the Testnet view to see it; Testnet 10 can be installed beside it.');
+    });
+}
+
+/**
+ * The settings half of moveOldTestnet14Containers, at start before any file is written from
+ * them: a testnet node set to Testnet 14 gives its settings, version pin and CPU miner settings
+ * to the Testnet 14 node, and Testnet 10's are put back on Testnet 10. The old Testnet 14 miner
+ * override (conf/mining-testnet.yml) goes either way.
+ */
+function migrateSingleTestnetNode() {
+    if (cpuminer.removeOldChainOverride()) log('testnet: removed the old Testnet 14 miner override (mining-testnet.yml)');
+    const s10 = testnetSpec('testnet-10');
+    const s14 = testnetSpec('testnet-14');
+    let raw = null;
+    try {
+        raw = JSON.parse(fs.readFileSync(s10.configFile, 'utf8'));
+    } catch {
+        return;
+    }
+    if (raw?.network !== 'testnet-14') return;
+    if (!fs.existsSync(s14.configFile)) saveTestnetNodeConfig({ ...raw, network: 'testnet-14' });
+    saveTestnetNodeConfig({ ...raw, network: 'testnet-10' });
+    const env = readEnvFile();
+    const pin = String(env.KASPAD_TESTNET_VERSION || '').trim();
+    if (pin && updater.releaseFits(pin, 'testnet-14')) {
+        updateEnvFile({ KASPAD_TESTNET14_VERSION: env.KASPAD_TESTNET14_VERSION || pin, KASPAD_TESTNET_VERSION: '' });
+    }
+    if (!fs.existsSync(s14.cpu.configFile) && fs.existsSync(s10.cpu.configFile)) {
+        const cfg = cpuminer.loadConfig('testnet-10');
+        if (cfg.address) cpuminer.saveConfig(cfg, 'testnet-14');
+    }
+    for (const chain of ['testnet-10', 'testnet-14']) {
+        const cfg = loadTestnetNodeConfig(chain);
+        writeTestnetArgsFile(cfg);
+        renderTestnetPortsOverride(cfg);
+    }
+    log('testnet: the testnet node was on Testnet 14; its settings are now the Testnet 14 node\'s, and Testnet 10 has its own');
 }
 
 async function bootstrap() {
@@ -6252,6 +6336,7 @@ async function bootstrap() {
 
     const cfg = loadNodeConfig();
     migrateExposeModel(cfg);
+    migrateSingleTestnetNode();
     writeArgsFile(cfg, nodeSiblings());
     renderPortsOverride(cfg);
     nginx.writeAll(loadProxies(), cfg, renderOptions());
@@ -6309,7 +6394,7 @@ async function bootstrap() {
     // at every start (audit #12). In the background: it may call Cloudflare and restart the connector.
     if (mgr.proxy.enabled) cloudflare.syncGrpc(log).catch((e) => log(`The tunnel route for gRPC was not updated: ${e.message}`));
     syncProgress.start(log);
-    testnetSync.start(log);
+    for (const node of Object.values(testnetNodes)) node.sync.start(log);
     scheduleExternalIpWatch(log);
     backup.scheduleBackup(log, { deferWhile: () => jobs.busy || Boolean(replacing) });
     startHashrateWatch();

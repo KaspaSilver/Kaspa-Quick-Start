@@ -167,8 +167,12 @@ class WrpcClient {
 }
 
 export const rpc = new WrpcClient();
-// The testnet-10 node (kaspad-testnet) runs beside mainnet; the Testnet view reads it here.
+// The testnet nodes run beside mainnet; the Testnet view reads them here: kaspad-testnet
+// (Testnet 10) through rpcTestnet, kaspad-testnet14 (Testnet 14) through rpcTestnet14.
 export const rpcTestnet = new WrpcClient();
+export const rpcTestnet14 = new WrpcClient();
+/** The client for a testnet chain's node. */
+export const rpcForChain = (chain) => (chain === 'testnet-14' ? rpcTestnet14 : rpcTestnet);
 
 /**
  * Collects everything the dashboard shows in one shot. Each call is optional --

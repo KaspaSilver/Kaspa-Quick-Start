@@ -115,7 +115,12 @@
         <button type="button" class="net-tab active" data-net="mainnet" role="tab" aria-selected="true">Mainnet</button>
         <button type="button" class="net-tab" data-net="testnet" role="tab" aria-selected="false">Testnet</button>
       </div>
-      <p class="net-note" id="net-note" hidden>Testnet (10 or 14) runs as its own stack beside mainnet: install each service here.</p>
+      <!-- Testnet view only: which testnet the panel shows. Each runs on a node of its own. -->
+      <div class="net-switch chain-switch" id="chain-switch" role="tablist" aria-label="Testnet" hidden>
+        <button type="button" class="net-tab chain-tab active" data-chain="testnet-10" role="tab" aria-selected="true">Testnet 10</button>
+        <button type="button" class="net-tab chain-tab" data-chain="testnet-14" role="tab" aria-selected="false">Testnet 14</button>
+      </div>
+      <p class="net-note" id="net-note" hidden>Testnet 10 and Testnet 14 each run as their own stack beside mainnet: pick one, and install each service here.</p>
       </div>
 
       <div class="nav-group svc-group" data-group="node" data-dock="apps">
@@ -608,15 +613,13 @@
             </label>
             <p class="hint" id="cfg-network-hint">Switching to a different chain changes all the port numbers and starts a
             fresh database, so your current one is left untouched.</p>
-            <!-- Testnet view only: the testnet node runs Testnet 10 or Testnet 14 (lib/testnet-chain.js). -->
+            <!-- Testnet view only: each testnet has a node of its own (lib/testnets.js). -->
             <div id="cfg-network-testnet" hidden>
-              <p class="hint">Testnet 14 is the post-quantum testnet, on kaspad builds of its own.
-              Switching rebuilds the testnet node on the chosen chain's kaspad and restarts it if it
-              is running. Each chain keeps its own data, so switching back picks up where it left off.
-              The testnet indexer, Usernames and a testnet bot run on Testnet 10 only.</p>
-              <div class="row">
-                <button type="button" class="primary" id="cfg-network-switch" disabled>Switch chain</button>
-              </div>
+              <p class="hint">Testnet 10 and Testnet 14 each run on a node of their own, side by side,
+              with their own chain data and ports. Pick which one this tab shows with the Testnet 10
+              and Testnet 14 buttons under Mainnet / Testnet. Testnet 14 is the post-quantum testnet,
+              on kaspad builds of its own. The testnet indexer, Usernames and a testnet bot run on
+              Testnet 10 only.</p>
             </div>
           </article>
 
@@ -901,7 +904,7 @@
       </nav>
 
       <div id="sub-mining-overview" class="subtab active">
-        <!-- Testnet is mined on CPUs (kaspanet/cpuminer), not ASICs: Testnet 10 or 14, whichever the node is on. -->
+        <!-- Testnet is mined on CPUs (kaspanet/cpuminer), not ASICs: one miner per testnet, the one on screen. -->
         <article class="card span2" id="cpuminer-card" data-testnet-only>
           <div class="node-head">
             <h3 id="cpuminer-title">CPU miner (testnet)</h3>

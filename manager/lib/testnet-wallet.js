@@ -4,8 +4,9 @@ import path from 'node:path';
 import * as K from './kaspa-tx.js';
 import { ports } from './kaspad-args.js';
 import { CONF_DIR } from './paths.js';
-import { rpcTestnet } from './rpc.js';
+import { rpcForChain } from './rpc.js';
 import { loadTestnetNodeConfig, writeFileAtomic } from './store.js';
+import { chainParam, testnetSpec } from './testnets.js';
 
 /**
  * A basic testnet wallet on the Mining tab (Testnet view): one address per testnet chain, its
@@ -15,11 +16,11 @@ import { loadTestnetNodeConfig, writeFileAtomic } from './store.js';
  * Testnet coins are worth nothing, and this is built for that: the private key is kept on this
  * machine in conf/testnet-wallet.json (owner-only), unencrypted, and the panel signs with it
  * (kaspa-tx.js). Mainnet is never offered: addresses must be kaspatest:, and the node it talks to
- * is the Testnet view's own (rpcTestnet).
+ * is that chain's own testnet node (kaspad-testnet, kaspad-testnet14).
  *
- * Testnet 10 and Testnet 14 each get their own key, so a switch of chain never mixes the two.
- * Balances come from the testnet node's UTXO index (on by default), so they are the node's view:
- * up to date once it is synced.
+ * Testnet 10 and Testnet 14 each get their own key, and every call names the chain it is about
+ * (the Testnet view's chain buttons), so the two never mix. Balances come from that chain's
+ * node's UTXO index (on by default), so they are the node's view: up to date once it is synced.
  */
 const WALLET_FILE = path.join(CONF_DIR, 'testnet-wallet.json');
 
@@ -38,12 +39,12 @@ const fail = (message, status = 400) => Object.assign(new Error(message), { stat
 
 const WALLET_BAK = `${WALLET_FILE}.bak`;
 
-const chain = () => loadTestnetNodeConfig().network || 'testnet-10';
-
-/** The node this wallet reads: the Testnet view's own, on the chain it is on now. */
-function testnetNode() {
-    rpcTestnet.setUrl(`ws://kaspad-testnet:${ports(loadTestnetNodeConfig()).json}`);
-    return rpcTestnet;
+/** The node this chain's wallet reads: that chain's own testnet node. */
+function testnetNode(network) {
+    const spec = testnetSpec(network);
+    const client = rpcForChain(spec.chain);
+    client.setUrl(`ws://${spec.service}:${ports(loadTestnetNodeConfig(spec.chain)).json}`);
+    return client;
 }
 
 /** One file's wallets, or why not: missing (no wallets yet) or broken (unreadable, not JSON). */
@@ -92,8 +93,8 @@ function walletFor(network) {
 }
 
 /** Makes this chain's address. Refuses when it already has one. */
-export function create() {
-    const network = chain();
+export function create(chain) {
+    const network = chainParam(chain);
     const all = readAll();
     if (all[network]?.privateKey) throw fail(`There is already a ${label(network)} address.`, 409);
     const priv = K.newPrivateKey();
@@ -104,8 +105,8 @@ export function create() {
 }
 
 /** Forgets this chain's address. Its coins stay on the chain, out of reach without the key. */
-export function remove() {
-    const network = chain();
+export function remove(chain) {
+    const network = chainParam(chain);
     const all = readAll();
     if (!all[network]) throw fail(`There is no ${label(network)} address.`, 404);
     delete all[network];
@@ -114,8 +115,8 @@ export function remove() {
 }
 
 /** The private key, for importing the address into another wallet. */
-export function exportKey() {
-    const network = chain();
+export function exportKey(chain) {
+    const network = chainParam(chain);
     const w = walletFor(network);
     if (!w) throw fail(`There is no ${label(network)} address.`, 404);
     return { network, address: w.address, privateKey: w.privateKey };
@@ -134,17 +135,17 @@ const keyOf = (e) => `${e.outpoint.transactionId}:${e.outpoint.index}`;
 async function read(network, w) {
     let info;
     try {
-        info = await testnetNode().call('getServerInfo', {});
+        info = await testnetNode(network).call('getServerInfo', {});
     } catch {
-        throw fail('The testnet node is not answering. Start it under Kaspad (Testnet view).', 503);
+        throw fail(`The ${label(network)} node is not answering. Start it under Kaspad (Testnet view, ${label(network)}).`, 503);
     }
     if (info.networkId && info.networkId !== network) {
-        throw fail(`The testnet node reports ${info.networkId}, not ${network}: it may be switching chain. Try again in a minute.`, 503);
+        throw fail(`The ${label(network)} node reports ${info.networkId}, not ${network}. Try again in a minute.`, 503);
     }
     if (info.hasUtxoIndex === false) {
         throw fail('The testnet node runs without its UTXO index, so it cannot tell balances. Turn it on under Kaspad, Settings.', 503);
     }
-    const { entries = [] } = await testnetNode().call('getUtxosByAddresses', { addresses: [w.address] });
+    const { entries = [] } = await testnetNode(network).call('getUtxosByAddresses', { addresses: [w.address] });
     const daa = Number(info.virtualDaaScore ?? 0);
     const now = Date.now();
     for (const [k, at] of pending) if (now - at > PENDING_MS) pending.delete(k);
@@ -175,8 +176,8 @@ async function read(network, w) {
 }
 
 /** What the Mining tab's wallet card shows. Never throws: a node problem comes back as `error`. */
-export async function status() {
-    const network = chain();
+export async function status(chain) {
+    const network = chainParam(chain);
     let w;
     try {
         w = walletFor(network);
@@ -212,7 +213,7 @@ let sending = null;
  * Sends `amount` KAS (or everything spendable, with `max`) to `to`, a testnet address.
  * The fee is the mempool's minimum for the transaction's mass, plus a tenth.
  */
-export async function send({ to, amount, max = false } = {}) {
+export async function send({ to, amount, max = false, chain } = {}) {
     if (sending) throw fail('A send is already on its way. Wait for it to finish.', 409);
     sending = doSend({ to, amount, max }).finally(() => {
         sending = null;
@@ -221,7 +222,7 @@ export async function send({ to, amount, max = false } = {}) {
 }
 
 async function doSend({ to, amount, max }) {
-    const network = chain();
+    const network = chainParam(chain);
     const w = walletFor(network);
     if (!w) throw fail(`Create a ${label(network)} address first.`, 404);
 
@@ -240,7 +241,7 @@ async function doSend({ to, amount, max }) {
     // often counts itself unsynced at the tip for good (the reason its miners mine regardless),
     // so there a send goes ahead: coins the node does not have yet are simply refused by it.
     if (!r.synced && network !== 'testnet-14') {
-        throw fail(`The testnet node is still syncing ${label(network)}, so its balance may be out of date. Send once it has caught up.`, 409);
+        throw fail(`The ${label(network)} node is still syncing, so its balance may be out of date. Send once it has caught up.`, 409);
     }
     const utxos = [...r.spendable].sort((a, b) => b.amount - a.amount);
     if (!utxos.length) {
@@ -302,7 +303,7 @@ async function doSend({ to, amount, max }) {
     const transaction = K.toRpc(tx, K.signAll(tx, priv));
     let result;
     try {
-        result = await testnetNode().call('submitTransaction', { transaction, allowOrphan: false });
+        result = await testnetNode(network).call('submitTransaction', { transaction, allowOrphan: false });
     } catch (e) {
         throw fail(`The node refused the transaction: ${e.message}`, 502);
     }

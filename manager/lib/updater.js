@@ -1,6 +1,7 @@
 import { compose, containerState, docker, imageVersion, KASPAD_CONTAINER, BRIDGE_CONTAINER } from './dockerctl.js';
-import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig, loadTestnetNodeConfig } from './store.js';
-import { rpc, rpcTestnet } from './rpc.js';
+import { readEnvFile, updateEnvFile, loadManagerConfig, saveManagerConfig } from './store.js';
+import { rpc, rpcForChain } from './rpc.js';
+import { isTestnetChain, testnetSpec } from './testnets.js';
 import { loadBridgeConfig } from './bridge.js';
 import { github } from './github.js';
 import { jobs } from './jobs.js';
@@ -23,8 +24,14 @@ export function releaseChain(tag) {
 /** Whether release `tag` is one a node on `chain` runs. */
 export const releaseFits = (tag, chain) => releaseChain(tag) === (OWN_BUILDS.has(chain) ? chain : null);
 
+/**
+ * Which node a call is about: `testnet` is false (mainnet), true (the Testnet 10 node, as
+ * older callers say it) or a testnet chain ('testnet-10', 'testnet-14'). Null for mainnet.
+ */
+const testnetOf = (testnet) => (testnet === true ? 'testnet-10' : isTestnetChain(testnet) ? testnet : null);
+
 /** The chain the node being asked about is on. */
-const chainOf = (testnet) => (testnet ? loadTestnetNodeConfig().network || 'testnet-10' : 'mainnet');
+const chainOf = (testnet) => testnetOf(testnet) ?? 'mainnet';
 
 /**
  * Compares tags like v2.0.1 / v1.3.0-toc.5; pre-release tags sort below their release.
@@ -75,14 +82,20 @@ export function compareVersions(a, b) {
  * because it comes from the process itself; the image label is the fallback for
  * a node that is stopped or still starting.
  */
-// The testnet-10 node has its own version pin (KASPAD_TESTNET_VERSION, defaulting to
-// mainnet's): testnet runs Toccata and may need a different -- often prerelease -- kaspad.
-const KASPAD_TESTNET_CONTAINER = 'kaspa-node-kaspad-testnet';
-const BRIDGE_TESTNET_CONTAINER = 'kaspa-node-bridge-testnet';
-const target = (testnet) =>
-    testnet
-        ? { client: rpcTestnet, container: KASPAD_TESTNET_CONTAINER, envKey: 'KASPAD_TESTNET_VERSION' }
-        : { client: rpc, container: KASPAD_CONTAINER, envKey: 'KASPAD_VERSION' };
+// Each testnet node has its own version pin: KASPAD_TESTNET_VERSION (Testnet 10, defaulting to
+// mainnet's: testnet runs Toccata and may need a different, often prerelease, kaspad) and
+// KASPAD_TESTNET14_VERSION (Testnet 14, its own vX.Y.Z-tn14.N builds, never mainnet's).
+const target = (testnet) => {
+    const chain = testnetOf(testnet);
+    if (!chain) return { client: rpc, container: KASPAD_CONTAINER, envKey: 'KASPAD_VERSION', fallbackKey: null };
+    const spec = testnetSpec(chain);
+    return {
+        client: rpcForChain(chain),
+        container: spec.container,
+        envKey: spec.versionEnv,
+        fallbackKey: chain === 'testnet-10' ? 'KASPAD_VERSION' : null,
+    };
+};
 
 export async function runningVersion({ testnet = false } = {}) {
     const t = target(testnet);
@@ -95,7 +108,7 @@ export async function runningVersion({ testnet = false } = {}) {
     const label = await imageVersion(t.container);
     if (label) return { version: label, source: 'image' };
     const env = readEnvFile();
-    const pinned = env[t.envKey] || (testnet ? env.KASPAD_VERSION : null);
+    const pinned = env[t.envKey] || (t.fallbackKey ? env[t.fallbackKey] : null);
     return pinned ? { version: pinned, source: 'env' } : { version: null, source: 'unknown' };
 }
 
@@ -226,7 +239,7 @@ async function stillOnOldImage(container, version) {
 
 export async function applyUpdate(version, onLine = () => {}, { testnet = false } = {}) {
     if (!TAG_RE.test(version)) throw new Error(`Refusing to install "${version}": not a release tag.`);
-    if (testnet) return applyTestnetUpdate(version, onLine);
+    if (testnetOf(testnet)) return applyTestnetUpdate(version, onLine, testnetOf(testnet));
 
     const previous = readEnvFile().KASPAD_VERSION || null;
     onLine(`Updating kaspad ${previous ?? '(unknown)'} -> ${version}`);
@@ -301,60 +314,69 @@ export async function applyUpdate(version, onLine = () => {}, { testnet = false 
 }
 
 /**
- * The testnet-10 node's update: its own pin, its own image tag, and only the testnet
- * containers are rebuilt/recreated -- the mainnet node and bridge are never touched.
+ * A testnet node's update: its own pin, its own image tag, and only that chain's node and
+ * bridge are rebuilt/recreated -- the mainnet node, the other testnet and their bridges are
+ * never touched.
  */
-async function applyTestnetUpdate(version, onLine) {
+async function applyTestnetUpdate(version, onLine, chain = 'testnet-10') {
+    const spec = testnetSpec(chain);
     const env = readEnvFile();
-    const previous = env.KASPAD_TESTNET_VERSION || null;
-    onLine(`Updating the testnet kaspad ${previous ?? env.KASPAD_VERSION ?? '(unknown)'} -> ${version}`);
-    updateEnvFile({ KASPAD_TESTNET_VERSION: version });
+    const previous = env[spec.versionEnv] || null;
+    const shown = previous ?? (chain === 'testnet-10' ? env.KASPAD_VERSION : null) ?? '(unknown)';
+    onLine(`Updating the ${spec.label} kaspad ${shown} -> ${version}`);
+    updateEnvFile({ [spec.versionEnv]: version });
     let applied = false;
     let recreating = false;
     try {
-        onLine('Building the testnet kaspad image...');
-        await compose(['build', '--pull', 'kaspad-testnet'], { onLine, profile: 'testnet', timeoutMs: 90 * 60_000 });
-        if ((await nodeState(KASPAD_TESTNET_CONTAINER)).running) {
-            onLine('Restarting the testnet node...');
+        onLine(`Building the ${spec.label} kaspad image...`);
+        await compose(['build', '--pull', spec.service], { onLine, profile: spec.profile, timeoutMs: 90 * 60_000 });
+        if ((await nodeState(spec.container)).running) {
+            onLine(`Restarting the ${spec.label} node...`);
             recreating = true;
-            await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
+            await compose(['up', '-d', '--no-deps', '--force-recreate', spec.service], {
                 onLine,
-                profile: 'testnet',
+                profile: spec.profile,
                 timeoutMs: 10 * 60_000,
             });
             applied = true;
-            onLine(`The testnet node is now running ${version}.`);
+            onLine(`The ${spec.label} node is now running ${version}.`);
         } else {
             applied = true;
-            onLine(`The testnet node is stopped, so it stays stopped. It runs ${version} when you start it.`);
+            onLine(`The ${spec.label} node is stopped, so it stays stopped. It runs ${version} when you start it.`);
         }
-        // The testnet stratum bridge ships in the same release; rebuild it only if it exists.
-        if ((await containerState(BRIDGE_TESTNET_CONTAINER)).exists) {
-            onLine('Rebuilding the testnet stratum bridge, which ships in the same release...');
+        // Its stratum bridge ships in the same release; rebuild it only if it exists.
+        if ((await containerState(spec.bridge.container)).exists) {
+            onLine(`Rebuilding the ${spec.label} stratum bridge, which ships in the same release...`);
             try {
-                await compose(['build', '--pull', 'bridge-testnet'], { onLine, profile: 'testnet-mining', timeoutMs: 90 * 60_000 });
-                if ((await containerState(BRIDGE_TESTNET_CONTAINER)).running) {
-                    await compose(['up', '-d', '--no-deps', '--force-recreate', 'bridge-testnet'], {
+                await compose(['build', '--pull', spec.bridge.service], { onLine, profile: spec.bridge.profile, timeoutMs: 90 * 60_000 });
+                if ((await containerState(spec.bridge.container)).running) {
+                    await compose(['up', '-d', '--no-deps', '--force-recreate', spec.bridge.service], {
                         onLine,
-                        profile: 'testnet-mining',
+                        profile: spec.bridge.profile,
                         timeoutMs: 10 * 60_000,
                     });
                 }
             } catch (err) {
-                onLine(`The testnet bridge did not rebuild: ${err.message}`);
+                onLine(`The ${spec.label} bridge did not rebuild: ${err.message}`);
             }
         }
-        return { ok: true, version, previous, testnet: true };
+        return { ok: true, version, previous, testnet: true, chain };
     } catch (err) {
         if (applied) throw err;
-        if (recreating && !(await stillOnOldImage(KASPAD_TESTNET_CONTAINER, version))) {
+        if (recreating && !(await stillOnOldImage(spec.container, version))) {
             onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
-            onLine(`The testnet node had already been recreated on ${version}, so that stays its configured version.`);
+            onLine(`The ${spec.label} node had already been recreated on ${version}, so that stays its configured version.`);
             throw err;
         }
-        updateEnvFile({ KASPAD_TESTNET_VERSION: previous ?? '' });
+        updateEnvFile({ [spec.versionEnv]: previous ?? '' });
         onLine(`Update ${cancelled() ? 'cancelled' : `failed: ${err.message}`}`);
-        onLine(previous ? `Reverted the testnet version to ${previous}.` : 'The testnet node stays on the mainnet version.');
+        onLine(
+            previous
+                ? `Reverted the ${spec.label} version to ${previous}.`
+                : chain === 'testnet-10'
+                  ? 'The testnet node stays on the mainnet version.'
+                  : 'Removed the new version pin again.',
+        );
         throw err;
     }
 }

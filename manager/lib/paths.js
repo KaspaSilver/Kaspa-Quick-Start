@@ -22,6 +22,8 @@ export const NODE_CONFIG_FILE = path.join(CONF_DIR, 'node.json');
 // Testnet-10 runs as a parallel stack beside mainnet, so its node settings and
 // generated args live in their own files, never shared with mainnet's.
 export const NODE_TESTNET_CONFIG_FILE = path.join(CONF_DIR, 'node-testnet.json');
+// Testnet 14 runs beside Testnet 10 on a node of its own (lib/testnets.js), with its own files.
+export const NODE_TESTNET14_CONFIG_FILE = path.join(CONF_DIR, 'node-testnet14.json');
 export const MANAGER_CONFIG_FILE = path.join(CONF_DIR, 'manager.json');
 export const PROXIES_FILE = path.join(CONF_DIR, 'proxies.json');
 // The domains someone has pointed at this machine, whether or not anything is
@@ -31,6 +33,7 @@ export const PROXIES_FILE = path.join(CONF_DIR, 'proxies.json');
 export const DOMAINS_FILE = path.join(CONF_DIR, 'domains.json');
 export const KASPAD_ARGS_FILE = path.join(CONF_DIR, 'kaspad.args');
 export const KASPAD_TESTNET_ARGS_FILE = path.join(CONF_DIR, 'kaspad-testnet.args');
+export const KASPAD_TESTNET14_ARGS_FILE = path.join(CONF_DIR, 'kaspad-testnet14.args');
 // What the node and the stratum bridge containers mount at /conf: a copy of only the files each
 // reads (kaspad-args.js, bridge.js), rather than all of conf/, which holds the first-password
 // code and the tunnel, push and bot secrets (audit X3). A folder rather than single files: those
@@ -39,6 +42,7 @@ export const KASPAD_TESTNET_ARGS_FILE = path.join(CONF_DIR, 'kaspad-testnet.args
 export const KASPAD_MOUNT_DIR = path.join(CONF_DIR, 'kaspad');
 export const BRIDGE_MOUNT_DIR = path.join(CONF_DIR, 'bridge');
 export const PORTS_TESTNET_OVERRIDE = path.join(CONF_DIR, 'ports-testnet.yml');
+export const PORTS_TESTNET14_OVERRIDE = path.join(CONF_DIR, 'ports-testnet14.yml');
 // Where the .kachat names manifests Usernames publishes live, mounted read-only
 // into both indexers at /names (see docker-compose.yml, KACHAT_NAMES_MANIFEST).
 export const NAMES_DIR = path.join(CONF_DIR, 'names');

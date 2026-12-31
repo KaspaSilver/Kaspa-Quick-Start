@@ -5,6 +5,7 @@ import {
     ENV_FILE,
     MANAGER_CONFIG_FILE,
     NODE_CONFIG_FILE,
+    NODE_TESTNET14_CONFIG_FILE,
     NODE_TESTNET_CONFIG_FILE,
     PROXIES_FILE,
 } from './paths.js';
@@ -21,19 +22,19 @@ export const NETWORKS = {
         json: 18210,
         args: ['--testnet', '--netsuffix=10'],
     },
-    // A post-quantum testnet, with its own kaspad builds (vX.Y.Z-tn14.N). Its P2P port is its
-    // own; RPC is on testnet-10's numbers, so the one testnet node runs one or the other.
+    // A post-quantum testnet, with its own kaspad builds (vX.Y.Z-tn14.N). It runs on a node of
+    // its own beside testnet-10's (lib/testnets.js), so every port is its own.
     'testnet-14': {
         label: 'Testnet 14',
         p2p: 16811,
-        grpc: 16210,
-        borsh: 17210,
-        json: 18210,
+        grpc: 16810,
+        borsh: 17810,
+        json: 18810,
         args: ['--testnet', '--netsuffix=14'],
     },
 };
 
-// The chains the testnet node can run, one at a time (Kaspad, Settings, on the Testnet view).
+// The testnets, each on a node of its own (the Testnet view's chain buttons pick which one shows).
 export const TESTNETS = ['testnet-10', 'testnet-14'];
 
 export const DEFAULT_NODE_CONFIG = {
@@ -299,15 +300,21 @@ function mergeDefaults(value, defaults) {
 export const loadNodeConfig = () => readJson(NODE_CONFIG_FILE, DEFAULT_NODE_CONFIG);
 export const saveNodeConfig = (cfg) => writeJson(NODE_CONFIG_FILE, cfg);
 
-// The testnet node runs beside mainnet with its own settings. Same shape as the
-// mainnet node config, on testnet-10 or testnet-14 (TESTNETS). Nothing is published by
-// default — the testnet node is reached over the internal docker network by the testnet indexer.
+// Each testnet node runs beside mainnet with its own settings: testnet-10's in node-testnet.json,
+// testnet-14's in node-testnet14.json. Same shape as the mainnet node config. Nothing is
+// published by default: a testnet node is reached over the internal docker network.
 export const DEFAULT_TESTNET_NODE_CONFIG = {
     ...structuredClone(DEFAULT_NODE_CONFIG),
     network: 'testnet-10',
 };
-export const loadTestnetNodeConfig = () => readJson(NODE_TESTNET_CONFIG_FILE, DEFAULT_TESTNET_NODE_CONFIG);
-export const saveTestnetNodeConfig = (cfg) => writeJson(NODE_TESTNET_CONFIG_FILE, cfg);
+const testnetConfigFile = (chain) => (chain === 'testnet-14' ? NODE_TESTNET14_CONFIG_FILE : NODE_TESTNET_CONFIG_FILE);
+/** One testnet node's settings; its network is always the chain its file is for. */
+export function loadTestnetNodeConfig(chain = 'testnet-10') {
+    const net = chain === 'testnet-14' ? 'testnet-14' : 'testnet-10';
+    return { ...readJson(testnetConfigFile(net), { ...DEFAULT_TESTNET_NODE_CONFIG, network: net }), network: net };
+}
+/** Saved to the file of the chain it names (cfg.network). */
+export const saveTestnetNodeConfig = (cfg) => writeJson(testnetConfigFile(cfg.network), cfg);
 
 export const loadManagerConfig = () => readJson(MANAGER_CONFIG_FILE, DEFAULT_MANAGER_CONFIG);
 // Holds the DuckDNS token, so only its owner may read it (KQS-011).

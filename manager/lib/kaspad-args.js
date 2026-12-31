@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { KASPAD_ARGS_FILE, KASPAD_MOUNT_DIR, KASPAD_TESTNET_ARGS_FILE, PORTS_OVERRIDE, PORTS_TESTNET_OVERRIDE } from './paths.js';
+import { KASPAD_ARGS_FILE, KASPAD_MOUNT_DIR, KASPAD_TESTNET14_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE, PORTS_OVERRIDE } from './paths.js';
 import { NETWORKS, writeFileAtomic } from './store.js';
+import { testnetSpec } from './testnets.js';
 
 export const ports = (cfg) => NETWORKS[cfg.network] ?? NETWORKS.mainnet;
 
@@ -11,9 +12,16 @@ export const ports = (cfg) => NETWORKS[cfg.network] ?? NETWORKS.mainnet;
 export const NODE_OPTION_MIN = { covenantIndex: 'v2.3.0', lowio: 'v2.3.0', hdd: 'v1.1.0' };
 // What docker-compose.yml builds when .env pins no version.
 const COMPOSE_DEFAULT_VERSION = 'v2.0.1';
+// Testnet 14 runs kaspad builds of its own; what docker-compose.yml builds for it with no pin.
+export const COMPOSE_DEFAULT_TN14_VERSION = 'v2.3.0-tn14.1';
 
-/** The kaspad release a node is pinned to in .env (testnet falls back to mainnet's). */
+/**
+ * The kaspad release a node is pinned to in .env. `testnet` is false (mainnet), true (the
+ * testnet-10 node) or a testnet chain. Testnet-10 falls back to mainnet's pin; testnet-14
+ * never does, since it only runs its own builds.
+ */
 export function pinnedNodeVersion(env, { testnet = false } = {}) {
+    if (testnet === 'testnet-14') return env.KASPAD_TESTNET14_VERSION || COMPOSE_DEFAULT_TN14_VERSION;
     return (testnet ? env.KASPAD_TESTNET_VERSION || env.KASPAD_VERSION : env.KASPAD_VERSION) || COMPOSE_DEFAULT_VERSION;
 }
 
@@ -172,7 +180,7 @@ export function writeArgsFile(cfg, siblings = {}, file = KASPAD_ARGS_FILE) {
  * mainnet's is written at every panel start. Only a changed copy is rewritten.
  */
 export function mirrorArgsFiles() {
-    for (const source of [KASPAD_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE]) {
+    for (const source of [KASPAD_ARGS_FILE, KASPAD_TESTNET_ARGS_FILE, KASPAD_TESTNET14_ARGS_FILE]) {
         let body;
         try {
             body = fs.readFileSync(source);
@@ -191,22 +199,23 @@ export function mirrorArgsFiles() {
 }
 
 /**
- * The testnet-10 node's args file (conf/kaspad-testnet.args, read by the
- * kaspad-testnet container). Same builder as mainnet — a `testnet-10` config
- * yields `--testnet --netsuffix=10` and the 162xx ports automatically — written
- * to the testnet file. Its in-stack listeners are always on, whatever is published:
- * wRPC-Borsh for the testnet indexer, gRPC for the testnet CPU miner and bridge.
+ * A testnet node's args file: conf/kaspad-testnet.args for testnet-10 (the kaspad-testnet
+ * container), conf/kaspad-testnet14.args for testnet-14 (kaspad-testnet14), by cfg.network.
+ * Same builder as mainnet: the config's network yields `--testnet --netsuffix=N` and that
+ * chain's ports. Its in-stack listeners are always on, whatever is published: wRPC-Borsh for
+ * the testnet indexer, gRPC for the testnet CPU miner and bridge.
  * Returns whether the file changed (a running node needs recreating to pick it up).
  */
 export function writeTestnetArgsFile(cfg, siblings = {}) {
+    const file = testnetSpec(cfg.network).argsFile;
     let before = null;
     try {
-        before = fs.readFileSync(KASPAD_TESTNET_ARGS_FILE, 'utf8');
+        before = fs.readFileSync(file, 'utf8');
     } catch {
         /* first write */
     }
-    const args = writeArgsFile(cfg, { indexer: true, mining: true, ...siblings }, KASPAD_TESTNET_ARGS_FILE);
-    const changed = before !== fs.readFileSync(KASPAD_TESTNET_ARGS_FILE, 'utf8');
+    const args = writeArgsFile(cfg, { indexer: true, mining: true, ...siblings }, file);
+    const changed = before !== fs.readFileSync(file, 'utf8');
     return Object.assign(args, { changed });
 }
 
@@ -249,13 +258,14 @@ export function renderPortsOverride(cfg, { file = PORTS_OVERRIDE, service = 'kas
 }
 
 /**
- * The testnet-10 node's published ports (conf/ports-testnet.yml, for the
- * kaspad-testnet service). Same off / local / public model as mainnet, on the
- * testnet numbers (P2P 16211, gRPC 16210, wRPC Borsh 17210, wRPC JSON 18210),
- * which never collide with mainnet's.
+ * A testnet node's published ports, by cfg.network: conf/ports-testnet.yml for kaspad-testnet
+ * (testnet-10: P2P 16211, gRPC 16210, wRPC Borsh 17210, wRPC JSON 18210), conf/ports-testnet14.yml
+ * for kaspad-testnet14 (testnet-14: 16811, 16810, 17810, 18810). Same off / local / public model
+ * as mainnet; no two nodes share a number.
  */
 export function renderTestnetPortsOverride(cfg) {
-    return renderPortsOverride(cfg, { file: PORTS_TESTNET_OVERRIDE, service: 'kaspad-testnet' });
+    const spec = testnetSpec(cfg.network);
+    return renderPortsOverride(cfg, { file: spec.portsFile, service: spec.service });
 }
 
 /** The ports a user has to open on their router/firewall to go public. */

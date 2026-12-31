@@ -209,22 +209,27 @@ Nothing outside `manager/` is mounted, so changes to `docker-compose.yml`,
 Nothing here is ever forwarded for a web address. Names on your own domain go
 through the Cloudflare Tunnel (below), which opens no port at all.
 
-Testnet-10 uses `16211 / 16210 / 17210 / 18210`; the panel switches them for you.
+Testnet 10 uses `16211 / 16210 / 17210 / 18210` and Testnet 14 uses
+`16811 / 16810 / 17810 / 18810`; the panel switches them for you.
 
-The Testnet view's node runs **Testnet 10** or **Testnet 14**, the post-quantum
-testnet, one at a time. Installing it asks which; afterwards Kaspad → Settings →
-**Switch chain** moves it, rebuilding it on that chain's kaspad (Testnet 14 has
-builds of its own, `vX.Y.Z-tn14.N`, and Updates only offers those). Each chain
-keeps its own data in the volume, so switching back picks up where it left off.
-Testnet 14 uses P2P `16811` and the same RPC ports as Testnet 10. The testnet
-indexer, Usernames and a testnet bot run on Testnet 10 only; mining works on both.
-Testnet 14 has few miners, so its node often counts itself behind: there the CPU
-miner and the testnet bridge start without waiting for sync, and the node runs with
-`--enable-unsynced-mining` to take their blocks (`conf/mining-testnet.yml`).
-Mining (Testnet view) also has a basic testnet wallet: create an address for the chain the
-node is on (Testnet 10 and 14 each get their own), see its balance, receive and send. Its
-key is kept unencrypted in `conf/testnet-wallet.json`, fine for coins worth nothing; it
+The Testnet view has two buttons under Mainnet / Testnet: **Testnet 10** and
+**Testnet 14**, the post-quantum testnet. Each has a node, a CPU miner and a stratum
+bridge of its own, side by side, so both can be installed and run at once; the buttons
+pick which one every tab shows. Testnet 14 runs kaspad builds of its own
+(`vX.Y.Z-tn14.N`, and Updates only offers those). Both nodes keep their chains in the
+testnet volume, each in its own folder. The testnet indexer, Usernames and a testnet bot
+run on Testnet 10 only: on Testnet 14 their rows are greyed out and point to Testnet 10.
+Testnet 14 has few miners, so its node often counts itself behind: its CPU miner and
+bridge start without waiting for sync, and its node runs with `--enable-unsynced-mining`
+to take their blocks. Testnet 14 stratum ports are the mainnet ones plus 200 (Testnet 10's
+are plus 100). Mining (Testnet view) also has a basic testnet wallet: create an address for the
+testnet on screen (Testnet 10 and 14 each get their own), see its balance, receive and send.
+Its key is kept unencrypted in `conf/testnet-wallet.json`, fine for coins worth nothing; it
 only ever sends to `kaspatest:` addresses.
+
+A panel that ran one testnet node on Testnet 14 (before the two buttons) moves it to the
+Testnet 14 node on its first start: same settings, same chain data, now on Testnet 14's
+own RPC ports.
 
 A fresh install binds only P2P and the wRPC-JSON channel the panel speaks, and
 publishes nothing at all. Each row carries two independent switches, and both

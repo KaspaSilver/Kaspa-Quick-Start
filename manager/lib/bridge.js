@@ -3,16 +3,19 @@ import path from 'node:path';
 import { BRIDGE_MOUNT_DIR, CONF_DIR } from './paths.js';
 import { ports } from './kaspad-args.js';
 import { readJson, writeJson, loadTestnetNodeConfig, readEnvFile, writeFileAtomic } from './store.js';
+import { allTestnets, testnetSpec } from './testnets.js';
 import { reservedHostPorts, loadAppsConfig } from './apps.js';
 
 export const BRIDGE_CONFIG_FILE = path.join(CONF_DIR, 'bridge.yaml');
 export const BRIDGE_PORTS_OVERRIDE = path.join(CONF_DIR, 'bridge-ports.yml');
 export const MINING_STATE_FILE = path.join(CONF_DIR, 'mining.json');
-// Testnet mining runs beside mainnet: its own config + published ports, pointed at
-// the testnet node. Stratum ports are offset so the two bridges never collide.
-export const BRIDGE_TESTNET_CONFIG_FILE = path.join(CONF_DIR, 'bridge-testnet.yaml');
-export const BRIDGE_TESTNET_PORTS_OVERRIDE = path.join(CONF_DIR, 'bridge-ports-testnet.yml');
-const TESTNET_STRATUM_OFFSET = 100;
+// Testnet mining runs beside mainnet, one bridge per testnet chain: its own config + published
+// ports, pointed at that chain's node. Stratum ports are offset (+100 Testnet 10, +200 Testnet 14,
+// lib/testnets.js) so no two bridges collide, and each publishes its dashboard at 3030 + offset.
+export const BRIDGE_TESTNET_CONFIG_FILE = testnetSpec('testnet-10').bridge.configFile;
+export const BRIDGE_TESTNET_PORTS_OVERRIDE = testnetSpec('testnet-10').bridge.portsFile;
+const TESTNET_OFFSETS = allTestnets().map((t) => ({ offset: t.bridge.stratumOffset, label: `${t.label} mining` }));
+const MAX_OFFSET = Math.max(...TESTNET_OFFSETS.map((o) => o.offset));
 
 // Reached over the internal docker network, so it needs no published port.
 // Overridable so the stats plumbing can be exercised without a live bridge.
@@ -104,33 +107,42 @@ export function validateBridgeConfig(input) {
     const stackPorts = stackHostPorts();
     cfg.instances = rawInstances.slice(0, 8).map((raw, index) => {
         const label = `Stratum port #${index + 1}`;
-        // Testnet-10 mining listens on the same ports + 100, so they have to fit too.
-        const port = int(label, raw?.stratumPort, 1024, 65535 - TESTNET_STRATUM_OFFSET, 5555);
+        // Testnet mining listens on the same ports + 100 (Testnet 10) and + 200 (Testnet 14), so they have to fit too.
+        const port = int(label, raw?.stratumPort, 1024, 65535 - MAX_OFFSET, 5555);
         if (seenPorts.has(port)) errors.push(`Port ${port} is listed more than once.`);
         seenPorts.add(port);
 
         // The bridge serves its dashboard on 3030 and a Prometheus endpoint per
         // instance from 2114 up; a stratum listener on those would collide.
         if (port === DASHBOARD_PORT) errors.push(`Port ${port} is used by the bridge dashboard.`);
-        // Where the testnet bridge publishes its dashboard on the host (writeTestnetBridgeFiles).
-        if (port === DASHBOARD_PORT + TESTNET_STRATUM_OFFSET) errors.push(`Port ${port} is where the testnet bridge's dashboard is published. Pick another.`);
         if (port >= 2114 && port <= 2114 + 8) errors.push(`Port ${port} is reserved for the bridge's metrics endpoints.`);
-        if (port + TESTNET_STRATUM_OFFSET === DASHBOARD_PORT) {
-            errors.push(`Port ${port} would put testnet mining on ${DASHBOARD_PORT}, the testnet bridge's dashboard.`);
+        for (const { offset, label: what } of TESTNET_OFFSETS) {
+            // Where that testnet bridge publishes its dashboard on the host (writeTestnetBridgeFiles).
+            if (port === DASHBOARD_PORT + offset) errors.push(`Port ${port} is where the ${what} dashboard is published. Pick another.`);
+            if (port + offset === DASHBOARD_PORT) errors.push(`Port ${port} would put ${what} on ${DASHBOARD_PORT}, the bridge's dashboard.`);
+            for (const other of TESTNET_OFFSETS) {
+                if (port + offset === DASHBOARD_PORT + other.offset) {
+                    errors.push(`Port ${port} would put ${what} on ${port + offset}, where the ${other.label} dashboard is published.`);
+                }
+            }
         }
         if (stackPorts.has(port)) errors.push(`Port ${port} is already used by ${stackPorts.get(port)}. Pick another.`);
-        else if (stackPorts.has(port + TESTNET_STRATUM_OFFSET)) {
-            errors.push(
-                `Port ${port} would put testnet mining on ${port + TESTNET_STRATUM_OFFSET}, which ${stackPorts.get(port + TESTNET_STRATUM_OFFSET)} already uses. Pick another.`,
-            );
+        else {
+            for (const { offset, label: what } of TESTNET_OFFSETS) {
+                if (!stackPorts.has(port + offset)) continue;
+                errors.push(`Port ${port} would put ${what} on ${port + offset}, which ${stackPorts.get(port + offset)} already uses. Pick another.`);
+                break;
+            }
         }
 
         const diff = int(`${label} starting difficulty`, raw?.minShareDiff, 1, 1_000_000_000, 2048);
         return { stratumPort: port, minShareDiff: diff, publish: raw?.publish !== false };
     });
     for (const port of seenPorts) {
-        if (seenPorts.has(port + TESTNET_STRATUM_OFFSET)) {
-            errors.push(`Ports ${port} and ${port + TESTNET_STRATUM_OFFSET} clash: testnet mining uses each port + ${TESTNET_STRATUM_OFFSET}.`);
+        for (const { offset, label: what } of TESTNET_OFFSETS) {
+            if (seenPorts.has(port + offset)) {
+                errors.push(`Ports ${port} and ${port + offset} clash: ${what} uses each port + ${offset}.`);
+            }
         }
     }
 
@@ -218,7 +230,7 @@ export function writeBridgeFiles(bridgeCfg, nodeCfg) {
  * this is there too; mainnet's is written at every panel start. Only a changed copy is rewritten.
  */
 export function mirrorBridgeFiles() {
-    for (const source of [BRIDGE_CONFIG_FILE, BRIDGE_TESTNET_CONFIG_FILE]) {
+    for (const source of [BRIDGE_CONFIG_FILE, ...allTestnets().map((t) => t.bridge.configFile)]) {
         let body;
         try {
             body = fs.readFileSync(source);
@@ -237,35 +249,32 @@ export function mirrorBridgeFiles() {
 }
 
 /**
- * The testnet bridge's files (read by the bridge-testnet container via its
- * `--config /conf/bridge-testnet.yaml` command). Same miner settings as mainnet,
- * but pointed at the testnet node (`kaspad-testnet`, gRPC 16210) and with stratum
- * ports offset by 100 so a host running both bridges never collides.
+ * A testnet bridge's files: bridge-testnet.yaml for bridge-testnet (Testnet 10, pointed at
+ * kaspad-testnet:16210, stratum ports + 100) or bridge-testnet14.yaml for bridge-testnet14
+ * (Testnet 14, kaspad-testnet14:16810, + 200), read through each container's `--config`. Same
+ * miner settings as mainnet, so a host running every bridge never collides.
  */
-export function writeTestnetBridgeFiles(bridgeCfg) {
+export function writeTestnetBridgeFiles(bridgeCfg, chain = 'testnet-10') {
+    const spec = testnetSpec(chain);
+    const offset = spec.bridge.stratumOffset;
     fs.mkdirSync(CONF_DIR, { recursive: true });
-    const nodeCfg = loadTestnetNodeConfig();
-    writeFileAtomic(
-        BRIDGE_TESTNET_CONFIG_FILE,
-        renderBridgeYaml(bridgeCfg, nodeCfg, { nodeHost: 'kaspad-testnet', stratumOffset: TESTNET_STRATUM_OFFSET }),
-    );
+    const nodeCfg = loadTestnetNodeConfig(spec.chain);
+    writeFileAtomic(spec.bridge.configFile, renderBridgeYaml(bridgeCfg, nodeCfg, { nodeHost: spec.service, stratumOffset: offset }));
     mirrorBridgeFiles();
-    const published = bridgeCfg.instances
-        .filter((i) => i.publish)
-        .map((i) => i.stratumPort + TESTNET_STRATUM_OFFSET);
+    const published = bridgeCfg.instances.filter((i) => i.publish).map((i) => i.stratumPort + offset);
     const lines = [
         '# Generated by the Kaspa Node Control panel - edits here are overwritten.',
-        '# Published testnet stratum ports (offset +100 from mainnet).',
+        `# Published ${spec.label} stratum ports (offset +${offset} from mainnet).`,
         'services:',
-        '  bridge-testnet:',
+        `  ${spec.bridge.service}:`,
         '    ports:',
     ];
     if (!published.length && !bridgeCfg.publishDashboard) lines.push('      []');
     for (const port of published) lines.push(`      - "0.0.0.0:${port}:${port}/tcp"`);
     if (bridgeCfg.publishDashboard) {
-        lines.push(`      - "0.0.0.0:${DASHBOARD_PORT + TESTNET_STRATUM_OFFSET}:${DASHBOARD_PORT}/tcp"`);
+        lines.push(`      - "0.0.0.0:${DASHBOARD_PORT + offset}:${DASHBOARD_PORT}/tcp"`);
     }
-    writeFileAtomic(BRIDGE_TESTNET_PORTS_OVERRIDE, `${lines.join('\n')}\n`);
+    writeFileAtomic(spec.bridge.portsFile, `${lines.join('\n')}\n`);
     return published;
 }
 
@@ -343,8 +352,9 @@ export const rejectedBlockCount = () => rejectedBlocks.size;
  * bridge/src/prom.rs. Everything is optional -- a bridge that just started has
  * no workers and no blocks, which is a normal state, not an error.
  */
-// The testnet-10 bridge (bridge-testnet) serves the same dashboard API on the same port.
+// Each testnet bridge (bridge-testnet, bridge-testnet14) serves the same dashboard API on the same port.
 export const TESTNET_STATS_URL = `http://bridge-testnet:${DASHBOARD_PORT}/api/stats`;
+export const testnetStatsUrl = (chain) => `http://${testnetSpec(chain).bridge.service}:${DASHBOARD_PORT}/api/stats`;
 
 export async function fetchStats(url = STATS_URL) {
     let raw;

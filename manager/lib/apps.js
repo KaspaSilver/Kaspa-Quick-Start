@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { COMPOSE_FILE, CONF_DIR } from './paths.js';
-import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor, writeFileAtomic, loadTestnetNodeConfig } from './store.js';
+import { readJson, writeJson, updateEnvFile, readEnvFile, NETWORKS, imageTagFor, writeFileAtomic } from './store.js';
 
 export { imageTagFor };
 import { docker } from './dockerctl.js';
@@ -388,9 +388,7 @@ export function appBlockers(name, cfg, nodeCfg, { testnetNode = true } = {}) {
         // A testnet-10 bot runs on the Testnet view's node; a mainnet one on this node.
         if (cfg.bot.network === 'testnet-10') {
             if (!testnetNode) {
-                blockers.push('The bot is set to testnet-10, which uses the testnet node. Install that node on the Testnet view first.');
-            } else if (loadTestnetNodeConfig().network !== 'testnet-10') {
-                blockers.push('The bot is set to testnet-10, and the testnet node is on testnet-14. Switch it back under Kaspad, Settings, on the Testnet view first.');
+                blockers.push('The bot is set to testnet-10, which uses the Testnet 10 node. Install that node on the Testnet view (Testnet 10) first.');
             }
         } else if (nodeCfg.network !== cfg.bot.network) {
             blockers.push(

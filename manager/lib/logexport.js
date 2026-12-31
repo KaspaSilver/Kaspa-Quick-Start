@@ -40,7 +40,7 @@ export const PRESETS = {
     },
     indexer: { label: 'K-Digital-Freedom-Indexer', sections: [['kachat', null, null], ['kachat-testnet', null, null]] },
     database: { label: 'KaChat database', sections: [['kachat-db', null, null], ['kachat-db-testnet', null, null]] },
-    node: { label: 'Node', sections: [['kaspad', null, null], ['kaspad-testnet', null, null]] },
+    node: { label: 'Node', sections: [['kaspad', null, null], ['kaspad-testnet', null, null], ['kaspad-testnet14', null, null]] },
     everything: { label: 'Everything', sections: null },
 };
 

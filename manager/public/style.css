@@ -289,7 +289,26 @@ body {
     color: var(--muted);
     opacity: 0.8;
 }
+/* Testnet 10 / Testnet 14, under the Mainnet / Testnet switch in the Testnet view. */
+.chain-switch { margin-top: 6px; }
+.chain-switch .net-tab { padding: 5px 8px; font-size: 12px; }
+.chain-switch[hidden] { display: none; }
+/* A row that runs on Testnet 10 only, on the Testnet 14 view: greyed, with a tag instead of a switch. */
+.nav-row.tn10-only .nav-item { opacity: 0.5; }
+.nav-tn10 {
+    flex: 0 0 auto;
+    align-self: center;
+    padding: 2px 7px;
+    font-size: 10.5px;
+    font-weight: 650;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    white-space: nowrap;
+}
+.nav-tn10[hidden] { display: none; }
 /* Collapsed sidebar: the switch would overflow the rail, so hide it there. */
+.sidebar.collapsed .nav-tn10,
 .sidebar.collapsed .net-switch,
 .sidebar.collapsed .net-note { display: none; }
 
@@ -3300,6 +3319,7 @@ body.dag-fullscreen { overflow: hidden; }
     .m-net { margin-bottom: 18px; }
     .m-net .net-switch { margin: 0; }
     .m-net .net-tab { padding: 9px 8px; font-size: 14px; }
+    .m-net .chain-switch { margin-top: 8px; }
     .m-list { display: flex; flex-direction: column; gap: 18px; }
     .m-list .nav-group {
         gap: 0;

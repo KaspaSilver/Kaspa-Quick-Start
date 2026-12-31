@@ -85,6 +85,10 @@ export const STACK_CONTAINERS = [
     { key: 'kaspad-testnet', label: 'kaspad (testnet)', name: 'kaspa-node-kaspad-testnet' },
     { key: 'bridge-testnet', label: 'stratum bridge (testnet)', name: 'kaspa-node-bridge-testnet' },
     { key: 'cpuminer-testnet', label: 'cpu miner (testnet)', name: 'kaspa-node-cpuminer-testnet' },
+    // The Testnet 14 node and its miners, beside Testnet 10's.
+    { key: 'kaspad-testnet14', label: 'kaspad (testnet-14)', name: 'kaspa-node-kaspad-testnet14' },
+    { key: 'bridge-testnet14', label: 'stratum bridge (testnet-14)', name: 'kaspa-node-bridge-testnet14' },
+    { key: 'cpuminer-testnet14', label: 'cpu miner (testnet-14)', name: 'kaspa-node-cpuminer-testnet14' },
     { key: 'kachat-testnet', label: 'K-Digital-Freedom-Indexer (testnet)', name: 'kaspa-node-kachat-testnet' },
     { key: 'kachat-db-testnet', label: 'kachat postgres (testnet)', name: 'kaspa-node-kachat-db-testnet' },
     { key: 'kachat-names-testnet', label: 'Usernames (testnet)', name: 'kaspa-node-kachat-names-testnet' },
@@ -234,8 +238,9 @@ export const docker = (args, opts) => run('docker', args, opts);
 export function composeFileList() {
     const files = [COMPOSE_FILE];
     if (fs.existsSync(PORTS_OVERRIDE)) files.push(PORTS_OVERRIDE);
-    // mining-testnet.yml: the testnet miners' Testnet 14 commands (cpuminer.js writeChainOverride).
-    for (const name of ['bridge-ports.yml', 'apps-ports.yml', 'ports-testnet.yml', 'bridge-ports-testnet.yml', 'mining-testnet.yml']) {
+    // Not mining-testnet.yml, an older version's Testnet 14 miner commands (cpuminer.js
+    // removeOldChainOverride): Testnet 14 has miners of its own now.
+    for (const name of ['bridge-ports.yml', 'apps-ports.yml', 'ports-testnet.yml', 'bridge-ports-testnet.yml', 'ports-testnet14.yml', 'bridge-ports-testnet14.yml']) {
         const override = path.join(CONF_DIR, name);
         if (fs.existsSync(override)) files.push(override);
     }

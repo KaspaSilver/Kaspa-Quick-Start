@@ -35,8 +35,22 @@ function noOverlap(fn) {
     };
 }
 
+// The testnet routes that are about one testnet chain (lib/testnets.js): in the Testnet view they
+// are asked about the chain its Testnet 10 / Testnet 14 buttons show (?chain=).
+const CHAIN_ROUTES = /^\/api\/(status-testnet|config-testnet|ports-testnet|cpuminer|testnet-wallet|mining|update\/(check|apply)|dag\/blocks)(\/|\?|$)/;
+function withChain(path) {
+    if (networkView !== 'testnet' || !CHAIN_ROUTES.test(path) || /[?&]chain=/.test(path)) return path;
+    return `${path}${path.includes('?') ? '&' : '?'}chain=${testnetChainView}`;
+}
+
 async function api(path, { method = 'GET', body, headers = {} } = {}) {
-    const res = await fetch(path, {
+    let url = path;
+    try {
+        url = withChain(path);
+    } catch {
+        /* asked before the view is set up: no testnet route is */
+    }
+    const res = await fetch(url, {
         method,
         headers: body ? { 'Content-Type': 'application/json', ...headers } : headers,
         body: body ? JSON.stringify(body) : undefined,
@@ -855,10 +869,12 @@ function askPassword(message) {
  * is opened on demand and closed the moment you navigate away.
  */
 const SVC_LOGS = {
-    kaspad: { mainnet: [['kaspad', 'kaspad']], testnet: [['kaspad-testnet', 'kaspad']] },
+    // `testnet14`: Testnet 14's own containers, where it has them (else `testnet`, Testnet 10's).
+    kaspad: { mainnet: [['kaspad', 'kaspad']], testnet: [['kaspad-testnet', 'kaspad']], testnet14: [['kaspad-testnet14', 'kaspad']] },
     mining: {
         mainnet: [['bridge', 'stratum bridge']],
         testnet: [['cpuminer-testnet', 'cpu miner'], ['bridge-testnet', 'stratum bridge']],
+        testnet14: [['cpuminer-testnet14', 'cpu miner'], ['bridge-testnet14', 'stratum bridge']],
     },
     kachat: {
         mainnet: [
@@ -880,18 +896,20 @@ const SVC_LOGS = {
     global: { mainnet: [['manager', 'control panel']] },
 };
 const SVC_LOG_LINES = 2000;
-const svcLogPick = {}; // card -> chosen source key, per network
+const svcLogPick = {}; // card -> chosen source key, per network (and testnet chain)
+const logView = () => (networkView === 'testnet' ? testnetChainView : 'mainnet');
 let svcLog = null; // { card, key, stream }
 
 const svcLogSources = (card) => {
     const nets = SVC_LOGS[card] ?? {};
+    if (networkView === 'testnet' && testnetChainView === 'testnet-14' && nets.testnet14) return nets.testnet14;
     return (networkView === 'testnet' && nets.testnet) || nets.mainnet || [];
 };
 
 function renderSvcLogCard(node) {
     const card = node.dataset.svclog;
     const sources = svcLogSources(card);
-    const pick = svcLogPick[`${card}:${networkView}`] ?? sources[0]?.[0];
+    const pick = svcLogPick[`${card}:${logView()}`] ?? sources[0]?.[0];
     const title = node.dataset.title || `${sources.find(([k]) => k === pick)?.[1] ?? card} log`;
     const chips =
         sources.length > 1
@@ -935,7 +953,7 @@ function syncSvcLog() {
     const card = node?.dataset.svclog;
     const sources = card ? svcLogSources(card) : [];
     if (!node || !sources.length) return stopSvcLog();
-    const want = svcLogPick[`${card}:${networkView}`] ?? sources[0][0];
+    const want = svcLogPick[`${card}:${logView()}`] ?? sources[0][0];
     if (svcLog && svcLog.card === card && svcLog.key === want && svcLog.node === node) return;
     stopSvcLog();
 
@@ -969,7 +987,7 @@ document.addEventListener('click', (event) => {
     if (!chip) return;
     const card = chip.closest('.svclog')?.dataset.svclog;
     if (!card) return;
-    svcLogPick[`${card}:${networkView}`] = chip.dataset.svclogPick;
+    svcLogPick[`${card}:${logView()}`] = chip.dataset.svclogPick;
     syncSvcLog();
 });
 
@@ -986,21 +1004,46 @@ const TESTNET_TABS = new Set(['overview', 'kaspad', 'mining', 'kachat', 'names',
 // Tunnel & domains state (filled by loadPublish). Declared up here because
 // applyNetworkView runs at load and re-renders it.
 let publishState = { services: [], domains: [] };
-// Which lifecycle unit each shared nav switch drives in the testnet view.
-// Testnet mining is the CPU miner (kaspanet/cpuminer), not the ASIC stratum bridge.
-const TESTNET_UNIT = {
-    node: 'node-testnet',
-    mining: 'cpuminer-testnet',
-    kachat: 'kachat-testnet',
-    'kachat-domains': 'kachat-domains-testnet',
+// Which lifecycle unit each shared nav switch drives in the testnet view, per testnet chain:
+// Testnet 10 and Testnet 14 each have a node and miners of their own (lib/testnets.js).
+// Testnet mining is the CPU miner (kaspanet/cpuminer), not the ASIC stratum bridge. The
+// indexer and Usernames run on Testnet 10 only, so on Testnet 14 their rows say so instead.
+const TESTNET_UNITS = {
+    'testnet-10': {
+        node: 'node-testnet',
+        mining: 'cpuminer-testnet',
+        'mining-testnet': 'mining-testnet',
+        kachat: 'kachat-testnet',
+        'kachat-domains': 'kachat-domains-testnet',
+    },
+    'testnet-14': {
+        node: 'node-testnet14',
+        mining: 'cpuminer-testnet14',
+        // The stratum bridge's uninstall card names Testnet 10's; on Testnet 14 it is Testnet 14's.
+        'mining-testnet': 'mining-testnet14',
+        kachat: 'kachat-testnet',
+        'kachat-domains': 'kachat-domains-testnet',
+    },
 };
-const TESTNET_UNIT_VALUES = new Set(Object.values(TESTNET_UNIT));
+const TESTNET_UNIT_VALUES = new Set(Object.values(TESTNET_UNITS).flatMap((m) => Object.values(m)));
+/** A unit of the testnet stack: it has no sidebar row of its own (the shared rows render it). */
+const isTestnetUnit = (key) => TESTNET_UNIT_VALUES.has(key) || /-testnet(14)?$/.test(key);
+// The rows (switch keys) that run on Testnet 10 only.
+const TN10_ONLY_ROWS = new Set(['kachat', 'kachat-domains']);
 // The current view. Read by the service renderers + switch handler so one set of
 // controls drives mainnet or testnet depending on it.
 let networkView = 'mainnet';
+// Which testnet the Testnet view shows: 'testnet-10' or 'testnet-14' (remembered too).
+const CHAIN_VIEW_KEY = 'kqs-testnet-chain';
+let testnetChainView = 'testnet-10';
+const chainName = (chain) => (chain === 'testnet-14' ? 'Testnet 14' : 'Testnet 10');
+/** On the Testnet 14 view, where the Testnet-10-only rows are shown as such. */
+const onTn14 = () => networkView === 'testnet' && testnetChainView === 'testnet-14';
+/** A row that runs on Testnet 10 only, while Testnet 14 is on screen. */
+const tn10OnlyHere = (key) => onTn14() && TN10_ONLY_ROWS.has(key);
 // See untilViewSwitch(). Here, not with it: applyNetworkView runs at load, before that is reached.
 const viewWaiters = new Set();
-const effectiveService = (key) => (networkView === 'testnet' && TESTNET_UNIT[key] ? TESTNET_UNIT[key] : key);
+const effectiveService = (key) => (networkView === 'testnet' ? (TESTNET_UNITS[testnetChainView][key] ?? key) : key);
 
 function applyNetworkView(net) {
     const testnet = net === 'testnet';
@@ -1040,6 +1083,15 @@ function applyNetworkView(net) {
     }
     const note = $('net-note');
     if (note) note.hidden = !testnet;
+    // The Testnet 10 / Testnet 14 buttons, under the switch, in the Testnet view only.
+    const chains = $('chain-switch');
+    if (chains) chains.hidden = !testnet;
+    for (const chainBtn of document.querySelectorAll('.chain-tab')) {
+        const on = chainBtn.dataset.chain === testnetChainView;
+        chainBtn.classList.toggle('active', on);
+        chainBtn.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    document.body.classList.toggle('tn14-view', onTn14());
 
     // Tunnel & domains lists the services of the network being viewed.
     if (publishState.services.length) renderPublishServices();
@@ -1059,7 +1111,7 @@ function applyNetworkView(net) {
     if (typeof loadServices === 'function') loadServices().catch(() => {});
 }
 
-for (const tabBtn of document.querySelectorAll('.net-tab')) {
+for (const tabBtn of document.querySelectorAll('.net-tab:not(.chain-tab)')) {
     tabBtn.addEventListener('click', () => {
         // The network already on screen: a switch would throw away unsaved channel edits, a
         // Word filter scan and update results for nothing.
@@ -1067,6 +1119,29 @@ for (const tabBtn of document.querySelectorAll('.net-tab')) {
         applyNetworkView(tabBtn.dataset.net);
         refreshKaspadForView();
     });
+}
+
+/**
+ * Picks the testnet the Testnet view shows. Everything on it (the node, its settings, mining,
+ * the wallet, updates) is re-read for that chain's own node, as after a Mainnet / Testnet switch.
+ */
+function applyTestnetChain(chain, { refresh = true } = {}) {
+    const next = chain === 'testnet-14' ? 'testnet-14' : 'testnet-10';
+    const changed = next !== testnetChainView;
+    testnetChainView = next;
+    try {
+        localStorage.setItem(CHAIN_VIEW_KEY, next);
+    } catch {
+        /* the choice just won't persist */
+    }
+    if (!refresh || !changed) return;
+    // Re-renders the buttons, the nav and the shared rows for the chain now shown.
+    applyNetworkView(networkView);
+    if (networkView === 'testnet') refreshKaspadForView();
+}
+
+for (const chainBtn of document.querySelectorAll('.chain-tab')) {
+    chainBtn.addEventListener('click', () => applyTestnetChain(chainBtn.dataset.chain));
 }
 
 // Kaspad's tab follows the network being viewed: status, settings and the log
@@ -1132,7 +1207,12 @@ function applyKaspadSubtabsForView() {
     }
 }
 
-// Restore the remembered view on load (default mainnet = full nav).
+// Restore the remembered view on load (default mainnet = full nav), and the testnet chain.
+try {
+    applyTestnetChain(localStorage.getItem(CHAIN_VIEW_KEY), { refresh: false });
+} catch {
+    /* Testnet 10 */
+}
 applyNetworkView((() => {
     try {
         return localStorage.getItem(NET_VIEW_KEY) === 'testnet' ? 'testnet' : 'mainnet';
@@ -2234,6 +2314,7 @@ function renderIndexRebuild(rebuild, testnet) {
 async function refreshStatus() {
     let s;
     const testnet = networkView === 'testnet';
+    const chain = testnetChainView;
     try {
         s = await api(testnet ? '/api/status-testnet' : '/api/status');
     } catch {
@@ -2241,8 +2322,9 @@ async function refreshStatus() {
     }
     if (reloadIfManagerRestarted(s.bootId)) return;
     // The view may have flipped while this was in flight; a stale answer for the
-    // other node must not paint over the current one.
+    // other node (or the other testnet's) must not paint over the current one.
     if (testnet !== (networkView === 'testnet')) return;
+    if (testnet && (testnetChainView !== chain || (s.chain && s.chain !== chain))) return;
     // lastStatus is read as "the mainnet node" elsewhere, so testnet never sets it.
     if (!testnet) lastStatus = s;
 
@@ -2353,7 +2435,7 @@ async function refreshStatus() {
         verdict.textContent = 'Waiting for peer information…';
     }
 
-    // The Testnet view shows the testnet node's own ports (162xx/172xx/182xx);
+    // The Testnet view shows the testnet node's own ports (Testnet 10: 162xx/172xx/182xx, Testnet 14: 168xx/178xx/188xx);
     // mainnet's status never drives that table.
     if (networkView === 'testnet') renderTestnetPorts();
     else renderPorts(s);
@@ -2362,7 +2444,10 @@ async function refreshStatus() {
 
 async function renderTestnetPorts() {
     try {
-        renderPorts(await api('/api/ports-testnet'));
+        const chain = testnetChainView;
+        const r = await api('/api/ports-testnet');
+        if (networkView !== 'testnet' || testnetChainView !== chain || (r.chain && r.chain !== chain)) return;
+        renderPorts(r);
     } catch {
         /* the next status poll tries again */
     }
@@ -3001,8 +3086,9 @@ $('check-update').addEventListener('click', async () => {
     // let Update act on the other one.
     const view = networkView;
     try {
+        const chain = testnetChainView;
         const r = await api(`/api/update/check${view === 'testnet' ? '?net=testnet' : ''}`);
-        if (networkView !== view) return;
+        if (networkView !== view || (view === 'testnet' && testnetChainView !== chain)) return;
         latestRelease = r;
         $('upstream-repo').textContent = r.repo;
         $('apply-update').disabled = !r.updateAvailable || !r.hasLinuxAsset;
@@ -3055,14 +3141,14 @@ $('apply-update').addEventListener('click', async () => {
     if (!latestRelease) return;
     const testnet = networkView === 'testnet';
     const ok = await askConfirm(
-        `Update ${testnet ? 'the testnet-10 kaspad' : 'kaspad'} to ${latestRelease.latest}?\n\n` +
+        `Update ${testnet ? `the ${chainName(testnetChainView)} kaspad` : 'kaspad'} to ${latestRelease.latest}?\n\n` +
             'The node will stop for a moment while the new version is installed. ' +
             updateDataNote(latestRelease.current, latestRelease.latest),
     );
     if (!ok) return;
 
     await queueAction({
-        title: `Updating ${testnet ? 'the testnet kaspad' : 'kaspad'} to ${latestRelease.latest}`,
+        title: `Updating ${testnet ? `the ${chainName(testnetChainView)} kaspad` : 'kaspad'} to ${latestRelease.latest}`,
         request: async (headers) => {
             const r = await api('/api/update/apply', { method: 'POST', body: { version: latestRelease.latest, testnet }, headers });
             return r.alreadyCurrent ? { ...r, message: 'Already on the newest version. Nothing to do.' } : r;
@@ -3078,10 +3164,8 @@ $('apply-update').addEventListener('click', async () => {
  * equivalent of choosing a branch, and it is also how you go back to an older
  * version after a bad one.
  */
-// The chain the testnet node is on, as last read from /api/config-testnet (null until then):
-// what job titles call a testnet unit by.
-let testnetChainSeen = null;
-const testnetTag = () => (testnetChainSeen ? `(${testnetChainSeen})` : '(testnet)');
+// What job titles call a testnet unit by: the chain on screen.
+const testnetTag = () => `(${testnetChainView})`;
 
 async function loadReleasePicker({ force = false } = {}) {
     const select = $('release-pick');
@@ -3090,8 +3174,7 @@ async function loadReleasePicker({ force = false } = {}) {
         const { releases: all } = await api(`/api/update/releases${force ? '?force=1' : ''}`);
         // Only the builds for the chain this node is on: Testnet 14 has its own (-tn14), and
         // they run nothing else (updater.releaseFits).
-        const chain = view === 'testnet' ? ((await api('/api/config-testnet').catch(() => null))?.config?.network ?? 'testnet-10') : null;
-        if (chain) testnetChainSeen = chain;
+        const chain = view === 'testnet' ? testnetChainView : null;
         const own = chain === 'testnet-14' ? 'testnet-14' : null;
         const releases = all.filter((r) => (r.chain ?? null) === own);
         const stable = releases.filter((r) => !r.prerelease);
@@ -3141,7 +3224,7 @@ $('install-release').addEventListener('click', async () => {
         return;
     }
     await queueAction({
-        title: `Installing ${networkView === 'testnet' ? 'the testnet kaspad' : 'kaspad'} ${version}`,
+        title: `Installing ${networkView === 'testnet' ? `the ${chainName(testnetChainView)} kaspad` : 'kaspad'} ${version}`,
         request: (headers) => api('/api/update/apply', { method: 'POST', body: { version, testnet: networkView === 'testnet' }, headers }),
     });
 });
@@ -3168,27 +3251,27 @@ async function loadSettings() {
     const r = await api(testnet ? '/api/config-testnet' : '/api/config');
     // The other node's settings, after a switch: kept, Save would send them to this one.
     if ((networkView === 'testnet') !== testnet) return;
+    if (testnet && r.chain && r.chain !== testnetChainView) return;
     currentConfig = r.config;
     const c = r.config;
 
-    // The testnet node runs Testnet 10 or Testnet 14, and moves between them with Switch
-    // chain (a rebuild, not a settings save). This node offers Testnet 10 only when it is
-    // already on it from before the Testnet view had its own node, and Testnet 14 never.
+    // Each testnet has a node of its own (the chain buttons pick which one shows), so in the
+    // Testnet view the chain is shown, not chosen. The mainnet node offers Testnet 10 only when
+    // it is already on it from before the Testnet view had its own node, and Testnet 14 never.
     const net = $('cfg-network');
     net.querySelector('option[value="mainnet"]').hidden = testnet;
     net.querySelector('option[value="testnet-10"]').hidden = !testnet && c.network !== 'testnet-10';
     net.querySelector('option[value="testnet-14"]').hidden = !testnet;
     net.value = c.network;
+    net.disabled = testnet;
     $('cfg-network-hint').hidden = testnet;
     $('cfg-network-testnet').hidden = !testnet;
-    renderChainSwitch();
 
     for (const flag of FLAGS) $(`cfg-flag-${flag}`).checked = Boolean(c.flags[flag]);
     // Testnet 14 always runs with it (kaspad-args.js): shown ticked and fixed there, while the
     // saved choice is kept for Testnet 10 (collectConfig sends it back unchanged).
     const unsynced = $('cfg-flag-enableUnsyncedMining');
     const tn14 = testnet && c.network === 'testnet-14';
-    if (testnet && c.network) testnetChainSeen = c.network;
     unsynced.disabled = tn14;
     if (tn14) unsynced.checked = true;
     $('cfg-unsynced-tn14').hidden = !tn14;
@@ -3268,6 +3351,7 @@ function collectConfig() {
     // Fixed on for Testnet 14 (loadSettings): keep what was saved, for Testnet 10.
     if ($('cfg-flag-enableUnsyncedMining').disabled) flags.enableUnsyncedMining = Boolean(currentConfig?.flags?.enableUnsyncedMining);
     return {
+        // In the Testnet view the server keeps each node on its own chain whatever this says.
         network: $('cfg-network').value,
         // Owned by the Ports card, which applies immediately; pass the current
         // per-port levels straight through so saving settings cannot revert them.
@@ -3310,35 +3394,6 @@ $('settings-form').addEventListener('submit', async (event) => {
 });
 
 $('settings-reset').addEventListener('click', () => loadSettings());
-
-// The testnet node's chain: Switch chain is live only once another one is picked.
-function renderChainSwitch() {
-    const button = $('cfg-network-switch');
-    if (!button) return;
-    const picked = $('cfg-network').value;
-    const on = currentConfig?.network;
-    button.disabled = networkView !== 'testnet' || !on || picked === on;
-    button.textContent = picked === on || !picked ? 'Switch chain' : `Switch to ${picked === 'testnet-14' ? 'Testnet 14' : 'Testnet 10'}`;
-}
-
-$('cfg-network').addEventListener('change', renderChainSwitch);
-
-$('cfg-network-switch').addEventListener('click', async () => {
-    if (networkView !== 'testnet') return;
-    const network = $('cfg-network').value;
-    const name = network === 'testnet-14' ? 'Testnet 14' : 'Testnet 10';
-    const other = network === 'testnet-14' ? 'Testnet 10' : 'Testnet 14';
-    const message =
-        network === 'testnet-14'
-            ? `Move the testnet node to ${name}?\n\nIt is rebuilt on ${name}'s own kaspad build (a pre-release) and restarted if it is running, then syncs ${name}. ${other}'s chain data stays in the volume, so switching back picks up where it left off.\n\nThe testnet indexer, Usernames and a testnet bot run on Testnet 10 only: stop them first, and they stay stopped until you switch back.`
-            : `Move the testnet node back to ${name}?\n\nIt is rebuilt on the newest regular kaspad release and restarted if it is running, then carries on with ${name}'s chain where it left off. ${other}'s chain data is kept.`;
-    if (!(await askConfirm(message))) return;
-    await queueAction({
-        title: `Moving the testnet node to ${name}`,
-        request: (headers) => api('/api/config-testnet/network', { method: 'POST', body: { network }, headers }),
-    });
-    loadSettings().catch(() => {});
-});
 
 // When auto-follow is on the manager owns the External IP, so the manual field
 // and its button step aside rather than pretend to be in charge.
@@ -3443,17 +3498,18 @@ $('instances-body').addEventListener('click', (event) => {
     renderInstances(rows.filter((_, i) => i !== index));
 });
 
-// Stratum ports shown on Connect: the testnet bridge listens on the mainnet ports + 100.
+// Stratum ports shown on Connect: a testnet bridge listens on the mainnet ports + 100 (Testnet 10) or + 200 (Testnet 14).
 let miningPortOffset = 0;
 const miningQuery = () => (networkView === 'testnet' ? '?net=testnet' : '');
 
 // ---- Testnet: the CPU miner card ----
 async function loadCpuMiner() {
-    // The miner mines whichever chain the testnet node is on.
-    const [r, node] = await Promise.all([api('/api/cpuminer'), api('/api/config-testnet').catch(() => null)]);
-    const tn14 = node?.config?.network === 'testnet-14';
-    if (node?.config?.network) testnetChainSeen = node.config.network;
-    $('cpuminer-title').textContent = `CPU miner (${tn14 ? 'Testnet 14' : 'Testnet 10'})`;
+    // Each testnet chain has a CPU miner of its own: the one for the chain on screen.
+    const chain = testnetChainView;
+    const r = await api('/api/cpuminer');
+    if (networkView !== 'testnet' || testnetChainView !== chain || (r.chain && r.chain !== chain)) return;
+    const tn14 = chain === 'testnet-14';
+    $('cpuminer-title').textContent = `CPU miner (${chainName(chain)})`;
     $('cpuminer-tn14').hidden = !tn14;
     const s = r.state ?? {};
     const tag = $('cpuminer-state');
@@ -3467,7 +3523,7 @@ async function loadCpuMiner() {
     note.className = 'verdict';
     note.textContent = !r.config.address
         ? 'Set your testnet reward address and save, then switch the miner on in the sidebar.'
-        : 'Waiting for the testnet node to finish syncing; the miner starts hashing once it has.';
+        : `Waiting for the ${chainName(chain)} node to finish syncing; the miner starts hashing once it has.`;
     // Never overwrite what someone is typing.
     if (document.activeElement !== $('cpuminer-address')) $('cpuminer-address').value = r.config.address;
     if (document.activeElement !== $('cpuminer-threads')) $('cpuminer-threads').value = r.config.threads;
@@ -3484,7 +3540,10 @@ let twalletAddress = null;
 let twalletChain = 'testnet';
 
 async function loadTestnetWallet() {
+    const chain = testnetChainView;
     const r = await api('/api/testnet-wallet');
+    // An answer about the other testnet, after its button was picked.
+    if (networkView !== 'testnet' || testnetChainView !== chain || (r.network && r.network !== chain)) return;
     $('twallet-title').textContent = `Testnet wallet (${r.label})`;
     twalletChain = r.label;
     $('twallet-empty-chain').textContent = r.label;
@@ -3519,7 +3578,7 @@ async function loadTestnetWallet() {
     }
     const note = $('twallet-note');
     const pendingKas = r.balance?.pending ? `${fmtSompi(r.balance.pending)} KAS is on its way out in a send that has not confirmed yet.` : '';
-    note.textContent = r.error || (r.synced === false ? `The testnet node is still syncing ${r.label}: the balance may be behind until it catches up.` : pendingKas);
+    note.textContent = r.error || (r.synced === false ? `The ${r.label} node is still syncing: the balance may be behind until it catches up.` : pendingKas);
     note.className = `verdict ${r.error ? 'bad' : ''}`;
     note.hidden = !note.textContent;
 }
@@ -4444,7 +4503,7 @@ async function pollDag() {
     // never catches up. Start again at the tip, as on the first poll.
     const paused = dag.lastAt != null && performance.now() - dag.lastAt > 5000;
     // The other network's blocks are another chain: start over at its tip, as after a pause.
-    const switched = dag.net != null && dag.net !== networkView;
+    const switched = dag.net != null && dag.net !== logView();
     if ((paused && dag.next) || switched) {
         dag.next = null;
         dag.blocks.clear();
@@ -4453,15 +4512,16 @@ async function pollDag() {
         dag.view = null;
     }
     const net = networkView;
-    dag.net = net;
+    const shown = logView();
+    dag.net = shown;
     let r;
     try {
         r = await api(`/api/dag/blocks?net=${net}${dag.next ? `&since=${dag.next}` : ''}`);
     } catch {
         return;
     }
-    // Switched while this was in flight: its blocks belong to the network just left.
-    if (net !== networkView) return;
+    // Switched while this was in flight: its blocks belong to the network (or testnet) just left.
+    if (shown !== logView()) return;
     dag.lastAt = performance.now();
     if (!r?.available) {
         dag.blocks.clear();
@@ -8285,9 +8345,12 @@ const UNINSTALL_COPY = {
     mining: "the bridge's own share and block records",
     proxy: 'nothing. Your names, the services on them and the Cloudflare connection live in the stack directory and are kept',
     translate: 'the downloaded language models, which are several gigabytes and have to be fetched again',
-    'node-testnet': 'the synced testnet chains, Testnet 10 and Testnet 14, whichever it has run. The mainnet node is not touched',
-    'mining-testnet': "the testnet bridge's share and block records. Mainnet mining is not touched",
-    'cpuminer-testnet': 'only the miner container. Your testnet rewards stay on the chain at your address. Mainnet mining is not touched',
+    'node-testnet': "the synced Testnet 10 chain. Testnet 14's chain, if this machine has one, is kept for its node, and the mainnet node is not touched",
+    'node-testnet14': "the synced Testnet 14 chain. Testnet 10's chain, if this machine has one, is kept for its node, and the mainnet node is not touched",
+    'mining-testnet': "the Testnet 10 bridge's share and block records. Mainnet mining is not touched",
+    'mining-testnet14': "the Testnet 14 bridge's share and block records. Mainnet mining is not touched",
+    'cpuminer-testnet': 'only the miner container. Your Testnet 10 rewards stay on the chain at your address. Mainnet mining is not touched',
+    'cpuminer-testnet14': 'only the miner container. Your Testnet 14 rewards stay on the chain at your address. Mainnet mining is not touched',
     'kachat-testnet': 'the testnet indexed history and its Postgres database. The mainnet indexer and Usernames are not touched',
     'kachat-domains':
         'the mainnet .kachat registry it indexed (its Postgres database) and the verified manifest it published. The registry tooling stays if testnet still uses it. .kachat names stop answering on mainnet until it is installed again. Testnet is not touched',
@@ -8307,7 +8370,7 @@ async function loadServices() {
         // one of them, not just the switch-driven ones: the testnet stratum bridge
         // (mining-testnet) also lives on the Mining tab, and drawing its gate here put
         // "Stratum bridge (testnet-10) is not installed" over mainnet's Mining tab.
-        if (TESTNET_UNIT_VALUES.has(key) || key.endsWith('-testnet')) continue;
+        if (isTestnetUnit(key)) continue;
         // Push has no container, so it gets no Install button or "stopped = red" treatment: just
         // the switch (on = master flag) and a dot that reads grey off, green on, amber on-but-no-keys.
         // It runs inside the K-Digital-Freedom-Indexer, so until that is installed the switch is locked and
@@ -8376,6 +8439,26 @@ function renderServiceRow(key, state) {
     }
     button.dataset.install = unitKey;
 
+    // On Testnet 14, the indexer and Usernames rows say they run on Testnet 10 only: greyed,
+    // with no switch or Install (their tab points to Testnet 10 instead).
+    let badge = row.querySelector('.nav-tn10');
+    const tn10Only = tn10OnlyHere(key);
+    row.classList.toggle('tn10-only', tn10Only);
+    if (tn10Only && !badge) {
+        badge = document.createElement('span');
+        badge.className = 'nav-tn10';
+        badge.textContent = 'TN10 only';
+        badge.title = 'Runs on Testnet 10 only. Pick Testnet 10 under Mainnet / Testnet to use it.';
+        row.appendChild(badge);
+    }
+    if (badge) badge.hidden = !tn10Only;
+    if (tn10Only) {
+        button.hidden = true;
+        if (label) label.hidden = true;
+        setNavHealth(state?.tab ?? key, 'absent');
+        return;
+    }
+
     const installed = Boolean(state?.installed);
     // Something with nothing to run gets the Install button like everything
     // else, and then no control at all. KasSigner's switch used to be its
@@ -8415,6 +8498,9 @@ function renderInstallGate(key, state) {
     const section = document.getElementById(`tab-${state?.tab ?? key}`);
     if (!section) return;
 
+    // On Testnet 14, a Testnet-10-only tab is covered by where to find it instead.
+    if (tn10OnlyHere(key)) return renderTn10OnlyGate(section, state);
+
     const installed = Boolean(state?.installed);
     section.classList.toggle('not-installed', !installed);
 
@@ -8437,15 +8523,16 @@ function renderInstallGate(key, state) {
     gate.dataset.builtFor = `${unitKey}:${networkView}`;
 
     const label = escapeHtml(state?.label ?? unitKey);
-    // The testnet node is installed on one of two chains (lib/testnet-chain.js), one button each.
-    const buttons =
-        unitKey === 'node-testnet'
-            ? `<div class="install-gate-choices">
-          <button class="primary big" data-install="node-testnet" data-install-network="testnet-10">Install Testnet 10</button>
-          <button class="ghost big" data-install="node-testnet" data-install-network="testnet-14">Install Testnet 14</button>
-        </div>
-        <p class="hint">Testnet 14 is the post-quantum testnet, on its own kaspad builds. The testnet indexer, Usernames and a testnet bot run on Testnet 10 only. You can switch between the two later under Settings; each keeps its own chain data.</p>`
-            : `<button class="primary big" data-install="${escapeHtml(unitKey)}">Install ${label}</button>`;
+    // Each testnet has a node of its own (lib/testnets.js), installed on its chain's kaspad.
+    const testnetNode = { 'node-testnet': 'testnet-10', 'node-testnet14': 'testnet-14' }[unitKey];
+    const buttons = testnetNode
+        ? `<button class="primary big" data-install="${escapeHtml(unitKey)}">Install the ${chainName(testnetNode)} node</button>
+        <p class="hint">${
+            testnetNode === 'testnet-14'
+                ? 'Testnet 14 is the post-quantum testnet, on kaspad builds of its own. It runs beside Testnet 10, on its own ports and chain data. The testnet indexer, Usernames and a testnet bot run on Testnet 10 only.'
+                : 'Testnet 10 runs beside mainnet and Testnet 14, on its own ports and chain data. The testnet indexer, Usernames and a testnet bot run on it.'
+        }</p>`
+        : `<button class="primary big" data-install="${escapeHtml(unitKey)}">Install ${label}</button>`;
     gate.innerHTML = `
       <div class="install-gate-card">
         <h3>${label} is not installed</h3>
@@ -8459,6 +8546,35 @@ function renderInstallGate(key, state) {
         ${buttons}
       </div>`;
 }
+
+/**
+ * The cover of the indexer's and Usernames' tabs on the Testnet 14 view: they run on Testnet
+ * 10 only (K-Digital-Freedom-Indexer and the .kachat registry exist on that chain alone), so it
+ * says so and offers to show Testnet 10.
+ */
+function renderTn10OnlyGate(section, state) {
+    section.classList.add('not-installed');
+    let gate = section.querySelector(':scope > .install-gate');
+    if (gate?.dataset.builtFor === 'tn10-only') return;
+    if (!gate) {
+        gate = document.createElement('div');
+        gate.className = 'install-gate';
+        section.appendChild(gate);
+    }
+    gate.dataset.builtFor = 'tn10-only';
+    const name = section.id === 'tab-names' ? 'Usernames' : 'The K-Digital-Freedom-Indexer';
+    gate.innerHTML = `
+      <div class="install-gate-card">
+        <h3>${escapeHtml(name)} runs on Testnet 10 only</h3>
+        <p class="muted">It is built around Testnet 10: its chain data and the .kachat registry are there, and there is none on Testnet 14. Testnet 14 has its node, CPU miner and wallet; this stays with Testnet 10, where it keeps running.</p>
+        <button class="primary big" data-goto-chain="testnet-10">Show Testnet 10</button>
+      </div>`;
+}
+
+document.addEventListener('click', (event) => {
+    const chain = event.target?.closest?.('[data-goto-chain]')?.dataset.gotoChain;
+    if (chain) applyTestnetChain(chain);
+});
 
 /**
  * The Push tab's cover while no K-Digital-Freedom-Indexer is installed. Push has nothing to install of its
@@ -8491,7 +8607,7 @@ function renderPushGate(installed) {
 let uninstallSignature = null;
 
 function renderUninstallCards() {
-    const signature = `${networkView}|${Object.entries(serviceState)
+    const signature = `${networkView}:${testnetChainView}|${Object.entries(serviceState)
         .map(([key, state]) => `${key}:${state?.installed ? 1 : 0}`)
         .join(',')}`;
     if (signature === uninstallSignature) return;
@@ -8506,10 +8622,17 @@ function renderUninstallCards() {
         // The testnet node and miner share mainnet's images, so they never remove any; the
         // testnet indexer has its own image (KQS-008) and removes it like any service.
         const testnetUnit = TESTNET_UNIT_VALUES.has(key) && key !== 'kachat-testnet' && key !== 'kachat-domains-testnet';
+        // On Testnet 14 the indexer's and Usernames' cards are Testnet 10's: say where they are.
+        if (tn10OnlyHere(card.dataset.uninstall)) {
+            card.innerHTML = `
+      <h3>Uninstall ${escapeHtml(state?.label ?? key)}</h3>
+      <p class="muted">It runs on Testnet 10 only. Pick Testnet 10 under Mainnet / Testnet to uninstall it.</p>`;
+            continue;
+        }
         const removes = key.startsWith('kachat-domains')
             ? `Removes the ${networkView} Usernames server (its containers and image) and, by default, its database. The registry tooling is shared by both networks and goes only when neither has it installed.`
             : testnetUnit
-              ? 'Removes the testnet containers and, by default, their data. The images are shared with mainnet, so they are kept (Global settings → Clear cache frees them when nothing uses them).'
+              ? `Removes the ${chainName(testnetChainView)} containers and, by default, their data. The images are shared with mainnet and the other testnet, so they are kept while those use them (Global settings → Clear cache frees them when nothing does).`
               : 'Removes the containers, the images built for it, and by default its data.';
         // One nginx serves both networks: there is no testnet-only proxy to remove.
         const sharedProxy =
@@ -8551,12 +8674,10 @@ document.addEventListener('click', async (event) => {
     const key = event.target?.dataset?.install;
     if (!key) return;
 
-    // The testnet node's buttons name the chain to install it on.
-    const network = event.target.dataset.installNetwork;
-    const label = network ? `the testnet node on ${network === 'testnet-14' ? 'Testnet 14' : 'Testnet 10'}` : serviceState[key]?.label ?? key;
+    const label = serviceState[key]?.label ?? key;
     await queueAction({
         title: `Installing ${label}`,
-        request: (headers) => api(`/api/services/${key}/install`, { method: 'POST', headers, ...(network ? { body: { network } } : {}) }),
+        request: (headers) => api(`/api/services/${key}/install`, { method: 'POST', headers }),
     });
 });
 

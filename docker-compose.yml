@@ -506,7 +506,7 @@ services:
       KASPAD_ARGS_FILE: /conf/kaspad-testnet.args
     volumes:
       - kaspad-testnet-data:/data
-      # conf/kaspad, as for mainnet: it holds both nodes' args files.
+      # conf/kaspad, as for mainnet: it holds every node's args file.
       - ${STACK_DIR}/conf/kaspad:/conf:ro
     networks:
       - kaspa
@@ -532,7 +532,7 @@ services:
     command: ["--config", "/conf/bridge-testnet.yaml", "--node-mode", "external"]
     volumes:
       - bridge-testnet-data:/data
-      # conf/bridge, as for mainnet: it holds both bridges' config files.
+      # conf/bridge, as for mainnet: it holds every bridge's config file.
       - ${STACK_DIR}/conf/bridge:/conf:ro
     networks:
       - kaspa
@@ -544,8 +544,8 @@ services:
 
   # Testnet is mined on CPUs: kaspanet/cpuminer ("kaspa-miner", maintained by Kaspa
   # core for testnets) talks straight to the testnet node's gRPC. The panel writes the
-  # reward address and thread count to .env from Mining (Testnet view). On Testnet 14
-  # conf/mining-testnet.yml adds --mine-when-not-synced (manager/lib/cpuminer.js).
+  # reward address and thread count to .env from Mining (Testnet view, Testnet 10).
+  # Testnet 14 has a miner of its own (cpuminer-testnet14).
   cpuminer-testnet:
     # Pinned to a release; CPUMINER_VERSION in .env overrides it.
     image: kaspanet/cpuminer:${CPUMINER_VERSION:-v0.2.7}
@@ -562,6 +562,86 @@ services:
       - ${TESTNET_MINING_ADDRESS:-}
       - --threads
       - "${TESTNET_MINING_THREADS:-1}"
+    networks:
+      - kaspa
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---- Testnet 14, beside Testnet 10 ----------------------------------
+  # A node, a CPU miner and a stratum bridge of its own (manager/lib/testnets.js), on Testnet
+  # 14's own ports (P2P 16811, gRPC 16810, wRPC 17810/18810), so both testnets can run at once.
+  # Testnet 14 runs kaspad builds of its own (vX.Y.Z-tn14.N). Its node shares the testnet data
+  # volume: kaspad keeps each chain in a folder of its own there (kaspa-testnet-14).
+  kaspad-testnet14:
+    image: kaspa-one-click/kaspad:${KASPAD_TESTNET14_VERSION:-v2.3.0-tn14.1}
+    build:
+      context: ./kaspad
+      args:
+        KASPAD_VERSION: ${KASPAD_TESTNET14_VERSION:-v2.3.0-tn14.1}
+        REPO_URL: ${KASPAD_REPO_URL:-https://github.com/kaspanet/rusty-kaspa}
+    container_name: kaspa-node-kaspad-testnet14
+    hostname: kaspad-testnet14
+    profiles: ["testnet14"]
+    restart: unless-stopped
+    stop_grace_period: 180s
+    environment:
+      # The manager writes conf/kaspad-testnet14.args with --testnet --netsuffix=14.
+      KASPAD_ARGS_FILE: /conf/kaspad-testnet14.args
+    volumes:
+      - kaspad-testnet-data:/data
+      - ${STACK_DIR}/conf/kaspad:/conf:ro
+    networks:
+      - kaspa
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  bridge-testnet14:
+    image: kaspa-one-click/bridge:${KASPAD_TESTNET14_VERSION:-v2.3.0-tn14.1}
+    build:
+      context: ./bridge
+      args:
+        KASPAD_VERSION: ${KASPAD_TESTNET14_VERSION:-v2.3.0-tn14.1}
+        REPO_URL: ${KASPAD_REPO_URL:-https://github.com/kaspanet/rusty-kaspa}
+    container_name: kaspa-node-bridge-testnet14
+    hostname: bridge-testnet14
+    profiles: ["testnet14-mining"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # Testnet 14 is thinly mined, so it mines before its node counts itself synced
+    # (--enable-unsynced-mining, a flag only the tn14 builds have; the node takes those blocks).
+    command: ["--config", "/conf/bridge-testnet14.yaml", "--node-mode", "external", "--enable-unsynced-mining"]
+    volumes:
+      - bridge-testnet14-data:/data
+      - ${STACK_DIR}/conf/bridge:/conf:ro
+    networks:
+      - kaspa
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  cpuminer-testnet14:
+    image: kaspanet/cpuminer:${CPUMINER_VERSION:-v0.2.7}
+    container_name: kaspa-node-cpuminer-testnet14
+    profiles: ["testnet14-cpuminer"]
+    restart: unless-stopped
+    command:
+      - --testnet
+      - --kaspad-address
+      - grpc://kaspad-testnet14:16810
+      - --mining-address
+      - ${TESTNET14_MINING_ADDRESS:-}
+      - --threads
+      - "${TESTNET14_MINING_THREADS:-1}"
+      # Mines before the node counts itself synced (see bridge-testnet14).
+      - --mine-when-not-synced
     networks:
       - kaspa
     logging:
@@ -856,6 +936,8 @@ volumes:
     name: kaspa-node-testnet-data
   bridge-testnet-data:
     name: kaspa-node-bridge-testnet-data
+  bridge-testnet14-data:
+    name: kaspa-node-bridge-testnet14-data
   kachat-db-testnet-data:
     name: kaspa-node-kachat-db-testnet-data
   kachat-app-testnet-data:

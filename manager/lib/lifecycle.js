@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import { compose, docker, containerState } from './dockerctl.js';
 import { FIRMWARE_DIR, uninstall as uninstallKassigner } from './kassigner.js';
-import { renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
+import { pinnedNodeVersion, renderTestnetPortsOverride, writeTestnetArgsFile } from './kaspad-args.js';
 import { loadTestnetNodeConfig, readEnvFile, updateEnvFile } from './store.js';
 import { loadBridgeConfig, writeTestnetBridgeFiles } from './bridge.js';
 import * as cpuminer from './cpuminer.js';
 import * as cloudflare from './cloudflare.js';
+import { TESTNET_DATA_VOLUME, allTestnets, testnetSpec } from './testnets.js';
 
 /**
  * Install, start, stop, uninstall -- for everything in the stack that is a
@@ -33,16 +34,24 @@ import * as cloudflare from './cloudflare.js';
  * getting it wrong deletes somebody else's data.
  */
 /**
- * The tag the other network's twin is pinned to, while that twin is installed: mainnet and
- * testnet build the same kaspad and bridge repositories. A container that runs a tag already
+ * The tags the other nodes' twins are pinned to, while each is installed: mainnet, Testnet 10 and
+ * Testnet 14 build the same kaspad and bridge repositories. A container that runs a tag already
  * keeps it (composeUninstall's ancestor check); this keeps the one it starts on next, which an
  * update builds before the container is recreated (a stopped node stays on the old one).
  */
-async function twinTags(container, repo, network) {
-    if (!(await containerState(container).catch(() => null))?.exists) return [];
+const TWINS = [
+    { chain: 'mainnet', kaspad: 'kaspa-node-kaspad', bridge: 'kaspa-node-bridge', pin: false },
+    ...allTestnets().map((t) => ({ chain: t.chain, kaspad: t.container, bridge: t.bridge.container, pin: t.chain })),
+];
+async function twinTags(repo, self) {
     const env = readEnvFile();
-    const version = (network === 'testnet' ? env.KASPAD_TESTNET_VERSION || env.KASPAD_VERSION : env.KASPAD_VERSION) || 'v2.0.1';
-    return [`kaspa-one-click/${repo}:${String(version).trim()}`];
+    const out = [];
+    for (const twin of TWINS) {
+        if (twin.chain === self) continue;
+        if (!(await containerState(twin[repo]).catch(() => null))?.exists) continue;
+        out.push(`kaspa-one-click/${repo}:${String(pinnedNodeVersion(env, { testnet: twin.pin })).trim()}`);
+    }
+    return out;
 }
 
 export const UNITS = {
@@ -59,7 +68,7 @@ export const UNITS = {
         primary: 'kaspa-node-kaspad',
         volumes: ['kaspa-node-data'],
         images: ['kaspa-one-click/kaspad'],
-        keepTags: () => twinTags('kaspa-node-kaspad-testnet', 'kaspad', 'testnet'),
+        keepTags: () => twinTags('kaspad', 'mainnet'),
         buildable: ['kaspad'],
         data: 'the entire synced blockchain, which is tens of gigabytes and days of syncing to replace',
     },
@@ -131,7 +140,7 @@ export const UNITS = {
         primary: 'kaspa-node-bridge',
         volumes: ['kaspa-node-bridge-data'],
         images: ['kaspa-one-click/bridge'],
-        keepTags: () => twinTags('kaspa-node-bridge-testnet', 'bridge', 'testnet'),
+        keepTags: () => twinTags('bridge', 'mainnet'),
         buildable: ['bridge'],
         data: "the bridge's own share and block records",
     },
@@ -156,34 +165,10 @@ export const UNITS = {
         data: 'nothing. Your names, the services on them and the Cloudflare connection live in the stack directory and are kept',
     },
 
-    // ---- Testnet-10 stack (runs alongside mainnet) --------------------------
+    // ---- Testnet stack (runs alongside mainnet) -----------------------------
     //
-    // A parallel node + indexer + mining on testnet-10. The node and bridge share
-    // mainnet's built images (kaspad/bridge, keyed by version), so uninstalling those
-    // testnet units never removes an image; the indexer has its own (kachat-testnet). Each has a
-    // `prepare` that writes its testnet config before create/start.
-    'node-testnet': {
-        label: 'Kaspad (testnet)',
-        // Shares the mainnet twin's tab/health-dot; the testnet view renders it there.
-        tab: 'kaspad',
-        profile: 'testnet',
-        services: ['kaspad-testnet'],
-        containers: ['kaspa-node-kaspad-testnet'],
-        primary: 'kaspa-node-kaspad-testnet',
-        volumes: ['kaspa-node-testnet-data'],
-        // Mainnet's node builds this repository too: a tag a mainnet container uses is kept
-        // (composeUninstall's ancestor check), and a Testnet 14 build, which nothing else runs, goes.
-        images: ['kaspa-one-click/kaspad'],
-        keepTags: () => twinTags('kaspa-node-kaspad', 'kaspad', 'mainnet'),
-        buildable: ['kaspad-testnet'],
-        prepare: (onLine) => {
-            const cfg = loadTestnetNodeConfig();
-            onLine?.(`Writing the testnet node args (${cfg.network}) and its published ports.`);
-            writeTestnetArgsFile(cfg);
-            renderTestnetPortsOverride(cfg);
-        },
-        data: 'the synced testnet chains (testnet-10 and testnet-14, whichever it has run)',
-    },
+    // The testnet-10 indexer, with its own image (kachat-testnet). The testnet nodes and
+    // miners, one set per chain, are added below the table (allTestnets()).
     'kachat-testnet': {
         label: 'K-Digital-Freedom-Indexer (testnet-10)',
         tab: 'kachat',
@@ -196,52 +181,6 @@ export const UNITS = {
         images: ['kaspa-one-click/kachat-testnet'],
         buildable: ['kachat-app-testnet'],
         data: 'the testnet indexed chat history and its Postgres database',
-    },
-    // Testnet is mined on CPUs: kaspanet/cpuminer straight to the testnet node's gRPC.
-    // The Testnet view's Mining switch drives this unit (not the ASIC stratum bridge).
-    'cpuminer-testnet': {
-        label: 'CPU miner (testnet)',
-        tab: 'mining',
-        profile: 'testnet-cpuminer',
-        services: ['cpuminer-testnet'],
-        containers: [cpuminer.CONTAINER],
-        primary: cpuminer.CONTAINER,
-        volumes: [],
-        images: ['kaspanet/cpuminer'],
-        buildable: [],
-        prepare: async (onLine, { starting = false } = {}) => {
-            const cfg = cpuminer.loadConfig();
-            cpuminer.writeEnv(cfg);
-            cpuminer.writeChainOverride();
-            // Installing only creates the container; the address is needed to mine, and is
-            // set on the Mining tab, which opens once it is installed.
-            if (!starting) return;
-            const { errors } = cpuminer.validate(cfg);
-            if (errors.length) throw new Error(`Set the testnet reward address and threads under Mining first. ${errors.join(' ')}`);
-            await refreshTestnetNodeForMining(onLine);
-            onLine?.(`Mining to ${cfg.address} with ${cfg.threads} thread${cfg.threads === 1 ? '' : 's'}.`);
-        },
-        data: 'nothing: the rewards are on the testnet chain, at your address',
-    },
-    'mining-testnet': {
-        label: 'Stratum bridge (testnet)',
-        tab: 'mining',
-        profile: 'testnet-mining',
-        services: ['bridge-testnet'],
-        containers: ['kaspa-node-bridge-testnet'],
-        primary: 'kaspa-node-bridge-testnet',
-        volumes: ['kaspa-node-bridge-testnet-data'],
-        // Mainnet's bridge builds this repository too; a tag its container uses is kept.
-        images: ['kaspa-one-click/bridge'],
-        keepTags: () => twinTags('kaspa-node-bridge', 'bridge', 'mainnet'),
-        buildable: ['bridge-testnet'],
-        prepare: async (onLine, { starting = false } = {}) => {
-            onLine?.('Writing the testnet mining config (pointed at the testnet node).');
-            writeTestnetBridgeFiles(loadBridgeConfig());
-            cpuminer.writeChainOverride();
-            if (starting) await refreshTestnetNodeForMining(onLine);
-        },
-        data: "the testnet bridge's own share and block records",
     },
 };
 
@@ -260,21 +199,137 @@ UNITS.kassigner = {
     uninstall: uninstallKassigner,
 };
 
+/**
+ * Each testnet chain's node, CPU miner and stratum bridge (lib/testnets.js): Testnet 10's keep
+ * the names they always had (node-testnet, cpuminer-testnet, mining-testnet), Testnet 14's are
+ * node-testnet14, cpuminer-testnet14 and mining-testnet14. Testnet is mined on CPUs:
+ * kaspanet/cpuminer straight to its node's gRPC; the Testnet view's Mining switch drives the CPU
+ * miner, not the ASIC stratum bridge. The node and bridge share mainnet's built images (kaspad,
+ * bridge, keyed by version), so a tag another node still uses is kept on uninstall. Each has a
+ * `prepare` that writes its chain's config before create/start.
+ */
+for (const spec of allTestnets()) {
+    const tag = spec.chain; // in every label: the job queue tells jobs apart by name
+    UNITS[spec.nodeUnit] = {
+        label: `Kaspad (${tag})`,
+        // Shares the mainnet twin's tab/health-dot; the testnet view renders it there.
+        tab: 'kaspad',
+        chain: spec.chain,
+        profile: spec.profile,
+        services: [spec.service],
+        containers: [spec.container],
+        primary: spec.container,
+        // Shared with the other testnet node: each chain is a folder of its own in it (removeData).
+        volumes: [TESTNET_DATA_VOLUME],
+        images: ['kaspa-one-click/kaspad'],
+        keepTags: () => twinTags('kaspad', spec.chain),
+        buildable: [spec.service],
+        prepare: (onLine) => {
+            const cfg = loadTestnetNodeConfig(spec.chain);
+            onLine?.(`Writing the ${spec.label} node args and its published ports.`);
+            writeTestnetArgsFile(cfg);
+            renderTestnetPortsOverride(cfg);
+        },
+        removeData: (ctx) => removeTestnetChainData(spec, ctx),
+        data: `the synced ${spec.label} chain`,
+    };
+    UNITS[spec.cpu.unit] = {
+        label: `CPU miner (${tag})`,
+        tab: 'mining',
+        chain: spec.chain,
+        profile: spec.cpu.profile,
+        services: [spec.cpu.service],
+        containers: [spec.cpu.container],
+        primary: spec.cpu.container,
+        volumes: [],
+        images: ['kaspanet/cpuminer'],
+        buildable: [],
+        prepare: async (onLine, { starting = false } = {}) => {
+            const cfg = cpuminer.loadConfig(spec.chain);
+            cpuminer.writeEnv(cfg, spec.chain);
+            // Installing only creates the container; the address is needed to mine, and is
+            // set on the Mining tab, which opens once it is installed.
+            if (!starting) return;
+            const { errors } = cpuminer.validate(cfg);
+            if (errors.length) throw new Error(`Set the ${spec.label} reward address and threads under Mining first. ${errors.join(' ')}`);
+            await refreshTestnetNodeForMining(spec.chain, onLine);
+            onLine?.(`Mining ${spec.label} to ${cfg.address} with ${cfg.threads} thread${cfg.threads === 1 ? '' : 's'}.`);
+        },
+        data: 'nothing: the rewards are on the testnet chain, at your address',
+    };
+    UNITS[spec.bridge.unit] = {
+        label: `Stratum bridge (${tag})`,
+        tab: 'mining',
+        chain: spec.chain,
+        profile: spec.bridge.profile,
+        services: [spec.bridge.service],
+        containers: [spec.bridge.container],
+        primary: spec.bridge.container,
+        volumes: [spec.bridge.volume],
+        // Mainnet's bridge builds this repository too; a tag another bridge uses is kept.
+        images: ['kaspa-one-click/bridge'],
+        keepTags: () => twinTags('bridge', spec.chain),
+        buildable: [spec.bridge.service],
+        prepare: async (onLine, { starting = false } = {}) => {
+            onLine?.(`Writing the ${spec.label} mining config (pointed at the ${spec.label} node).`);
+            writeTestnetBridgeFiles(loadBridgeConfig(), spec.chain);
+            if (starting) await refreshTestnetNodeForMining(spec.chain, onLine);
+        },
+        data: `the ${spec.label} bridge's own share and block records`,
+    };
+}
+
 export const unitFor = (key) => UNITS[key] ?? null;
 
 /**
- * Before a testnet miner starts: the node's args written afresh, and the node recreated if
+ * Both testnet nodes keep their chains in the one volume, each in a folder of its own (kaspad's
+ * <appdir>/kaspa-testnet-N). Deleting one chain's data removes only its folder; the volume goes
+ * too once nothing is left in it and the other testnet node is not installed.
+ */
+async function removeTestnetChainData(spec, { onLine, removed, left }) {
+    if (!(await present('volume', TESTNET_DATA_VOLUME))) return;
+    const twin = allTestnets().find((t) => t.chain !== spec.chain);
+    onLine(`Deleting the ${spec.label} chain (${spec.dataDir}) from ${TESTNET_DATA_VOLUME}. This is not recoverable.`);
+    let empty = false;
+    try {
+        const { stdout } = await docker(
+            [
+                'run', '--rm', '-v', `${TESTNET_DATA_VOLUME}:/data`, 'alpine:3.21',
+                'sh', '-c', 'rm -rf "/data/$0" && if [ -z "$(ls -A /data)" ]; then echo empty; fi', spec.dataDir,
+            ],
+            { timeoutMs: 30 * 60_000 },
+        );
+        empty = /empty/.test(stdout);
+        removed.volumes.push(`${TESTNET_DATA_VOLUME} (${spec.dataDir})`);
+    } catch (err) {
+        onLine(`  ${spec.dataDir} was not removed: ${err.message}`);
+        left.volumes.push(`${TESTNET_DATA_VOLUME} (${spec.dataDir})`);
+        return;
+    }
+    if (!empty) {
+        onLine(`Keeping ${TESTNET_DATA_VOLUME}: it still holds another testnet chain (kept for the ${twin.label} node).`);
+        return;
+    }
+    if (await present('container', twin.container)) return;
+    await docker(['volume', 'rm', TESTNET_DATA_VOLUME], { timeoutMs: 60_000 }).catch((err) =>
+        onLine(`  The empty ${TESTNET_DATA_VOLUME} was not removed: ${err.message}`),
+    );
+}
+
+/**
+ * Before a testnet miner starts: its node's args written afresh, and the node recreated if
  * they changed. Mining needs its gRPC listener, and on Testnet 14 --enable-unsynced-mining
  * (kaspad-args.js), which a node set up before that was added does not have yet.
  */
-async function refreshTestnetNodeForMining(onLine) {
-    const args = writeTestnetArgsFile(loadTestnetNodeConfig());
-    if (args.changed && (await containerState('kaspa-node-kaspad-testnet')).running) {
-        onLine?.("Updating the testnet node's settings for mining (recreating the testnet node).");
-        renderTestnetPortsOverride(loadTestnetNodeConfig());
-        await compose(['up', '-d', '--no-deps', '--force-recreate', 'kaspad-testnet'], {
+async function refreshTestnetNodeForMining(chain, onLine) {
+    const spec = testnetSpec(chain);
+    const args = writeTestnetArgsFile(loadTestnetNodeConfig(spec.chain));
+    if (args.changed && (await containerState(spec.container)).running) {
+        onLine?.(`Updating the ${spec.label} node's settings for mining (recreating it).`);
+        renderTestnetPortsOverride(loadTestnetNodeConfig(spec.chain));
+        await compose(['up', '-d', '--no-deps', '--force-recreate', spec.service], {
             onLine,
-            profile: 'testnet',
+            profile: spec.profile,
             timeoutMs: 10 * 60_000,
         });
     }
@@ -471,6 +526,9 @@ export async function composeUninstall(unit, { keepData = false, onLine = () => 
 
     if (keepData) {
         onLine(`Keeping ${unit.volumes.length} volume${unit.volumes.length === 1 ? '' : 's'}: ${unit.data}.`);
+    } else if (unit.removeData) {
+        // Its data is part of a volume it shares (a testnet chain's folder): only that part goes.
+        await unit.removeData({ onLine, removed, left });
     } else {
         for (const volume of unit.volumes) {
             // Never created (installed, never started) is already gone, not a failure.
