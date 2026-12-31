@@ -3424,3 +3424,6 @@ body.dag-fullscreen { overflow: hidden; }
     label.inline > select,
     label.inline > .pw-field { flex: 1 1 140px; width: 0; min-width: 0; }
 }
+
+/* The testnet wallet sits under the CPU miner card in the same sub-tab, not in a grid. */
+#twallet-card { margin-top: 16px; }

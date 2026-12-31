@@ -3445,7 +3445,7 @@ async function loadCpuMiner() {
     // The miner mines whichever chain the testnet node is on.
     const [r, node] = await Promise.all([api('/api/cpuminer'), api('/api/config-testnet').catch(() => null)]);
     const tn14 = node?.config?.network === 'testnet-14';
-    $('cpuminer-chain').textContent = tn14 ? 'Testnet 14' : 'Testnet 10';
+    $('cpuminer-title').textContent = `CPU miner (${tn14 ? 'Testnet 14' : 'Testnet 10'})`;
     $('cpuminer-tn14').hidden = !tn14;
     const s = r.state ?? {};
     const tag = $('cpuminer-state');
@@ -3470,6 +3470,129 @@ async function loadCpuMiner() {
     last.textContent = r.stats?.lastLine ?? '';
 }
 
+// ---- Testnet: the wallet card (lib/testnet-wallet.js) ----
+const fmtSompi = (s) => (Number(s || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
+let twalletAddress = null;
+let twalletChain = 'testnet';
+
+async function loadTestnetWallet() {
+    const r = await api('/api/testnet-wallet');
+    $('twallet-title').textContent = `Testnet wallet (${r.label})`;
+    twalletChain = r.label;
+    $('twallet-empty-chain').textContent = r.label;
+    const has = Boolean(r.address);
+    $('twallet-empty').hidden = has;
+    $('twallet-body').hidden = !has;
+    const tag = $('twallet-state');
+    tag.textContent = !has ? 'no address' : r.error ? 'node not answering' : r.synced === false ? 'node syncing' : 'ready';
+    tag.className = `tag ${!has ? 'off' : r.error ? 'bad' : r.synced === false ? '' : 'ok'}`;
+    if (!has) {
+        twalletAddress = null;
+        return;
+    }
+    if (twalletAddress !== r.address) {
+        // Drawn from the address itself, so the code and the text under it cannot differ.
+        twalletAddress = r.address;
+        $('twallet-address').textContent = r.address;
+        $('twallet-copy').dataset.copy = r.address;
+        $('twallet-qr').innerHTML = qrSvg(r.address, { title: 'Testnet wallet address' });
+        $('twallet-key').hidden = true;
+    }
+    // Short enough for the stat box on a phone (two decimals from 1,000 KAS, else four); the
+    // exact figure is on hover.
+    for (const [id, v] of [['twallet-spendable', r.balance?.spendable], ['twallet-maturing', r.balance?.maturing]]) {
+        const k = Number(v || 0) / 1e8;
+        $(id).textContent = r.balance ? k.toLocaleString('en-US', { maximumFractionDigits: k >= 1000 ? 2 : 4 }) : '–';
+        $(id).title = r.balance ? `${fmtSompi(v)} KAS` : '';
+    }
+    const note = $('twallet-note');
+    const pendingKas = r.balance?.pending ? `${fmtSompi(r.balance.pending)} KAS is on its way out in a send that has not confirmed yet.` : '';
+    note.textContent = r.error || (r.synced === false ? `The testnet node is still syncing ${r.label}: the balance may be behind until it catches up.` : pendingKas);
+    note.className = `verdict ${r.error ? 'bad' : ''}`;
+    note.hidden = !note.textContent;
+}
+
+$('twallet-create')?.addEventListener('click', async () => {
+    const button = $('twallet-create');
+    button.disabled = true;
+    $('twallet-error').hidden = true;
+    try {
+        await api('/api/testnet-wallet', { method: 'POST' });
+        await loadTestnetWallet();
+    } catch (e) {
+        $('twallet-error').textContent = e.message;
+        $('twallet-error').hidden = false;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+$('twallet-use-miner')?.addEventListener('click', async () => {
+    if (!twalletAddress) return;
+    $('cpuminer-address').value = twalletAddress;
+    $('cpuminer-save').click();
+    $('cpuminer-card').scrollIntoView({ block: 'start', behavior: 'smooth' });
+});
+
+$('twallet-max')?.addEventListener('click', async () => {
+    const r = await api('/api/testnet-wallet').catch(() => null);
+    // A rough figure for the field; the send itself works the exact fee out.
+    if (r?.balance) $('twallet-amount').value = String(Math.max(0, (r.balance.spendable - 300_000) / 1e8));
+    $('twallet-amount').dataset.max = '1';
+});
+$('twallet-amount')?.addEventListener('input', () => delete $('twallet-amount').dataset.max);
+
+$('twallet-send')?.addEventListener('click', async () => {
+    const to = $('twallet-to').value.trim();
+    const amount = $('twallet-amount').value.trim();
+    const max = $('twallet-amount').dataset.max === '1';
+    if (!to || (!amount && !max)) return kResult('twallet-result', 'Fill in the address to send to and the amount.', true);
+    const what = max ? 'everything that can be spent' : `${amount} KAS`;
+    if (!(await askConfirm(`Send ${what}?\nTo ${to}\n\nOn ${twalletChain}. A send cannot be taken back.`))) return;
+    const button = $('twallet-send');
+    button.disabled = true;
+    kResult('twallet-result', 'Signing and sending...');
+    try {
+        const r = await api('/api/testnet-wallet/send', { method: 'POST', body: { to, amount, max } });
+        kResult('twallet-result', `Sent ${fmtSompi(r.sent)} KAS (fee ${fmtSompi(r.fee)} KAS). Transaction ${r.txid}`);
+        $('twallet-amount').value = '';
+        delete $('twallet-amount').dataset.max;
+        await loadTestnetWallet();
+    } catch (e) {
+        kResult('twallet-result', e.message, true);
+    } finally {
+        button.disabled = false;
+    }
+});
+
+$('twallet-export')?.addEventListener('click', async () => {
+    const box = $('twallet-key');
+    if (!box.hidden) {
+        box.hidden = true;
+        return;
+    }
+    if (!(await askConfirm('Show the private key?\nAnyone who sees it can spend this address. Use it to import the address into another Kaspa wallet.'))) return;
+    try {
+        const r = await api('/api/testnet-wallet/export', { method: 'POST' });
+        box.innerHTML = `Private key: <code>${escapeHtml(r.privateKey)}</code> <button type="button" class="ghost mini" data-copy="${escapeHtml(r.privateKey)}">Copy</button>`;
+        box.hidden = false;
+    } catch (e) {
+        kResult('twallet-result', e.message, true);
+    }
+});
+
+$('twallet-forget')?.addEventListener('click', async () => {
+    const label = twalletChain;
+    if (!(await askConfirm(`Forget this ${label} address?\nIts key is deleted from this machine. Whatever is on it stays on the chain, and can only be reached again with a copy of the private key. This cannot be undone.`))) return;
+    try {
+        await api('/api/testnet-wallet', { method: 'DELETE', body: { confirm: 'forget' } });
+        $('twallet-result').hidden = true;
+        await loadTestnetWallet();
+    } catch (e) {
+        kResult('twallet-result', e.message, true);
+    }
+});
+
 $('cpuminer-save')?.addEventListener('click', async () => {
     const body = { address: $('cpuminer-address').value.trim(), threads: Number($('cpuminer-threads').value) };
     $('cpuminer-save').disabled = true;
@@ -3485,7 +3608,10 @@ $('cpuminer-save')?.addEventListener('click', async () => {
 });
 
 async function loadMining() {
-    if (networkView === 'testnet') return loadCpuMiner();
+    if (networkView === 'testnet') {
+        loadTestnetWallet().catch(() => {});
+        return loadCpuMiner();
+    }
     const r = await api(`/api/mining${miningQuery()}`);
     miningPortOffset = r.stratumOffset ?? 0;
     miningConfig = r.config;
@@ -4074,7 +4200,10 @@ $('mining-check').addEventListener('click', async () => {
 });
 
 async function refreshMiningStats() {
-    if (networkView === 'testnet') return void loadCpuMiner().catch(() => {});
+    if (networkView === 'testnet') {
+        loadTestnetWallet().catch(() => {});
+        return void loadCpuMiner().catch(() => {});
+    }
     if (!miningConfig?.enabled) return;
     try {
         const [stats, state] = await Promise.all([api(`/api/mining/stats${miningQuery()}`), api(`/api/mining${miningQuery()}`)]);

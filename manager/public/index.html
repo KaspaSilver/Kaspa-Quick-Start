@@ -904,7 +904,7 @@
         <!-- Testnet is mined on CPUs (kaspanet/cpuminer), not ASICs: Testnet 10 or 14, whichever the node is on. -->
         <article class="card span2" id="cpuminer-card" data-testnet-only>
           <div class="node-head">
-            <h3>CPU miner (<span id="cpuminer-chain">testnet</span>)</h3>
+            <h3 id="cpuminer-title">CPU miner (testnet)</h3>
             <span id="cpuminer-state" class="tag">off</span>
           </div>
           <p class="muted">
@@ -934,6 +934,64 @@
             Saving while it runs restarts the miner with the new settings.
           </p>
           <p class="hint mono" id="cpuminer-last" hidden></p>
+        </article>
+        <!-- A basic testnet wallet: one address per testnet chain, balance, receive and send (lib/testnet-wallet.js). -->
+        <article class="card span2" id="twallet-card" data-testnet-only>
+          <div class="node-head">
+            <h3 id="twallet-title">Testnet wallet</h3>
+            <span id="twallet-state" class="tag">–</span>
+          </div>
+          <p class="muted">
+            A simple wallet for testnet coins: an address for this testnet, its balance, and
+            sending. Testnet 10 and Testnet 14 each get their own address. Its key is kept
+            on this machine, unencrypted, which suits coins that are worth nothing.
+            Never send mainnet KAS here.
+          </p>
+          <div id="twallet-empty" hidden>
+            <p>There is no <span id="twallet-empty-chain">testnet</span> address here yet.</p>
+            <button type="button" id="twallet-create" class="primary">Create a testnet address</button>
+          </div>
+          <div id="twallet-body" hidden>
+            <div class="grid stats">
+              <div class="stat"><span id="twallet-spendable">–</span><small>KAS to spend</small></div>
+              <div class="stat"><span id="twallet-maturing">–</span><small title="Mining rewards can be spent about 100 seconds after they are found.">KAS maturing</small></div>
+            </div>
+            <p class="verdict" id="twallet-note" hidden></p>
+            <h4>Receive</h4>
+            <div class="donate-body">
+              <div class="donate-qr" id="twallet-qr"></div>
+              <div class="donate-side">
+                <div class="address-row"><code class="addr" id="twallet-address"></code></div>
+                <div class="row">
+                  <button type="button" class="copy-btn" id="twallet-copy" data-copy="">Copy address</button>
+                  <button type="button" class="ghost" id="twallet-use-miner" title="Puts this address in the CPU miner's reward address above and saves it">Mine to this address</button>
+                </div>
+              </div>
+            </div>
+            <h4>Send</h4>
+            <label class="stack">To (a testnet address)
+              <input id="twallet-to" placeholder="kaspatest:q…" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="row">
+              <label class="inline">Amount (KAS) <input id="twallet-amount" inputmode="decimal" autocomplete="off" size="12" placeholder="0.5"></label>
+              <button type="button" class="ghost" id="twallet-max" title="Everything that can be spent, less the fee">Max</button>
+              <button type="button" class="primary" id="twallet-send">Send</button>
+            </div>
+            <p class="hint">
+              The fee is the network's minimum, about 0.002 KAS. Very small amounts cost a lot
+              to store on Kaspa, so send 0.2 KAS or more.
+            </p>
+            <p class="verdict" id="twallet-result" hidden></p>
+            <details class="more">
+              <summary>Back up or remove</summary>
+              <div class="row">
+                <button type="button" class="ghost" id="twallet-export">Show private key</button>
+                <button type="button" class="ghost danger" id="twallet-forget">Forget this address</button>
+              </div>
+              <p class="hint mono" id="twallet-key" hidden></p>
+            </details>
+          </div>
+          <p class="error" id="twallet-error" hidden></p>
         </article>
         <article class="card span2" id="mining-card" data-mainnet-only>
           <div class="node-head">

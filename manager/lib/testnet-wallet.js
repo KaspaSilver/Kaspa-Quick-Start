@@ -1,0 +1,265 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+import * as K from './kaspa-tx.js';
+import { CONF_DIR } from './paths.js';
+import { rpcTestnet } from './rpc.js';
+import { loadTestnetNodeConfig, writeFileAtomic } from './store.js';
+
+/**
+ * A basic testnet wallet on the Mining tab (Testnet view): one address per testnet chain, its
+ * balance, receive (the address and its QR code) and send. It exists so a testnet miner has
+ * somewhere to mine to and a way to move what it mined, without another wallet app.
+ *
+ * Testnet coins are worth nothing, and this is built for that: the private key is kept on this
+ * machine in conf/testnet-wallet.json (owner-only), unencrypted, and the panel signs with it
+ * (kaspa-tx.js). Mainnet is never offered: addresses must be kaspatest:, and the node it talks to
+ * is the Testnet view's own (rpcTestnet).
+ *
+ * Testnet 10 and Testnet 14 each get their own key, so a switch of chain never mixes the two.
+ * Balances come from the testnet node's UTXO index (on by default), so they are the node's view:
+ * up to date once it is synced.
+ */
+const WALLET_FILE = path.join(CONF_DIR, 'testnet-wallet.json');
+
+// Coinbase outputs (mining rewards) can be spent 100 seconds of blocks later: 10 BPS * 100.
+const COINBASE_MATURITY = 1000;
+// Inputs per transaction: each adds ~1,100 grams of compute mass. 80 stays well inside a block.
+const MAX_INPUTS = 80;
+// The mempool rejects a transaction whose storage mass (KIP-9) is over the block's 500,000;
+// staying under a fifth of it leaves room. It is what makes tiny outputs expensive.
+const STORAGE_MASS_LIMIT = 100_000;
+// Outpoints just spent stay out of the balance this long, while the node has not yet dropped them.
+const PENDING_MS = 10 * 60_000;
+const SOMPI = 100_000_000;
+
+const chain = () => loadTestnetNodeConfig().network || 'testnet-10';
+
+function readAll() {
+    try {
+        return JSON.parse(fs.readFileSync(WALLET_FILE, 'utf8'));
+    } catch {
+        return {};
+    }
+}
+
+function writeAll(all) {
+    writeFileAtomic(WALLET_FILE, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+}
+
+const fail = (message, status = 400) => Object.assign(new Error(message), { status });
+
+function walletFor(network) {
+    const w = readAll()[network];
+    return w?.privateKey ? w : null;
+}
+
+/** Makes this chain's address. Refuses when it already has one. */
+export function create() {
+    const network = chain();
+    const all = readAll();
+    if (all[network]?.privateKey) throw fail(`There is already a ${label(network)} address.`, 409);
+    const priv = K.newPrivateKey();
+    const address = K.encodeAddress('kaspatest', 0, K.publicKey(priv));
+    all[network] = { address, privateKey: priv.toString('hex'), createdAt: new Date().toISOString() };
+    writeAll(all);
+    return { network, address };
+}
+
+/** Forgets this chain's address. Its coins stay on the chain, out of reach without the key. */
+export function remove() {
+    const network = chain();
+    const all = readAll();
+    if (!all[network]) throw fail(`There is no ${label(network)} address.`, 404);
+    delete all[network];
+    writeAll(all);
+    return { network };
+}
+
+/** The private key, for importing the address into another wallet. */
+export function exportKey() {
+    const network = chain();
+    const w = walletFor(network);
+    if (!w) throw fail(`There is no ${label(network)} address.`, 404);
+    return { network, address: w.address, privateKey: w.privateKey };
+}
+
+const label = (network) => (network === 'testnet-14' ? 'Testnet 14' : 'Testnet 10');
+
+// outpoint "txid:index" -> time it was spent here
+const pending = new Map();
+const keyOf = (e) => `${e.outpoint.transactionId}:${e.outpoint.index}`;
+
+/**
+ * The node's answer for this chain's address: what is spendable, what is still maturing,
+ * and the UTXOs behind it. Throws with a plain reason when the node cannot answer.
+ */
+async function read(network, w) {
+    let info;
+    try {
+        info = await rpcTestnet.call('getServerInfo', {});
+    } catch {
+        throw fail('The testnet node is not answering. Start it under Kaspad (Testnet view).', 503);
+    }
+    if (info.networkId && info.networkId !== network) {
+        throw fail(`The testnet node reports ${info.networkId}, not ${network}: it may be switching chain. Try again in a minute.`, 503);
+    }
+    if (info.hasUtxoIndex === false) {
+        throw fail('The testnet node runs without its UTXO index, so it cannot tell balances. Turn it on under Kaspad, Settings.', 503);
+    }
+    const { entries = [] } = await rpcTestnet.call('getUtxosByAddresses', { addresses: [w.address] });
+    const daa = Number(info.virtualDaaScore ?? 0);
+    const now = Date.now();
+    for (const [k, at] of pending) if (now - at > PENDING_MS) pending.delete(k);
+    const utxos = entries.map((e) => {
+        const u = e.utxoEntry;
+        const spk = typeof u.scriptPublicKey === 'string' ? u.scriptPublicKey : `${String(u.scriptPublicKey?.version ?? 0).padStart(4, '0')}${u.scriptPublicKey?.script ?? ''}`;
+        return {
+            txid: e.outpoint.transactionId,
+            index: e.outpoint.index,
+            amount: Number(u.amount),
+            script: Buffer.from(spk.slice(4), 'hex'),
+            mature: !u.isCoinbase || Number(u.blockDaaScore) + COINBASE_MATURITY <= daa,
+            pending: pending.has(keyOf(e)),
+        };
+    });
+    const sum = (list) => list.reduce((s, u) => s + u.amount, 0);
+    const spendable = utxos.filter((u) => u.mature && !u.pending);
+    return {
+        synced: info.isSynced !== false,
+        spendable,
+        balance: {
+            spendable: sum(spendable),
+            maturing: sum(utxos.filter((u) => !u.mature && !u.pending)),
+            pending: sum(utxos.filter((u) => u.pending)),
+        },
+        count: utxos.length,
+    };
+}
+
+/** What the Mining tab's wallet card shows. Never throws: a node problem comes back as `error`. */
+export async function status() {
+    const network = chain();
+    const w = walletFor(network);
+    const out = { network, label: label(network), address: w?.address ?? null };
+    if (!w) return out;
+    try {
+        const r = await read(network, w);
+        return { ...out, synced: r.synced, balance: r.balance, utxos: r.count };
+    } catch (e) {
+        return { ...out, error: e.message };
+    }
+}
+
+/** "1.5" KAS -> sompi, exactly. */
+function parseKas(text) {
+    const s = String(text ?? '').trim();
+    if (!/^\d+(\.\d{1,8})?$/.test(s)) throw fail('Enter the amount in KAS, with up to 8 decimals (for example 12.5).');
+    const [whole, frac = ''] = s.split('.');
+    const sompi = BigInt(whole) * BigInt(SOMPI) + BigInt(frac.padEnd(8, '0'));
+    if (sompi <= 0n) throw fail('The amount must be more than 0.');
+    if (sompi > BigInt(Number.MAX_SAFE_INTEGER)) throw fail('That amount is too large.');
+    return Number(sompi);
+}
+
+const kas = (sompi) => (sompi / SOMPI).toLocaleString('en-US', { maximumFractionDigits: 8 });
+
+let sending = null;
+
+/**
+ * Sends `amount` KAS (or everything spendable, with `max`) to `to`, a testnet address.
+ * The fee is the mempool's minimum for the transaction's mass, plus a tenth.
+ */
+export async function send({ to, amount, max = false } = {}) {
+    if (sending) throw fail('A send is already on its way. Wait for it to finish.', 409);
+    sending = doSend({ to, amount, max }).finally(() => {
+        sending = null;
+    });
+    return sending;
+}
+
+async function doSend({ to, amount, max }) {
+    const network = chain();
+    const w = walletFor(network);
+    if (!w) throw fail(`Create a ${label(network)} address first.`, 404);
+
+    let dest;
+    try {
+        dest = K.decodeAddress(String(to ?? '').trim().toLowerCase());
+    } catch (e) {
+        throw fail(`That is not a valid address: ${e.message}.`);
+    }
+    if (dest.prefix !== 'kaspatest') throw fail('Send to a testnet address (kaspatest:…). Testnet coins cannot go to a mainnet address.');
+    const toScript = K.scriptFor(String(to).trim().toLowerCase());
+    const want = max ? null : parseKas(amount);
+
+    const r = await read(network, w);
+    if (!r.synced) throw fail(`The testnet node is still syncing ${label(network)}, so its balance may be out of date. Send once it has caught up.`, 409);
+    const utxos = [...r.spendable].sort((a, b) => b.amount - a.amount);
+    if (!utxos.length) {
+        throw fail(r.balance.maturing ? 'Everything here is newly mined and still maturing: mining rewards can be spent after about 100 seconds.' : 'There is nothing to send yet.', 409);
+    }
+
+    const priv = Buffer.from(w.privateKey, 'hex');
+    const ownScript = K.scriptFor(w.address);
+    const build = (inputs, outputs) => ({
+        inputs: inputs.map((u) => ({ txid: u.txid, index: u.index, sequence: 0, sigOpCount: 1, amount: u.amount, script: u.script })),
+        outputs,
+    });
+    const feeFor = (inputs, outputs) => Math.ceil(K.minimumFee(build(inputs, outputs)) * 1.1);
+
+    let chosen;
+    let outputs;
+    let fee;
+    if (want === null) {
+        // Everything (up to MAX_INPUTS of the largest coins) to one output.
+        chosen = utxos.slice(0, MAX_INPUTS);
+        const total = chosen.reduce((s, u) => s + u.amount, 0);
+        fee = feeFor(chosen, [{ value: 1, script: toScript }]);
+        if (total <= fee) throw fail(`The balance (${kas(total)} KAS) does not cover the fee (${kas(fee)} KAS).`, 409);
+        outputs = [{ value: total - fee, script: toScript }];
+    } else {
+        chosen = [];
+        let total = 0;
+        for (const u of utxos) {
+            if (chosen.length >= MAX_INPUTS) break;
+            chosen.push(u);
+            total += u.amount;
+            fee = feeFor(chosen, [{ value: want, script: toScript }, { value: 1, script: ownScript }]);
+            if (total >= want + fee) break;
+        }
+        if (total < want + fee) {
+            const all = r.balance.spendable;
+            throw fail(
+                chosen.length >= MAX_INPUTS && all >= want + fee
+                    ? `That needs more than ${MAX_INPUTS} of this address's coins in one go. Send a smaller amount, or send the maximum to this same address first to merge them.`
+                    : `Not enough to send ${kas(want)} KAS plus the ${kas(fee)} KAS fee: ${kas(all)} KAS can be spent.`,
+                409,
+            );
+        }
+        const change = total - want - fee;
+        outputs = [{ value: want, script: toScript }];
+        if (change > 0) outputs.push({ value: change, script: ownScript });
+        // A small change output costs a lot of storage mass (KIP-9): give it to the fee instead.
+        const tooHeavy = (outs) => K.storageMass(chosen.map((u) => u.amount), outs.map((o) => o.value)) > STORAGE_MASS_LIMIT;
+        if (change > 0 && tooHeavy(outputs) && !tooHeavy([outputs[0]]) && change < SOMPI) {
+            outputs = [outputs[0]];
+            fee += change;
+        }
+    }
+    if (K.storageMass(chosen.map((u) => u.amount), outputs.map((o) => o.value)) > STORAGE_MASS_LIMIT) {
+        throw fail('Kaspa makes very small payments expensive to store, and this one is over the limit. Send a larger amount (0.2 KAS or more is always fine).');
+    }
+
+    const tx = build(chosen, outputs);
+    const transaction = K.toRpc(tx, K.signAll(tx, priv));
+    let result;
+    try {
+        result = await rpcTestnet.call('submitTransaction', { transaction, allowOrphan: false });
+    } catch (e) {
+        throw fail(`The node refused the transaction: ${e.message}`, 502);
+    }
+    const now = Date.now();
+    for (const u of chosen) pending.set(`${u.txid}:${u.index}`, now);
+    return { network, txid: result.transactionId, sent: outputs[0].value, fee, to: String(to).trim().toLowerCase() };
+}

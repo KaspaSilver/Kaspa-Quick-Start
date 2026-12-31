@@ -63,6 +63,7 @@ import * as kachatDomains from './lib/kachat-domains.js';
 import * as refundKeeper from './lib/refund-keeper.js';
 import * as logexport from './lib/logexport.js';
 import * as cpuminer from './lib/cpuminer.js';
+import * as testnetWallet from './lib/testnet-wallet.js';
 import * as publish from './lib/publish.js';
 import * as portcheck from './lib/portcheck.js';
 import * as push from './lib/push.js';
@@ -3783,6 +3784,51 @@ route('GET', /^\/api\/chess$/, async (req, res, match, url) => {
             : 'The K-Digital-Freedom-Indexer is not running.';
     }
     sendJson(res, 200, { installed: true, running: state.running, leaderboard, tournaments, bots, period, error, botsError });
+});
+
+// The testnet wallet on Mining (Testnet view): one address per testnet chain, its balance,
+// and send. Testnet coins only; lib/testnet-wallet.js has the why and the limits.
+const walletError = (res, e) => fail(res, e.status ?? 500, e.message);
+
+route('GET', /^\/api\/testnet-wallet$/, async (req, res) => {
+    sendJson(res, 200, await testnetWallet.status());
+});
+
+route('POST', /^\/api\/testnet-wallet$/, async (req, res) => {
+    try {
+        sendJson(res, 201, testnetWallet.create());
+    } catch (e) {
+        walletError(res, e);
+    }
+});
+
+route('POST', /^\/api\/testnet-wallet\/send$/, async (req, res) => {
+    const body = await readBody(req);
+    try {
+        sendJson(res, 200, await testnetWallet.send({ to: body.to, amount: body.amount, max: body.max === true }));
+    } catch (e) {
+        walletError(res, e);
+    }
+});
+
+// The private key, to import the address elsewhere. Asked for on purpose: a POST, never a GET.
+route('POST', /^\/api\/testnet-wallet\/export$/, async (req, res) => {
+    try {
+        sendJson(res, 200, testnetWallet.exportKey());
+    } catch (e) {
+        walletError(res, e);
+    }
+});
+
+route('DELETE', /^\/api\/testnet-wallet$/, async (req, res) => {
+    const body = await readBody(req);
+    // Forgetting the key loses what is on it, so the request has to say so.
+    if (body.confirm !== 'forget') return fail(res, 400, 'Confirm with "forget".');
+    try {
+        sendJson(res, 200, testnetWallet.remove());
+    } catch (e) {
+        walletError(res, e);
+    }
 });
 
 // Arcade boards (Snake, 2048, Blocks): each address's best verified score, from the stamps in the

@@ -218,6 +218,10 @@ indexer, Usernames and a testnet bot run on Testnet 10 only; mining works on bot
 Testnet 14 has few miners, so its node often counts itself behind: there the CPU
 miner and the testnet bridge start without waiting for sync, and the node runs with
 `--enable-unsynced-mining` to take their blocks (`conf/mining-testnet.yml`).
+Mining (Testnet view) also has a basic testnet wallet: create an address for the chain the
+node is on (Testnet 10 and 14 each get their own), see its balance, receive and send. Its
+key is kept unencrypted in `conf/testnet-wallet.json`, fine for coins worth nothing; it
+only ever sends to `kaspatest:` addresses.
 
 A fresh install binds only P2P and the wRPC-JSON channel the panel speaks, and
 publishes nothing at all. Each row carries two independent switches, and both
