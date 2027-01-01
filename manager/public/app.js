@@ -487,6 +487,17 @@ function cycleEnabled() {
     return cycleSetting;
 }
 
+/**
+ * Whether this view shows a sidebar service row. On the dock layout (phone) the rows sit on
+ * list pages that are not on screen until opened, so being on screen proves nothing there:
+ * only their own hiding counts (hidden, or mainnet-only in the Testnet view).
+ */
+function navRowShown(row) {
+    if (!MOBILE()) return row.offsetParent !== null;
+    if (row.closest('[hidden]')) return false;
+    return !(document.body.classList.contains('testnet-view') && row.closest('[data-mainnet-only]'));
+}
+
 /** Overview, then every app switched on in the sidebar that this network view shows. */
 function cycleScreens() {
     const out = ['overview'];
@@ -495,10 +506,7 @@ function cycleScreens() {
         const tab = item?.dataset.tab;
         if (!tab || NOT_CYCLED.has(tab) || out.includes(tab)) continue;
         if (!row.querySelector('input[data-service]')?.checked) continue;
-        // On the dock layout the rows sit on list pages that are not on screen, so only
-        // their own hiding counts there.
-        const shown = MOBILE() ? !row.hidden : row.offsetParent !== null;
-        if (!shown || item.classList.contains('locked')) continue;
+        if (!navRowShown(row) || item.classList.contains('locked')) continue;
         out.push(tab);
     }
     out.push('logs');
@@ -2906,7 +2914,9 @@ let globalAppKey = '';
 function runningApps() {
     return APP_UPDATES.filter((a) => {
         const row = document.querySelector(`.nav-item[data-tab="${a.tab}"]`)?.closest('.nav-row');
-        return row && row.offsetParent !== null && row.querySelector('input[data-service]')?.checked;
+        // navRowShown, not offsetParent: on a phone the rows are on list pages off screen, and
+        // Updates listed no app at all there.
+        return row && navRowShown(row) && row.querySelector('input[data-service]')?.checked;
     });
 }
 
