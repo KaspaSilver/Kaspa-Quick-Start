@@ -5744,7 +5744,7 @@ async function loadKachatOverview() {
         // is still backfilling history and only becomes a live rate once it has
         // caught up with the tip.
         $('kachat-hour').textContent = fmtNum(s.ingest_last_60m);
-        // Every KaChat transaction of the last 24 hours, by kind (the word after kchat:1:),
+        // Every K transaction of the last 24 hours, by kind (the word after kchat:1:),
         // grouped for reading. An indexer from before this leaves it blank.
         const d = s.tx_24h;
         $('kachat-day').textContent = d ? fmtNum(d.total) : '–';
@@ -9664,7 +9664,7 @@ function renderBackupStatus(s) {
 // ---- Recover missed posts (Indexer, Export / Import): the processor's reindex ----
 
 /**
- * The processor walks the node's blocks on request and indexes the KaChat transactions it
+ * The processor walks the node's blocks on request and indexes the K transactions it
  * finds (K-Digital-Freedom-Indexer reindex.rs); the admin API carries the request and its status. Polled
  * every few seconds while it runs, and only while this card is on screen.
  */
@@ -9686,7 +9686,7 @@ function renderReindex(v) {
     if (v.requested && s?.state !== 'running') state.textContent = 'Asked for. The processor picks it up within a few seconds.';
     else if (s?.state === 'running') {
         state.textContent =
-            `Running: ${fmtNum(s.blocks)} blocks walked, ${fmtNum(s.found)} KaChat transactions seen, ` +
+            `Running: ${fmtNum(s.blocks)} blocks walked, ${fmtNum(s.found)} K transactions seen, ` +
             `${fmtNum(s.queued)} queued for indexing${s.oldest_ms ? `, from ${kTime(s.oldest_ms)} on` : ''}.`;
     } else state.textContent = '';
     if (stale) state.textContent += ` No progress for ${Math.round((Date.now() - reindexSeen.at) / 1000)}s: the processor may have restarted. Retry starts it again.`;
@@ -9697,7 +9697,7 @@ function renderReindex(v) {
         result.textContent =
             s.state === 'done'
                 ? `Done ${kTime(s.finished_at)}: ${fmtNum(s.blocks)} blocks from ${kTime(s.oldest_ms)} to ${kTime(s.newest_ms)}, ` +
-                  `${fmtNum(s.found)} KaChat transactions seen, ${fmtNum(s.queued)} were missing and are indexed now.`
+                  `${fmtNum(s.found)} K transactions seen, ${fmtNum(s.queued)} were missing and are indexed now.`
                 : `Failed ${kTime(s.finished_at)} after ${fmtNum(s.blocks)} blocks: ${s.error || 'no reason given'}.`;
     } else result.hidden = true;
     return running;
@@ -9763,7 +9763,7 @@ $('kachat-reindex')?.addEventListener('click', async () => {
     if (
         !(await askConfirm(
             "Reindex posts from the node's oldest block?\n\n" +
-                'The processor walks every block the node still holds and indexes the KaChat transactions it finds. ' +
+                'The processor walks every block the node still holds and indexes the K transactions it finds. ' +
                 'Anything already indexed is skipped, and no notifications go out for old activity. ' +
                 'It takes a while and runs inside the indexer, so you can leave this page.',
         ))
